@@ -1,0 +1,64 @@
+//! Ottoman: a voice companion that drives the user's Chrome and Windows apps.
+//!
+//! Gemini Live (`gemini`) talks with the user and hands work to the planner (`planner`), which looks at the screen
+//! (`hands`) and writes one-line commands (`commands`) run by the browser (`browser`, over `cdp`) or desktop
+//! (`desktop`, UI Automation; `input` for real mouse and keys) executors, behind the safety gates (`safety`).
+
+pub mod audio;
+pub mod browser;
+pub mod calc;
+pub mod cdp;
+pub mod chrome;
+pub mod commands;
+pub mod config;
+pub mod decider;
+pub mod desktop;
+pub mod files;
+pub mod gemini;
+pub mod hands;
+pub mod hooks;
+pub mod input;
+pub mod planner;
+pub mod prompt;
+pub mod safety;
+pub mod snapshot;
+pub mod tray;
+
+use std::sync::mpsc;
+
+/// What the tray and notifications show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiEvent {
+    /// Status line: tray tooltip and log.
+    Status(String),
+    /// A toast notification (errors, finished tasks).
+    Toast(String),
+    /// Approval prompt shown (Some) or cleared (None).
+    Approval(Option<String>),
+    /// Mic on or off.
+    Mic(bool),
+}
+
+/// Sends UI events to the main (tray) thread. Cheap to clone; never blocks.
+#[derive(Clone)]
+pub struct Ui(mpsc::Sender<UiEvent>);
+
+impl Ui {
+    pub fn channel() -> (Self, mpsc::Receiver<UiEvent>) {
+        let (tx, rx) = mpsc::channel();
+        (Self(tx), rx)
+    }
+    pub fn send(&self, e: UiEvent) {
+        let _ = self.0.send(e);
+    }
+    pub fn status(&self, s: impl Into<String>) {
+        let s = s.into();
+        tracing::info!("status: {s}");
+        self.send(UiEvent::Status(s));
+    }
+    pub fn toast(&self, s: impl Into<String>) {
+        let s = s.into();
+        tracing::info!("toast: {s}");
+        self.send(UiEvent::Toast(s));
+    }
+}

@@ -2,61 +2,94 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Ottoman: Windows voice browser companion. Tauri 2 app (React/TS frontend, Rust backend) runs a Gemini Live session and drives the user's Chrome over the Chrome DevTools Protocol (CDP).
+Ottoman: Windows voice companion. One native Rust program (`windows-rs`, tray app, no window). Gemini Live talks with the user; a planner model drives the user's Chrome over the Chrome DevTools Protocol (CDP) and desktop apps over UI Automation; a decision model answers yes/no safety questions.
 
 ## Commands
 
-Package manager is pnpm.
-
 ```sh
-pnpm install
 cp .env.example .env            # GEMINI_API_KEY required; GEMINI_MODEL, CHROME_PATH optional
-pnpm tauri dev                  # run the app (Vite on fixed port 1420)
-pnpm build                      # tsc typecheck + vite build
-pnpm test                       # vitest unit tests (src/*.test.ts)
-pnpm vitest run src/snapshot.test.ts      # single test file
-pnpm vitest run -t "test name"            # single test by name
-cd src-tauri && cargo test      # Rust unit tests (in lib.rs)
-pnpm demo                       # demo test site on http://localhost:5555
-pnpm e2e                        # end-to-end: real app + real Gemini against demo site (needs GEMINI_API_KEY)
-pnpm e2e:desktop                # end-to-end: real app + real Gemini driving Calculator and Notepad (close both first)
-pnpm release 0.3.0              # on clean main: bump versions, commit, tag v0.3.0; then git push --follow-tags
+cargo run                       # tray app; logs in %LOCALAPPDATA%\Ottoman\logs (RUST_LOG=ottoman=debug for more)
+cargo test                      # unit tests (in each src/*.rs)
+cargo test --lib snapshot       # tests whose path matches
+cargo clippy --all-targets -- -D warnings
+cargo fmt                       # rustfmt.toml: max_width 160
+cargo run --example demo_server # demo test site on http://localhost:5555
+cargo test --test e2e -- --ignored --test-threads=1   # real Chrome (temp profile), Calculator, real Gemini
+pwsh scripts/build-msi.ps1      # release build + WiX 5 MSI in target\wix
+pwsh scripts/release.ps1 0.3.0  # on clean main: bump Cargo.toml/lock, commit, tag v0.3.0; then git push --follow-tags
 ```
 
-Demo site records every submit: `GET /api/log` shows what agent sent, `DELETE /api/log` clears it. E2E test (`e2e/app.e2e.mjs`) starts demo + app if not running, connects to the app's WebView2 over CDP on port 9333, types requests into the window, then checks the demo log. Shared harness (start app, `ask`, `scenario` answering approvals) is `e2e/harness.mjs`. `e2e/desktop.e2e.mjs` checks app state through `e2e/uia.ps1` (UI Automation, independent of Ottoman); it works in its own Notepad file because Windows 11 Notepad restores the user's tabs.
+The demo site records every submit: `GET /api/log` shows what the agent sent, and `DELETE /api/log` clears it.
+
+`tests/e2e.rs` has three tests, all `#[ignore]`. They run scripted planner commands through `Hands`, with no models in the loop except in `e2e_gemini`, and check results independently.
+- `e2e_demo`: demo log.
+- `e2e_calculator`: `tests/uia.ps1`. It refuses to run if Calculator is already open, because it closes Calculator at the end.
+- `e2e_gemini`: real Decision, planner and Live APIs.
 
 ## Versions and releases
 
-Version lives in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` (+ `Cargo.lock`); `scripts/release.mjs` keeps them equal and CI fails if they drift. Add a `## x.y.z` section to `CHANGELOG.md`, run `pnpm release x.y.z` on main, push with `--follow-tags`. The `v*` tag triggers `.github/workflows/release.yml`: builds Windows installers (unsigned) into a **draft** GitHub Release with the changelog section as notes; publish it by hand. `.github/workflows/ci.yml` runs typecheck, build, unit tests and `cargo test` on Windows for every PR and push to main. Work on branches, merge to main through PRs.
+The version lives only in `Cargo.toml` (+ `Cargo.lock`). The MSI takes it from there.
+
+1. Add a `## x.y.z` section to `CHANGELOG.md`.
+2. Run `scripts/release.ps1 x.y.z` on main.
+3. Push with `--follow-tags`.
+
+The `v*` tag triggers `.github/workflows/release.yml`. It builds the MSI (unsigned) into a **draft** GitHub Release, with the changelog section as the notes; publish it by hand. `ci.yml` runs fmt, clippy, tests and the MSI build on Windows. Work on branches and merge to main through PRs.
 
 ## Architecture
 
-Three processes talk to each other:
+Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow:
 
-1. **Rust backend** (`src-tauri/src/lib.rs`): loads `.env`, finds/launches Chrome, tray, global hotkey (Ctrl+Shift+Space), file ops in the Ottoman folder (Pictures/Ottoman: screenshots, uploads, clipboard). All exposed as `#[tauri::command]`s registered in `invoke_handler`; frontend calls them via `invoke`. New command needs both.
-   - `desktop.rs`: desktop app control over UI Automation (`windows` crate). One worker thread owns all COM objects; `app_*` commands send it jobs. Same shape as browser tools: `app_snapshot` lists a window's controls as `[ref]` lines, actions take refs, refuse stale refs, and return a new snapshot. Clicks use UIA patterns (no mouse) when possible, else real `SendInput`; typing and keys need the window in front (`focus_window`).
-2. **Frontend** (`src/`): all agent logic lives here, not in Rust.
-   - `App.tsx`: UI, settings (localStorage), wires Chrome connection + tools + assistant together. Built with shadcn/ui (Radix, `src/components/ui/`, add more with `pnpm dlx shadcn@latest add <name>`) and Tailwind v4; Inter font and teal brand theme live in `src/styles.css`, dark mode follows the system. Plain classes `status`, `entry <role>`, `approval` are hooks for `e2e/app.e2e.mjs`, not styles.
-   - `live.ts` (`Assistant`): Gemini Live session via `@google/genai`; mic/speaker (`audio.ts`), session resumption, tool-call dispatch, voice approval (yes/no regex on transcript).
-   - `tools.ts`: function declarations given to Gemini plus `createTools(ctx: ToolContext)` implementing them over CDP. Adding a tool = add declaration + implementation here.
-   - `cdp.ts`: minimal CDP client (one browser-level socket, flat sessions per tab) and `Browser` tab tracking. Socket implementation is injectable (`OpenSocket`).
-   - `snapshot.ts`: converts accessibility tree to `[ref] role "name" flags` lines; model acts on ref numbers, which change after every action.
-   - `pointer.ts`: human-like mouse (eased paths, in-page drawn cursor) using trusted `Input.dispatchMouseEvent`.
-   - `prompt.ts`: system instruction (safety rules first). `models.ts`: Live model list from API with fallback. `voices.ts`: voice list.
-3. **Chrome**, reached one of two ways:
-   - **Extension (preferred)**: `extension/` MV3 service worker connects to Rust WebSocket relay (`src-tauri/src/relay.rs`, `127.0.0.1:47801`). Extension on `/ext`, app on `/app?token=<per-run secret>`; relay only accepts the extension's fixed origin (pinned by `key` in `manifest.json`) and the token. Extension maps tab-level CDP onto `chrome.debugger` and the browser-level `Target.*` commands onto `chrome.tabs`, so `cdp.ts` works unchanged. Agent tabs go in an "Ottoman" tab group.
-   - **Fallback**: Chrome's built-in remote debugging (`DevToolsActivePort` in profile dir). Socket opened from Rust via `tauriSocket.ts` (tauri-plugin-websocket) because Chrome rejects the webview's Origin header.
+1. **`main.rs` / `tray.rs`** start everything:
+   - tracing (daily file), `.env`, a single-instance mutex, the tokio runtime
+   - `Config` (`%APPDATA%\Ottoman\config.toml`), tray menu, Ctrl+Shift+Space (`global-hotkey`), `hooks::start`
+   - a Win32 message loop with a 50 ms timer that drains the hotkey, menu and `UiEvent` channels
 
-`OTTOMAN_RELAY_TOKEN` env var fixes the relay token (used by e2e); otherwise random per run.
+   Every failure the user should know about becomes a toast (`Ui::toast`), never a panic. The panic hook also toasts.
+2. **`gemini.rs`**: Live session over a raw WebSocket. One actor task owns the state; events carry an `epoch` so a replaced session's messages are ignored.
+   - Tools: `act` (runs the planner), `confirm_action`, `calculate`, `stop_task`.
+   - Handles resumption, goAway, cancellation and `muted` after Stop.
+   - The user's transcript goes to `Approvals::hear` and clears the abort.
+   - `audio.rs` (cpal): mic 16 kHz PCM16 in 100 ms chunks, half duplex (mic gated while speaking); speaker 24 kHz queue with flush.
+3. **`planner.rs`**: loop of observe → stream `streamGenerateContent` (SSE) → `LineBuf` → `commands::parse` → `Hands::run` per line.
+   - A batch stops at the first failure; after that, the model gets a fresh view.
+   - Ends on `done` or `ask`, Stop, 40 steps or 25 turns.
+   - `Model` is a trait, so tests use a scripted fake.
+4. **`commands.rs`**: the command language (`click #N`, `click X Y` on a 0–1000 grid over the squared screenshot, `type #N "text" enter`, ...). Adding a verb means:
+   - `Cmd` + `parse_verb` here
+   - execution in `hands.rs`
+   - the reference in `prompt.rs` (`PLAN_WORK`)
+5. **`hands.rs`**: the executor. `Focus` is `Web`, `App(hwnd)` or `Screen`. `observe()` builds the view: the window list, `[ref]` lines, and a JPEG (left out while a password field is focused).
+   - Routes each command to `browser.rs` (Web), `desktop.rs` (App) or `input.rs` (Screen).
+   - Refuses a command line that has already failed twice.
+   - Asks once for Drive consent (`drive_consent`) when an app needs real input (`NEEDS_DRIVE`).
+6. **Browser:**
+   - `chrome.rs` finds Chrome, its profiles and `DevToolsActivePort`. It attaches to the user's running Chrome and opens agent tabs as `about:blank#ottoman-<nonce>` in the right profile.
+   - `cdp.rs` is the client: one browser-level socket, flat sessions per tab, popups followed. It has a `mock` WebSocket server for tests.
+   - `snapshot.rs` turns the accessibility tree into `[ref] role "name" flags` lines; password inputs show `password (blocked)`.
+   - `browser.rs` holds the page actions (in-page cursor, eased mouse, "NOTHING CHANGED" detection).
+7. **Desktop:**
+   - `desktop.rs` has one COM worker thread that owns all UIA objects. Refs stay stable per UIA runtime id. Clicks use UIA patterns (no mouse), otherwise real input via `input.rs` (`SendInput`), which pauses while the user is active (`Takeover`).
+   - `blocked()` refuses terminals, PowerShell, regedit, Task Manager, UAC and Ottoman itself; `refuse()` also refuses elevated windows.
+   - `close` sends `SC_CLOSE`, because Store app frames ignore `WM_CLOSE`.
+8. **`files.rs`**: the Pictures\Ottoman folder (screenshots, uploads, clipboard); paths may not escape it. **`calc.rs`**: exact arithmetic.
 
-### Safety gating for irreversible actions
+### Safety gating (keep all layers when changing actions)
 
-Two layers, keep both when changing tools:
-- Model calls `confirm_action` first, user approves by button or saying "yes"; approval is valid 60s on the same URL.
-- `tools.ts` independently gates clicks/dialogs whose label matches `RISKY` regex (`isRisky`), asking the user even if the model did not.
-
-Desktop apps add: `isRiskyInApp` (RISKY plus Don't save, discard, uninstall, overwrite...) gates `app_click`, Enter in an app with a risky button, and Shift+Delete; approvals are scoped to the app window (`app:<hwnd>`) instead of a URL. `desktop::blocked` hard-refuses terminals, PowerShell, Registry Editor, Task Manager, UAC (in `open_app` and `app_snapshot`), and Ottoman's own window.
+- **Grant:** the model calls `confirm_action` first and the user approves by notification, tray or voice. The grant holds for 60 s, one action, in the same scope (page URL or `app:<hwnd>`).
+- **Label gates:** `Gate::check` asks independently when a label matches `RISKY` (web) or `app_risky` (apps; also Enter in a window with a `SENDS` button, and Shift+Delete).
+  - If no regex matches, the decision model may still flag the action (p ≥ 0.5). It can only add asks, never remove them.
+  - Links are never gated.
+- **Password fields** are hard-blocked: no typing, no value in snapshots or `read`, no screenshot while one is focused.
+- **Abort:** `hooks.rs` (WH_KEYBOARD_LL / WH_MOUSE_LL) detects Esc twice within 1 s. That aborts (`Abort` watch channel; `guard` cancels the current command within milliseconds), releases held keys, flushes speech and declines the pending approval. Any non-injected input marks `Takeover::touched`.
+- **Spoken answers:** "no" (regex) always wins; otherwise the decision model must say yes with p ≥ 0.8, falling back to the yes regex.
+- `prompt.rs` `SAFETY` is the original rule text, word for word. Keep it first in both instructions.
 
 ## Unit tests
 
-Tests cover pure logic only (`models`, `pointer`, `snapshot`, `tools`); CDP/Browser is faked. Real browser behaviour is checked with `pnpm e2e` against `demo/public/` pages (forms, tricky widgets, shadow DOM, iframes, wizard, shop/checkout, dialogs, CAPTCHA).
+Pure logic, plus fakes:
+- `cdp::mock` (WebSocket CDP server)
+- the scripted planner `Model`
+- the safety timing tests (abort under 200 ms, purchase waits for approval)
+
+Real behaviour is covered by `tests/e2e.rs` against `demo/public/` pages, Calculator and the Gemini APIs.

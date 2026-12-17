@@ -1,18 +1,17 @@
 <p align="center">
-  <img src="src/logo.svg" alt="Ottoman logo" width="140" />
+  <img src="assets/logo.svg" alt="Ottoman logo" width="140" />
 </p>
 
 <h1 align="center">Ottoman</h1>
 
 <p align="center">
-  <strong>Your voice companion for the browser.</strong><br />
-  Talk to Ottoman and it browses, fills forms, shops, posts and grabs screenshots in your own Chrome.
+  <strong>Your voice companion for Windows.</strong><br />
+  Talk to Ottoman and it browses, fills forms, shops and takes screenshots in your own Chrome, and drives your desktop apps.
 </p>
 
 <p align="center">
   <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-0f766e" />
-  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-10b981" />
-  <img alt="React 19" src="https://img.shields.io/badge/React-19-14b8a6" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-10b981" />
   <img alt="Gemini Live" src="https://img.shields.io/badge/Gemini-Live-5eead4" />
 </p>
 
@@ -20,73 +19,140 @@
 
 ## ✨ What it does
 
-- **Talk or type.** A Gemini Live voice session; press the mic, hit **Ctrl+Shift+Space** from anywhere, or open the chat and type.
-- **Works in your own Chrome.** Ottoman drives the Chrome you already use, with your logins, through the Chrome DevTools Protocol. Its tabs open in an **Ottoman** tab group.
-- **Sees the page like you do.** It reads the accessibility tree, clicks with a human-like pointer, fills forms, handles dropdowns, iframes and shadow DOM, and falls back to screenshots for canvas and images.
-- **Asks before anything irreversible.** Paying, ordering, posting, commenting, sending, deleting and subscribing all wait for your OK: click **Yes** or just say "yes".
-- **A living interface.** An animated Ottoman on a glowing blob that listens, works and talks, with captions that follow its voice word by word, a live voice wave, and a **Stop** button that silences it instantly.
+- **Talk from anywhere.** Press **Ctrl+Shift+Space** to start or stop talking. Ottoman lives in the tray, with no window to manage.
+- **Works in your own Chrome.** Ottoman drives the Chrome you already use, with your logins, over the Chrome DevTools Protocol. It opens its own tabs and leaves yours alone unless you ask.
+- **Beyond the browser.** Ottoman opens Start menu apps and reads their controls through UI Automation, so it can click, type and use shortcuts in Calculator, Notepad, Settings, Office and most other apps. It uses your real mouse and keyboard only after you say yes once, and it pauses whenever you touch them.
+- **Asks before anything irreversible.** Paying, ordering, posting, sending, deleting and subscribing all wait for your OK. Say "yes", or click **Approve** on the notification or in the tray menu.
+- **Stops instantly.** Press **Esc twice**, or use **Stop** in the tray menu. Speech, the running task and any held keys all stop at once.
 
 ## 🚀 Quick start
 
-```sh
-pnpm install
-cp .env.example .env      # add your GEMINI_API_KEY
-pnpm tauri dev
+Install `Ottoman-<version>.msi` from the [releases](../../releases) and set your Gemini key once:
+
+```powershell
+setx GEMINI_API_KEY your-key
 ```
 
-Closing the window hides Ottoman to the tray; quit from the tray menu.
+Start **Ottoman** from the Start menu, then press **Ctrl+Shift+Space** and talk.
 
-| Setting | Where |
+### Connect Chrome
+
+Ottoman attaches to the Chrome you are already running. Turn this on once:
+
+1. Open `chrome://inspect/#remote-debugging` and enable remote debugging.
+2. The first time Ottoman connects, click **Allow** when Chrome asks.
+
+Chrome accepts one debugging client at a time. If the connection is off, Ottoman opens that page for you and says what to do.
+
+### Settings
+
+The tray menu's **Settings…** opens `%APPDATA%\Ottoman\config.toml`. Use **New conversation** to apply your changes.
+
+| Setting | Meaning |
 | --- | --- |
-| `GEMINI_API_KEY` | `.env` (required) |
-| `GEMINI_MODEL` | `.env` (optional; the model can also be picked in Settings) |
-| `CHROME_PATH` | `.env` (optional, if Chrome is not in the default location) |
-| Voice, your name, on-page cursor | ⚙ Settings in the app |
+| `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` overrides it) |
+| `planner_model` | Model that reads the screen and writes commands (default `gemini-3.1-flash-lite`) |
+| `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
+| `voice`, `user_name` | Voice and the name Ottoman calls you |
+| `show_cursor` | Draw Ottoman's pointer on pages it works on |
+| `drive_consent` | Set once you allow real mouse and keyboard input |
+| `[decider] risk / approval / check` | Turn each use of the decision model on or off |
 
-## 🧩 Connect Chrome
+Screenshots and files for uploads live in **Pictures\Ottoman** (tray: **Open Pictures\Ottoman**). Logs are in `%LOCALAPPDATA%\Ottoman\logs`.
 
-### The Ottoman extension (recommended)
+## 🧠 How it works
 
-1. Open `chrome://extensions` in the Chrome profile you want Ottoman to use.
-2. Turn on **Developer mode** (top right).
-3. Click **Load unpacked** and pick the [`extension`](extension) folder of this project.
+Ottoman uses three models:
 
-That's it: no debugging setting and no Allow prompt. While Ottoman controls a tab, Chrome shows an "Ottoman started debugging this browser" bar; that is normal. If Chrome is closed, Ottoman starts it for you. To use another profile, load the extension there too.
+1. **Gemini Live** talks with you. When you ask for something on the computer, it calls a single `act` tool with the whole task.
+2. **The planner** carries out the task. Each turn it sees:
+   - the task and the steps so far
+   - the open windows
+   - the current view as `[ref]` lines: a page's accessibility tree, or an app's UI Automation tree
+   - a screenshot
 
-> After pulling changes to the extension, click its reload ↻ button in `chrome://extensions`.
+   It replies with one command per line, such as `click #12`, `type #4 "hello" enter` or `open "Notepad"`. Each command runs as soon as its line has streamed in.
+3. **The decision model** answers yes/no questions:
+   - Is this click irreversible?
+   - Did the user's "sure, go on" mean yes?
+   - Did that step work?
 
-### Without the extension
-
-Ottoman falls back to Chrome's own remote debugging: turn it on at `chrome://inspect/#remote-debugging` and click **Allow** when Chrome asks. Chrome accepts only one debugging client at a time.
+Safety does not depend on the models. Clicks on Pay, Send, Delete and similar labels always ask first. Password fields are never typed into, read or captured. Terminals, the Registry Editor, Task Manager, UAC prompts and admin windows are off limits.
 
 ## 🧪 Demo test site
 
 ```sh
-pnpm demo                 # http://localhost:5555
+cargo run --example demo_server        # http://localhost:5555
 ```
 
-Pages for forms, tricky widgets (controlled inputs, custom dropdowns, shadow DOM, iframes), a multi-step wizard, login, a shop with cart and checkout, a post composer, dynamic content, data extraction and hard cases (canvas, dialogs, CAPTCHA). Every submit is recorded: `GET /api/log` shows what the agent actually sent, and `DELETE /api/log` clears it.
+The site has pages for:
 
-Try: *"Go to localhost:5555/shop.html, find the cheapest wireless mouse under 30 dollars and buy it."*
+- forms and tricky widgets (shadow DOM, iframes)
+- a multi-step wizard and a login
+- a shop with a cart and checkout
+- hard cases: canvas, dialogs and a CAPTCHA
+
+Every submit is recorded: `GET /api/log` shows what the agent sent, and `DELETE /api/log` clears it.
 
 ## 🛠 Development
 
 ```sh
-pnpm test                 # unit tests (Vitest)
-pnpm build                # typecheck + production build
-pnpm e2e                  # end-to-end: the real app and Gemini against the demo site
+cp .env.example .env                   # GEMINI_API_KEY
+cargo run                              # tray app, logs in %LOCALAPPDATA%\Ottoman\logs
+cargo test                             # unit tests
+cargo clippy --all-targets -- -D warnings
+cargo test --test e2e -- --ignored --test-threads=1   # real Chrome + Calculator + Gemini (close Calculator first)
+pwsh scripts/build-msi.ps1             # target\wix\Ottoman-<version>.msi (WiX 5 via dotnet tool)
+pwsh scripts/release.ps1 0.3.0         # on clean main: bump, commit, tag; then git push --follow-tags
 ```
-
-## 🗂 Project layout
 
 | Path | What lives there |
 | --- | --- |
-| `src-tauri/src/lib.rs` | `.env`, Chrome launch, tray, global hotkey, files in Pictures/Ottoman |
-| `src-tauri/src/relay.rs` | Local relay between the app and the Chrome extension |
-| `extension/` | Chrome extension that lets Ottoman drive the browser |
-| `src/live.ts` | Gemini Live session, audio, approval, Stop |
-| `src/tools.ts` | Browser tools the model calls |
-| `src/cdp.ts` | CDP client and tab tracking |
-| `src/snapshot.ts` | Accessibility tree to `[ref]` lines for the model |
-| `src/prompt.ts` | System instruction (safety rules first) |
-| `src/App.tsx`, `src/components/` | The voice stage, chat sheet, animated mark, blob and voice wave |
+| `src/main.rs`, `src/tray.rs` | Startup, tray, hotkey, notifications, message loop |
+| `src/gemini.rs`, `src/audio.rs` | Live session (raw WebSocket) and mic/speaker (cpal) |
+| `src/planner.rs`, `src/commands.rs` | Planner loop and the command language |
+| `src/hands.rs` | Builds the view and routes each command to the browser, an app or the screen |
+| `src/browser.rs`, `src/cdp.rs`, `src/snapshot.rs`, `src/chrome.rs` | Chrome over CDP |
+| `src/desktop.rs`, `src/input.rs` | UI Automation, and real input for Drive mode |
+| `src/safety.rs`, `src/decider.rs`, `src/hooks.rs` | Approval gates, decision model, Esc twice and hands-off detection |
+| `src/prompt.rs` | Instructions for both models (safety rules first) |
+
+## Ported from Tauri: what changed
+
+Version 0.3.0 replaces the Tauri app (React/TypeScript frontend, Rust backend, Chrome extension) with one native Rust program built on `windows-rs`.
+
+**Kept as it was**
+- Ctrl+Shift+Space, the Pictures\Ottoman folder and its file rules, and the `[ref]` snapshot format.
+- The safety rules in the prompt, word for word.
+- Approval rules: valid for 60 seconds, for one action, on the same page or app window.
+- Stop silences speech and declines a pending approval.
+- RISKY, APP_RISKY and SENDS label checks, and the blocked apps list.
+
+**Changed**
+- **No window.** The tray and notifications replace the React UI. Approvals come as a notification with Approve/Decline buttons, in the tray menu, or by voice. Settings move from localStorage to `config.toml`.
+- **No extension.** Ottoman attaches to your running Chrome through its `DevToolsActivePort`, instead of the extension and relay (`relay.rs`, `extension/`). Agent tabs no longer form a tab group.
+- **Voice model delegates.** Gemini Live no longer calls about 35 browser and app tools itself. It hands the task to the planner with `act`, and keeps only `confirm_action`, `calculate` and `stop_task`.
+- **New safety.** Esc twice aborts. Ottoman pauses while you use the mouse or keyboard. Password fields are blocked outright. The decision model can add approval requests (never remove them).
+- **Tests.** pnpm, Vite and Vitest are gone. Unit tests are `cargo test`; the end-to-end tests drive the executor with scripted commands instead of the full app. The installer is a WiX 5 MSI instead of Tauri's bundles.
+
+**Old tools to planner commands**
+
+| Tauri tool | Command |
+| --- | --- |
+| `snapshot`, `app_snapshot` | `look` (each turn gets a fresh view anyway) |
+| `click`, `click_at`, `app_click`, `app_click_at` | `click #N` / `click X Y` (with `right`, `double`) |
+| `type`, `app_type` | `type #N "text"` (with `append`, `enter`) |
+| `press_key`, `app_key` | `press KEY` |
+| `scroll`, `app_scroll` | `scroll up\|down`, `scroll #N` |
+| `hover`, `drag` | `hover`, `drag` |
+| `select_option` | `select #N "option"` |
+| `navigate`, `go_back`, `new_tab`, `list_tabs`, `switch_tab`, `close_tab` | `navigate`, `back`, `newtab`, `tabs`, `tab N`, `closetab N` |
+| `open_browser` | `browser ["profile"]` |
+| `open_app`, `close_app` | `open "App"`, `close "App"` (plus `focus "window"`) |
+| `handle_dialog` | `dialog accept\|dismiss` |
+| `read_page` | `read` |
+| `screenshot`, `take_screenshot`, `app_screenshot` | `screenshot page\|full_page\|element #N\|desktop\|window "name"` |
+| `upload_file`, `paste_image`, `list_saved` | `upload`, `paste`, `saved` |
+| `wait` | `wait MS` / `wait "text"` |
+| `confirm_action` | `confirm_action "…"` (also kept as a Live tool) |
+| `calculate` | Live tool `calculate` |

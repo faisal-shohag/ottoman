@@ -1,0 +1,119 @@
+//! Settings in `%APPDATA%\Ottoman\config.toml` (written with defaults on first run; the tray opens it), plus the
+//! API key from the environment or `.env`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Decider {
+    /// Ask the decision model whether an unflagged action is irreversible; a "yes" asks the user too.
+    pub risk: bool,
+    /// Let the decision model read the user's spoken answer to an approval (the "no" regex still wins).
+    pub approval: bool,
+    /// After each action, ask whether the screen shows it worked; the answer goes back to the planner.
+    pub check: bool,
+}
+
+impl Default for Decider {
+    fn default() -> Self {
+        Self { risk: true, approval: true, check: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// Gemini Live model that talks with the user.
+    pub model: String,
+    /// Model that looks at the screen and writes commands.
+    pub planner_model: String,
+    /// Gemini Decisions API model.
+    pub decision_model: String,
+    pub voice: String,
+    pub user_name: String,
+    /// Draw Ottoman's cursor and "working" glow in web pages.
+    pub show_cursor: bool,
+    /// The user allowed real mouse and keyboard input (asked once).
+    pub drive_consent: bool,
+    pub decider: Decider,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            model: "gemini-3.8-live".into(),
+            planner_model: "gemini-3.1-flash-lite".into(),
+            decision_model: "gemini-decision-2".into(),
+            voice: "Achird".into(),
+            user_name: String::new(),
+            show_cursor: true,
+            drive_consent: false,
+            decider: Decider::default(),
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join("Ottoman")
+}
+
+pub fn path() -> PathBuf {
+    dir().join("config.toml")
+}
+
+impl Config {
+    /// Reads the file (creating it with defaults); `GEMINI_MODEL` overrides the Live model.
+    pub fn load() -> Self {
+        let p = path();
+        let mut c: Config = match std::fs::read_to_string(&p) {
+            Ok(t) => toml::from_str(&t).unwrap_or_else(|e| {
+                tracing::warn!("config.toml is invalid, using defaults: {e}");
+                Config::default()
+            }),
+            Err(_) => {
+                let c = Config::default();
+                let _ = c.save();
+                c
+            }
+        };
+        if let Ok(m) = std::env::var("GEMINI_MODEL")
+            && !m.trim().is_empty()
+        {
+            c.model = m;
+        }
+        c
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        let text = format!(
+            "# Ottoman settings. Changes apply to the next conversation (tray: New conversation).\n{}",
+            toml::to_string_pretty(self).map_err(|e| e.to_string())?
+        );
+        std::fs::write(path(), text).map_err(|e| e.to_string())
+    }
+}
+
+pub fn api_key() -> Result<String, String> {
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or("GEMINI_API_KEY is missing. Set it once with `setx GEMINI_API_KEY your-key` and restart Ottoman (or, when developing, put it in .env).".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_keys_take_defaults() {
+        let c: Config = toml::from_str("voice = \"Puck\"\n[decider]\nrisk = false\n").unwrap();
+        assert_eq!(c.voice, "Puck");
+        assert_eq!(c.model, Config::default().model);
+        assert!(!c.decider.risk && c.decider.approval);
+        let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+}
