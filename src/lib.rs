@@ -22,6 +22,7 @@ pub mod orb;
 pub mod planner;
 pub mod prompt;
 pub mod safety;
+pub mod settings;
 pub mod snapshot;
 pub mod tray;
 

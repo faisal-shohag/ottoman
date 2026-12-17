@@ -1,5 +1,5 @@
-//! Settings in `%APPDATA%\Ottoman\config.toml` (written with defaults on first run; the tray opens it), plus the
-//! API key from the environment or `.env`.
+//! Settings in `%APPDATA%\Ottoman\config.toml` (written with defaults on first run; the tray's Settings window picks
+//! the models), plus the API key from the environment or `.env`.
 
 use std::path::PathBuf;
 
@@ -72,10 +72,10 @@ pub fn path() -> PathBuf {
 }
 
 impl Config {
-    /// Reads the file (creating it with defaults); `GEMINI_MODEL` overrides the Live model.
-    pub fn load() -> Self {
+    /// Reads the file (creating it with defaults), ignoring environment overrides.
+    pub fn load_file() -> Self {
         let p = path();
-        let mut c: Config = match std::fs::read_to_string(&p) {
+        match std::fs::read_to_string(&p) {
             Ok(t) => toml::from_str(&t).unwrap_or_else(|e| {
                 tracing::warn!("config.toml is invalid, using defaults: {e}");
                 Config::default()
@@ -85,7 +85,12 @@ impl Config {
                 let _ = c.save();
                 c
             }
-        };
+        }
+    }
+
+    /// Reads the file; `GEMINI_MODEL` overrides the Live model.
+    pub fn load() -> Self {
+        let mut c = Self::load_file();
         if let Ok(m) = std::env::var("GEMINI_MODEL")
             && !m.trim().is_empty()
         {

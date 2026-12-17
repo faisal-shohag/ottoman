@@ -21,6 +21,7 @@ use ottoman::{
     hooks, orb,
     planner::{Gemini, Planner},
     safety::{Abort, Approvals, Gate, Takeover},
+    settings,
     tray::{self, Tray},
 };
 use windows::{
@@ -170,10 +171,13 @@ fn main() {
     let mut msg = MSG::default();
     // SAFETY: standard message loop on the thread that owns the tray icon.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if !settings::dialog_message(&mut msg) {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
+        settings::pump();
         while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
             if e.id == talk.id() && e.state == HotKeyState::Pressed {
                 send(Command::ToggleMic);
@@ -196,10 +200,10 @@ fn main() {
                     Err(e) => tray::toast(&e),
                 }
             } else if id == *tray.settings.id() {
-                let _ = cfg.lock().unwrap().save();
-                let _ = std::process::Command::new("notepad").arg(config::path()).spawn();
+                settings::show(cfg.clone());
             } else if id == *tray.clear.id() {
-                *cfg.lock().unwrap() = Config::load();
+                // Re-read the file so Settings choices apply, but keep GEMINI_MODEL from overriding a picked model.
+                *cfg.lock().unwrap() = Config::load_file();
                 send(Command::Clear);
             } else if id == *tray.quit.id() {
                 abort.abort();

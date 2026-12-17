@@ -8,12 +8,14 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 Ottoman is now one native Rust program for Windows. See "Ported from Tauri: what changed" in the README.
 
 ### Changed
-- Tray app instead of a window. Approvals arrive as a notification with Approve/Decline buttons, in the tray menu, or by voice. Settings live in `%APPDATA%\Ottoman\config.toml`.
+- Tray app instead of a window. Approvals arrive as a notification with Approve/Decline buttons, in the tray menu, or by voice. Models are picked in the tray's Settings window; other settings live in `%APPDATA%\Ottoman\config.toml`.
 - Attaches to your running Chrome (chrome://inspect remote debugging). The Chrome extension and its relay are gone.
 - The voice model hands tasks to a planner model, which sees the screen and writes one command per line. Each command runs as soon as its line arrives.
 - Installer is a WiX 5 MSI (per user, Start menu shortcut).
 
 ### Added
+- Settings window from the tray (**Settings…**) to pick the Gemini voice, planner and decision models from a list, refreshed from Google's Models API with a built-in free-tier fallback.
+- Floating orb with live voice ripples, a status pill and captions of what Ottoman is saying or doing.
 - Gemini decision model (`gemini-decision-2`) for three things, each switchable:
   - risk checks the label rules miss
   - understanding spoken yes/no answers

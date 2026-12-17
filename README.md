@@ -46,11 +46,11 @@ Chrome accepts one debugging client at a time. If the connection is off, Ottoman
 
 ### Settings
 
-The tray menu's **Settings…** opens `%APPDATA%\Ottoman\config.toml`. Use **New conversation** to apply your changes.
+The tray menu's **Settings…** opens a model picker with the free Gemini models for each role (it refreshes the list from Google's Models API, with a built-in list when offline). Use **New conversation** to apply your changes; the other settings live in `%APPDATA%\Ottoman\config.toml`.
 
 | Setting | Meaning |
 | --- | --- |
-| `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` overrides it) |
+| `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` overrides it at startup) |
 | `planner_model` | Model that reads the screen and writes commands (default `gemini-3.1-flash-lite`) |
 | `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
 | `voice`, `user_name` | Voice and the name Ottoman calls you |
