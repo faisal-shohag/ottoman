@@ -104,7 +104,7 @@ pub struct Planner {
     pub system: String,
     /// Done/stale check after each action, when on.
     pub check: Option<Decider>,
-    /// Shows progress (the tray status line).
+    /// Shows progress: `say` notes and each step's result (tray status line, orb caption).
     pub progress: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -166,9 +166,9 @@ impl Planner {
                             break 'stream;
                         }
                     };
-                    (self.progress)(line.trim());
                     match hands.run(&line, cmd).await {
                         Step::Say(s) => {
+                            (self.progress)(&s);
                             history.push(format!("say \"{s}\""));
                             said.push(s);
                         }
@@ -177,6 +177,8 @@ impl Planner {
                         Step::Did { ok, text } => {
                             acted = true;
                             steps += 1;
+                            // What the user sees: the result's first line ("Clicked \"Next\"."), not the command.
+                            (self.progress)(text.lines().next().unwrap_or(""));
                             history.push(format!("{} -> {}", line.trim(), first_lines(&text)));
                             if text == safety::STOPPED {
                                 return report("stopped", text, said, &history);

@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -34,8 +34,25 @@ struct Out {
     last_sound: Option<Instant>,
 }
 
+/// Loudness 0..1 of a block of samples (RMS, boosted so speech fills the range), for the orb's ripples.
+pub fn level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    (rms * 6.0).min(1.0)
+}
+
+/// Latest loudness of the mic and of Ottoman's voice (f32 bits), read by the orb.
+#[derive(Default)]
+struct Levels {
+    mic: AtomicU32,
+    speaker: AtomicU32,
+}
+
 #[derive(Clone)]
 pub struct Audio {
+    levels: Arc<Levels>,
     jobs: mpsc::Sender<Job>,
     out: Arc<Mutex<Out>>,
     mic_on: Arc<AtomicBool>,
@@ -69,6 +86,8 @@ impl Audio {
         let (jobs, rx) = mpsc::channel::<Job>();
         let out: Arc<Mutex<Out>> = Arc::default();
         let mic_on = Arc::new(AtomicBool::new(false));
+        let levels: Arc<Levels> = Arc::default();
+        let (lv_out, lv_in) = (levels.clone(), levels.clone());
         let o = out.clone();
         let gate_out = out.clone();
         thread::spawn(move || {
@@ -85,10 +104,13 @@ impl Audio {
                         move |data: &mut [f32], _| {
                             let mut out = q.lock().unwrap();
                             let had = !out.queue.is_empty();
+                            let mut played = Vec::with_capacity(data.len() / channels.max(1));
                             for frame in data.chunks_mut(channels) {
                                 let s = out.queue.pop_front().unwrap_or(0.0);
                                 frame.iter_mut().for_each(|x| *x = s);
+                                played.push(s);
                             }
+                            lv_out.speaker.store(level(&played).to_bits(), Ordering::Relaxed);
                             if had {
                                 out.last_sound = Some(Instant::now());
                             }
@@ -115,6 +137,7 @@ impl Audio {
                             let mut pending: Vec<f32> = vec![];
                             let mut chunk: Vec<i16> = vec![];
                             let gate = gate_out.clone();
+                            let lv = lv_in.clone();
                             let stream = d
                                 .build_input_stream(
                                     &cfg.into(),
@@ -124,7 +147,9 @@ impl Audio {
                                             let o = gate.lock().unwrap();
                                             !o.queue.is_empty() || o.last_sound.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
                                         };
+                                        let start = pending.len();
                                         pending.extend(data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+                                        lv.mic.store(level(&pending[start..]).to_bits(), Ordering::Relaxed);
                                         // Resample in ~10 ms blocks to keep the ratio exact.
                                         let block = (rate / 100) as usize;
                                         while pending.len() >= block {
@@ -151,7 +176,7 @@ impl Audio {
                 }
             }
         });
-        Self { jobs, out, mic_on }
+        Self { levels, jobs, out, mic_on }
     }
 
     /// Starts the mic; chunks of 1600 samples (100 ms at 16 kHz) arrive on the returned channel.
@@ -162,6 +187,12 @@ impl Audio {
         wait.recv_timeout(Duration::from_secs(5)).map_err(|_| "Microphone did not start.")??;
         self.mic_on.store(true, Ordering::SeqCst);
         Ok(rx)
+    }
+
+    /// Loudness 0..1 of the mic (0 while it is off) and of Ottoman's voice.
+    pub fn levels(&self) -> (f32, f32) {
+        let mic = if self.mic_active() { f32::from_bits(self.levels.mic.load(Ordering::Relaxed)) } else { 0.0 };
+        (mic, f32::from_bits(self.levels.speaker.load(Ordering::Relaxed)))
     }
 
     pub fn mic_off(&self) {
@@ -206,5 +237,7 @@ mod tests {
         assert_eq!(resample(&input, 16_000, 16_000).len(), 480);
         assert_eq!(to_i16(2.0), 32767);
         assert_eq!(pcm_bytes(&[1, -1]), vec![1, 0, 255, 255]);
+        assert_eq!(level(&[]), 0.0);
+        assert!(level(&[0.01; 100]) < level(&[0.1; 100]) && level(&[1.0; 10]) == 1.0);
     }
 }

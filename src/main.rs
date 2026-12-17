@@ -18,7 +18,7 @@ use ottoman::{
     files,
     gemini::{self, Command},
     hands::Hands,
-    hooks,
+    hooks, orb,
     planner::{Gemini, Planner},
     safety::{Abort, Approvals, Gate, Takeover},
     tray::{self, Tray},
@@ -95,7 +95,10 @@ fn main() {
                 model: Arc::new(Gemini::new(k.clone(), c.planner_model.clone())),
                 system: ottoman::prompt::planner(&c.user_name),
                 check: c.decider.check.then(|| Decider::new(k.clone(), c.decision_model.clone())),
-                progress: Arc::new(move |line: &str| ui3.status(format!("Working · {line}"))),
+                progress: Arc::new(move |line: &str| {
+                    ui3.status(format!("Working · {line}"));
+                    ui3.send(UiEvent::Caption(line.to_string()));
+                }),
             }
         });
         gemini::start(gemini::Deps {
@@ -153,6 +156,15 @@ fn main() {
         });
     }
 
+    let (orb_tx, orb_rx) = std::sync::mpsc::channel();
+    let (show_orb, orb_at) = {
+        let c = cfg.lock().unwrap();
+        (c.orb, c.orb_x.zip(c.orb_y))
+    };
+    if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
+        tracing::warn!("{e}");
+    }
+
     // SAFETY: a thread timer so the loop below wakes up to drain the channels.
     unsafe { SetTimer(None, 0, 50, None) };
     let mut msg = MSG::default();
@@ -195,16 +207,42 @@ fn main() {
                 return;
             }
         }
+        while let Ok(e) = orb_rx.try_recv() {
+            match e {
+                orb::OrbEvent::Click => send(Command::ToggleMic),
+                orb::OrbEvent::Stop => {
+                    abort.abort();
+                    send(Command::Stop);
+                }
+                orb::OrbEvent::Moved(x, y) => {
+                    let mut c = cfg.lock().unwrap();
+                    (c.orb_x, c.orb_y) = (Some(x), Some(y));
+                    let _ = c.save();
+                }
+            }
+        }
         while let Ok(e) = ui_rx.try_recv() {
             match e {
                 UiEvent::Status(s) => tray.status(&s),
                 UiEvent::Toast(s) => tray::toast(&s),
-                UiEvent::Mic(on) => tray.mic(on),
+                UiEvent::Mic(on) => {
+                    tray.mic(on);
+                    orb::set(|l| l.mic = on);
+                }
+                UiEvent::Working(on) => orb::set(|l| l.working = on),
+                UiEvent::Caption(s) => orb::set(|l| l.caption(&s)),
                 UiEvent::Approval(Some(s)) => {
                     tray.approval(true);
+                    orb::set(|l| {
+                        l.approval = true;
+                        l.caption(&s);
+                    });
                     tray::approval_toast(&s, approvals.clone());
                 }
-                UiEvent::Approval(None) => tray.approval(false),
+                UiEvent::Approval(None) => {
+                    tray.approval(false);
+                    orb::set(|l| l.approval = false);
+                }
             }
         }
     }

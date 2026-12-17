@@ -183,6 +183,7 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             mic_task: None,
             pending_text: vec![],
             act: None,
+            spoken: String::new(),
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -193,6 +194,8 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
 
 struct Session {
     d: Deps,
+    /// Ottoman's words in the current turn, for the orb caption.
+    spoken: String,
     ev: mpsc::UnboundedSender<Event>,
     out: Option<mpsc::UnboundedSender<Message>>,
     connecting: bool,
@@ -453,10 +456,15 @@ impl Session {
         if !self.muted {
             if let Some(t) = &p.model_text {
                 tracing::info!("ottoman: {t}");
+                self.spoken.push_str(t);
+                self.d.ui.send(UiEvent::Caption(tail(&self.spoken, 90)));
             }
             for a in &p.audio {
                 self.d.audio.play(a);
             }
+        }
+        if p.turn_complete || p.interrupted {
+            self.spoken.clear();
         }
         for id in p.cancelled {
             if let Some((a, task)) = &self.act
@@ -519,6 +527,15 @@ impl Session {
                         return done(json!({ "error": crate::safety::STOPPED }));
                     }
                     ui.status(format!("Working: {task}"));
+                    // Dropped when the task ends or is aborted, so the orb never stays in "working".
+                    struct Busy(Ui);
+                    impl Drop for Busy {
+                        fn drop(&mut self) {
+                            self.0.send(UiEvent::Working(false));
+                        }
+                    }
+                    ui.send(UiEvent::Working(true));
+                    let _busy = Busy(ui.clone());
                     tracing::info!("act: {task}");
                     let mut h = hands.lock().await;
                     let report = planner.run(&mut h, &task).await;
@@ -589,9 +606,27 @@ impl Session {
     }
 }
 
+/// The last `n` characters of `s`, cut at a word, with "…" in front when shortened: the latest words of a reply.
+fn tail(s: &str, n: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = s.chars().count();
+    if count <= n {
+        return s;
+    }
+    let cut: String = s.chars().skip(count - n).collect();
+    let cut = cut.split_once(' ').map(|(_, rest)| rest).unwrap_or(&cut);
+    format!("…{cut}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_keeps_the_latest_words() {
+        assert_eq!(tail("Hi there", 90), "Hi there");
+        assert_eq!(tail("one two three four five", 10), "…four five");
+    }
 
     #[test]
     fn setup_has_tools_voice_and_resumption() {

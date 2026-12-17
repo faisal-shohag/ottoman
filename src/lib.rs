@@ -18,6 +18,7 @@ pub mod gemini;
 pub mod hands;
 pub mod hooks;
 pub mod input;
+pub mod orb;
 pub mod planner;
 pub mod prompt;
 pub mod safety;
@@ -37,6 +38,10 @@ pub enum UiEvent {
     Approval(Option<String>),
     /// Mic on or off.
     Mic(bool),
+    /// A task is running on the computer (or ended).
+    Working(bool),
+    /// One line for the orb's caption: Ottoman's spoken words or the step it just did.
+    Caption(String),
 }
 
 /// Sends UI events to the main (tray) thread. Cheap to clone; never blocks.

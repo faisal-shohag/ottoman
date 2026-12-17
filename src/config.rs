@@ -38,6 +38,11 @@ pub struct Config {
     /// The user allowed real mouse and keyboard input (asked once).
     pub drive_consent: bool,
     pub decider: Decider,
+    /// Show the floating orb at the top of the screen (drag it anywhere; click to talk, right-click to stop).
+    pub orb: bool,
+    /// Where the orb was dragged to (screen pixels); unset means top centre.
+    pub orb_x: Option<i32>,
+    pub orb_y: Option<i32>,
 }
 
 impl Default for Config {
@@ -51,6 +56,9 @@ impl Default for Config {
             show_cursor: true,
             drive_consent: false,
             decider: Decider::default(),
+            orb: true,
+            orb_x: None,
+            orb_y: None,
         }
     }
 }
