@@ -1,0 +1,515 @@
+//! Minimal Chrome DevTools Protocol client over one browser-level WebSocket, with flat sessions per tab, and the
+//! `Browser` that tracks the user's tabs and the one the agent works in.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use dashmap::{DashMap, DashSet};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub method: String,
+    pub params: Value,
+    pub session: Option<String>,
+}
+
+type Reply = oneshot::Sender<Result<Value, String>>;
+
+pub struct Cdp {
+    out: mpsc::UnboundedSender<Message>,
+    pending: Arc<DashMap<u64, (String, Reply)>>,
+    id: AtomicU64,
+    events: broadcast::Sender<Event>,
+}
+
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Cdp {
+    pub async fn connect(url: &str) -> Result<Arc<Self>, String> {
+        // A stuck handshake (Chrome busy, or a stale DevToolsActivePort) must not hang the task forever.
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(url))
+            .await
+            .map_err(|_| format!("Cannot connect to Chrome at {url}: no answer"))?
+            .map_err(|e| format!("Cannot connect to Chrome at {url}: {e}"))?;
+        let (mut sink, mut stream) = ws.split();
+        let (out, mut rx) = mpsc::unbounded_channel::<Message>();
+        let pending: Arc<DashMap<u64, (String, Reply)>> = Arc::default();
+        let (events, _) = broadcast::channel(1024);
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if sink.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let p = pending.clone();
+        let ev = events.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                if let Some(id) = v["id"].as_u64() {
+                    if let Some((_, (method, tx))) = p.remove(&id) {
+                        let r = match v.get("error") {
+                            Some(e) => Err(format!("{method}: {}", e["message"].as_str().unwrap_or("error"))),
+                            None => Ok(v["result"].clone()),
+                        };
+                        let _ = tx.send(r);
+                    }
+                } else if let Some(method) = v["method"].as_str() {
+                    let _ = ev.send(Event { method: method.into(), params: v["params"].clone(), session: v["sessionId"].as_str().map(Into::into) });
+                }
+            }
+            // Socket closed: fail everything still waiting.
+            let ids: Vec<u64> = p.iter().map(|e| *e.key()).collect();
+            for id in ids {
+                if let Some((_, (_, tx))) = p.remove(&id) {
+                    let _ = tx.send(Err("Chrome connection closed".into()));
+                }
+            }
+            let _ = ev.send(Event { method: "Ottoman.closed".into(), params: Value::Null, session: None });
+        });
+        Ok(Arc::new(Self { out, pending, id: AtomicU64::new(0), events }))
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.out.is_closed()
+    }
+
+    pub async fn send(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, String> {
+        let id = self.id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(id, (method.into(), tx));
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        if self.out.send(Message::Text(msg.to_string().into())).is_err() {
+            self.pending.remove(&id);
+            return Err("Chrome connection closed".into());
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("Chrome connection closed".into()),
+            Err(_) => {
+                self.pending.remove(&id);
+                Err(format!("{method} timed out"))
+            }
+        }
+    }
+}
+
+/// Waits for the first event matching `pred`, or None after `timeout`.
+pub async fn wait_event(rx: &mut broadcast::Receiver<Event>, timeout: Duration, mut pred: impl FnMut(&Event) -> bool) -> Option<Event> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(e) if pred(&e) => return Some(e),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dialog {
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub target_id: String,
+    pub title: String,
+    pub url: String,
+    pub own: bool,
+}
+
+/// How to open a tab at `about:blank#ottoman-<nonce>`. The app launches chrome.exe with the profile so the tab lands
+/// in that profile's existing window (CDP cannot choose a window); tests use CDP's Target.createTarget.
+#[derive(Clone)]
+pub enum Opener {
+    Cdp,
+    Chrome { profile: String },
+}
+
+#[derive(Default)]
+struct Active {
+    target: String,
+    session: String,
+}
+
+/// Tracks the user's Chrome tabs and the one the agent is working in. Tabs the agent opened (or was told to use)
+/// are its own; the user's other tabs are only listed until the agent switches to one.
+pub struct Browser {
+    pub cdp: Arc<Cdp>,
+    opener: Mutex<Opener>,
+    active: Mutex<Active>,
+    own: DashSet<String>,
+    sessions: DashMap<String, String>,
+    dialog: Mutex<Option<Dialog>>,
+    /// Set when a link opened a new tab and the agent was moved to it.
+    notice: Mutex<String>,
+}
+
+impl Browser {
+    /// Connects and adopts the agent's first tab: the one opened at `#ottoman-<nonce>`, or a new one.
+    pub async fn connect(ws_url: &str, opener: Opener, nonce: Option<String>) -> Result<Arc<Self>, String> {
+        let cdp = Cdp::connect(ws_url).await?;
+        let b = Arc::new(Self {
+            cdp: cdp.clone(),
+            opener: Mutex::new(opener),
+            active: Mutex::default(),
+            own: DashSet::new(),
+            sessions: DashMap::new(),
+            dialog: Mutex::new(None),
+            notice: Mutex::new(String::new()),
+        });
+        let weak = Arc::downgrade(&b);
+        let mut rx = cdp.subscribe();
+        tokio::spawn(async move {
+            while let Ok(e) = rx.recv().await {
+                let Some(b) = weak.upgrade() else { break };
+                b.on_event(e).await;
+            }
+        });
+        // Chrome may first ask the user to Allow this connection, so give the first command time.
+        cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None, Duration::from_secs(90)).await?;
+        match nonce {
+            Some(n) => {
+                let t = b.wait_for_nonce(&n).await?;
+                b.adopt(&t).await?;
+            }
+            None => b.ensure_window().await?,
+        }
+        Ok(b)
+    }
+
+    async fn on_event(self: &Arc<Self>, e: Event) {
+        let mine = |s: &Option<String>| s.as_deref() == Some(self.active.lock().unwrap().session.as_str());
+        match e.method.as_str() {
+            "Page.javascriptDialogOpening" if mine(&e.session) => {
+                *self.dialog.lock().unwrap() =
+                    Some(Dialog { kind: e.params["type"].as_str().unwrap_or("alert").into(), message: e.params["message"].as_str().unwrap_or("").into() });
+            }
+            "Page.javascriptDialogClosed" if mine(&e.session) => *self.dialog.lock().unwrap() = None,
+            "Target.targetDestroyed" => {
+                let t = e.params["targetId"].as_str().unwrap_or("");
+                self.sessions.remove(t);
+                self.own.remove(t);
+            }
+            "Target.detachedFromTarget" => {
+                // Debugging can be cancelled from Chrome's banner; forget the session so the next command re-attaches.
+                let s = e.params["sessionId"].as_str().unwrap_or("");
+                self.sessions.retain(|_, v| v != s);
+            }
+            "Target.targetCreated" => {
+                // Follow tabs opened by the page we are driving (target=_blank, window.open).
+                let t = &e.params["targetInfo"];
+                let active = self.active.lock().unwrap().target.clone();
+                if t["type"] == "page" && !active.is_empty() && t["openerId"].as_str() == Some(active.as_str()) {
+                    let id = t["targetId"].as_str().unwrap_or("").to_string();
+                    let url = t["url"].as_str().unwrap_or("").to_string();
+                    self.own.insert(id.clone());
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        if me.use_target(&id).await.is_ok() {
+                            *me.notice.lock().unwrap() = format!("A new tab opened ({url}) and is now the active tab.");
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn wait_for_nonce(&self, nonce: &str) -> Result<String, String> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let r = self.cdp.send("Target.getTargets", json!({}), None, TIMEOUT).await?;
+            if let Some(t) = r["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["type"] == "page" && t["url"].as_str().unwrap_or("").contains(&format!("#ottoman-{nonce}")))
+            {
+                return Ok(t["targetId"].as_str().unwrap_or("").into());
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Err("Chrome did not open the new tab.".into())
+    }
+
+    pub fn set_opener(&self, o: Opener) {
+        *self.opener.lock().unwrap() = o;
+    }
+
+    pub fn profile(&self) -> Option<String> {
+        match &*self.opener.lock().unwrap() {
+            Opener::Chrome { profile } => Some(profile.clone()),
+            Opener::Cdp => None,
+        }
+    }
+
+    async fn open_own_tab(&self) -> Result<(), String> {
+        let nonce = crate::chrome::nonce();
+        let opener = self.opener.lock().unwrap().clone();
+        let t = match opener {
+            Opener::Cdp => {
+                let r = self.cdp.send("Target.createTarget", json!({ "url": format!("about:blank#ottoman-{nonce}") }), None, TIMEOUT).await?;
+                r["targetId"].as_str().ok_or("Chrome did not open the new tab.")?.to_string()
+            }
+            Opener::Chrome { profile } => {
+                crate::chrome::open_tab(&profile, &nonce)?;
+                self.wait_for_nonce(&nonce).await?
+            }
+        };
+        self.adopt(&t).await
+    }
+
+    /// Makes a tab the agent's own (including one the user opened earlier) and switches to it.
+    pub async fn adopt(&self, target: &str) -> Result<(), String> {
+        self.own.insert(target.into());
+        self.use_target(target).await
+    }
+
+    /// Opens a new agent tab if the user closed all of the agent's tabs.
+    pub async fn ensure_window(&self) -> Result<(), String> {
+        if self.all_tabs().await?.iter().any(|t| t.own) {
+            return Ok(());
+        }
+        self.open_own_tab().await
+    }
+
+    /// Opens a new agent tab in the profile's existing window and loads `url` in it.
+    pub async fn new_tab(&self, url: &str) -> Result<(), String> {
+        self.open_own_tab().await?;
+        let mut rx = self.cdp.subscribe();
+        self.send("Page.navigate", json!({ "url": url })).await?;
+        self.wait_load(&mut rx, Duration::from_secs(10)).await;
+        Ok(())
+    }
+
+    /// Every normal tab in Chrome, the user's included.
+    pub async fn all_tabs(&self) -> Result<Vec<Tab>, String> {
+        let r = self.cdp.send("Target.getTargets", json!({}), None, TIMEOUT).await?;
+        Ok(r["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page")
+            .filter(|t| {
+                let u = t["url"].as_str().unwrap_or("");
+                !u.starts_with("devtools:") && !u.starts_with("chrome://inspect")
+            })
+            .map(|t| {
+                let id = t["targetId"].as_str().unwrap_or("").to_string();
+                Tab { own: self.own.contains(&id), target_id: id, title: t["title"].as_str().unwrap_or("").into(), url: t["url"].as_str().unwrap_or("").into() }
+            })
+            .collect())
+    }
+
+    pub async fn use_target(&self, target: &str) -> Result<(), String> {
+        let sid = match self.sessions.get(target).map(|s| s.clone()) {
+            Some(s) => s,
+            None => {
+                let r = self.cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None, TIMEOUT).await?;
+                let sid = r["sessionId"].as_str().ok_or("Chrome did not attach to the tab.")?.to_string();
+                self.sessions.insert(target.into(), sid.clone());
+                for m in ["Page.enable", "DOM.enable", "Runtime.enable", "Accessibility.enable"] {
+                    self.cdp.send(m, json!({}), Some(&sid), TIMEOUT).await?;
+                }
+                sid
+            }
+        };
+        *self.active.lock().unwrap() = Active { target: target.into(), session: sid };
+        *self.dialog.lock().unwrap() = None;
+        self.cdp.send("Target.activateTarget", json!({ "targetId": target }), None, TIMEOUT).await?;
+        Ok(())
+    }
+
+    pub fn target(&self) -> String {
+        self.active.lock().unwrap().target.clone()
+    }
+
+    pub fn session(&self) -> String {
+        self.active.lock().unwrap().session.clone()
+    }
+
+    pub fn dialog(&self) -> Option<Dialog> {
+        self.dialog.lock().unwrap().clone()
+    }
+
+    pub fn clear_dialog(&self) {
+        *self.dialog.lock().unwrap() = None;
+    }
+
+    pub fn take_notice(&self) -> String {
+        std::mem::take(&mut *self.notice.lock().unwrap())
+    }
+
+    /// Sends to the active tab, re-attaching first if its session was dropped.
+    pub async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.send_t(method, params, TIMEOUT).await
+    }
+
+    pub async fn send_t(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let target = self.target();
+        if !target.is_empty() && !self.sessions.contains_key(&target) {
+            self.use_target(&target).await?;
+        }
+        let session = self.session();
+        self.cdp.send(method, params, Some(&session), timeout).await
+    }
+
+    /// Waits for the active tab's next load event (subscribe before acting), or `timeout`.
+    pub async fn wait_load(&self, rx: &mut broadcast::Receiver<Event>, timeout: Duration) {
+        let session = self.session();
+        wait_event(rx, timeout, |e| e.method == "Page.loadEventFired" && e.session.as_deref() == Some(&session)).await;
+    }
+
+    /// Runs an input action that may open a native dialog. Chrome blocks the input call until the dialog is handled,
+    /// so this returns as soon as a dialog appears instead of hanging.
+    pub async fn race_dialog(&self, action: impl Future<Output = Result<Value, String>>) -> Result<Option<Dialog>, String> {
+        let mut rx = self.cdp.subscribe();
+        let session = self.session();
+        tokio::select! {
+            r = action => r.map(|_| None),
+            Some(e) = wait_event(&mut rx, Duration::from_secs(3600), |e| e.method == "Page.javascriptDialogOpening" && e.session.as_deref() == Some(&session)) => {
+                let d = Dialog { kind: e.params["type"].as_str().unwrap_or("alert").into(), message: e.params["message"].as_str().unwrap_or("").into() };
+                *self.dialog.lock().unwrap() = Some(d.clone());
+                Ok(Some(d))
+            }
+        }
+    }
+
+    /// The page's URL, read from the browser, not the page: page scripts hang while a dialog is open.
+    pub async fn url(&self) -> String {
+        let target = self.target();
+        if target.is_empty() {
+            return String::new();
+        }
+        self.cdp
+            .send("Target.getTargetInfo", json!({ "targetId": target }), None, TIMEOUT)
+            .await
+            .ok()
+            .and_then(|r| r["targetInfo"]["url"].as_str().map(Into::into))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+pub mod mock {
+    //! A fake Chrome: a WebSocket server that answers CDP commands with a user-supplied function.
+    use super::*;
+    use tokio::net::TcpListener;
+
+    pub type Handler = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+    /// Starts the fake and returns its ws URL plus a sender for pushing events to the client.
+    pub async fn serve(handler: Handler) -> (String, mpsc::UnboundedSender<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (push, mut pushed) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            loop {
+                tokio::select! {
+                    Some(ev) = pushed.recv() => { let _ = sink.send(Message::Text(ev.to_string().into())).await; }
+                    m = stream.next() => {
+                        let Some(Ok(Message::Text(t))) = m else { break };
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        let method = v["method"].as_str().unwrap_or("");
+                        let reply = match handler(method, &v["params"]) {
+                            Ok(r) => json!({ "id": v["id"], "result": r }),
+                            Err(e) => json!({ "id": v["id"], "error": { "message": e } }),
+                        };
+                        let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+        });
+        (url, push)
+    }
+
+    /// A handler for a Chrome with one page tab, `T1`, that answers the usual setup commands.
+    pub fn one_tab(extra: impl Fn(&str, &Value) -> Option<Result<Value, String>> + Send + Sync + 'static) -> Handler {
+        Arc::new(move |m, p| {
+            if let Some(r) = extra(m, p) {
+                return r;
+            }
+            Ok(match m {
+                "Target.getTargets" => json!({ "targetInfos": [
+                    { "targetId": "T1", "type": "page", "title": "Demo", "url": "http://localhost/#ottoman-x" },
+                    { "targetId": "U1", "type": "page", "title": "User tab", "url": "https://mail.example/" },
+                    { "targetId": "D1", "type": "page", "title": "DevTools", "url": "devtools://devtools/x" },
+                ] }),
+                "Target.attachToTarget" => json!({ "sessionId": format!("S-{}", p["targetId"].as_str().unwrap_or("")) }),
+                "Target.createTarget" => json!({ "targetId": "T1" }),
+                "Target.getTargetInfo" => json!({ "targetInfo": { "url": "http://localhost/page" } }),
+                _ => json!({}),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connects_adopts_and_lists_tabs() {
+        let (url, _push) = mock::serve(mock::one_tab(|_, _| None)).await;
+        let b = Browser::connect(&url, Opener::Cdp, Some("x".into())).await.unwrap();
+        assert_eq!(b.target(), "T1");
+        assert_eq!(b.session(), "S-T1");
+        let tabs = b.all_tabs().await.unwrap();
+        assert_eq!(tabs.len(), 2, "devtools tabs are hidden");
+        assert!(tabs[0].own && !tabs[1].own);
+        assert_eq!(b.url().await, "http://localhost/page");
+    }
+
+    #[tokio::test]
+    async fn errors_carry_the_method() {
+        let (url, _push) = mock::serve(mock::one_tab(|m, _| (m == "Page.navigate").then(|| Err("boom".into())))).await;
+        let b = Browser::connect(&url, Opener::Cdp, Some("x".into())).await.unwrap();
+        assert_eq!(b.send("Page.navigate", json!({})).await, Err("Page.navigate: boom".into()));
+    }
+
+    #[tokio::test]
+    async fn race_dialog_returns_when_a_dialog_opens() {
+        let (url, push) = mock::serve(mock::one_tab(|_, _| None)).await;
+        let b = Browser::connect(&url, Opener::Cdp, Some("x".into())).await.unwrap();
+        let push2 = push.clone();
+        let hang = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            push2
+                .send(json!({ "method": "Page.javascriptDialogOpening", "sessionId": "S-T1", "params": { "type": "confirm", "message": "Delete?" } }))
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Value::Null)
+        };
+        let d = tokio::time::timeout(Duration::from_secs(5), b.race_dialog(hang)).await.unwrap().unwrap();
+        assert_eq!(d, Some(Dialog { kind: "confirm".into(), message: "Delete?".into() }));
+        assert!(b.dialog().is_some());
+    }
+}

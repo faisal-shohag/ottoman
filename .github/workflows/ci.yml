@@ -15,23 +15,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
 
-      - run: pnpm install --frozen-lockfile
-      - run: node scripts/release.mjs check
-      - name: Typecheck and build frontend
-        run: pnpm build
-      - name: Unit tests (frontend)
-        run: pnpm test
-      - name: Unit tests (Rust)
-        working-directory: src-tauri
-        run: cargo test --locked
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Installer builds
+        shell: pwsh
+        run: ./scripts/build-msi.ps1

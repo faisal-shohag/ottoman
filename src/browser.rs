@@ -1,0 +1,877 @@
+//! Browser actions over CDP: a straight port of the old tools.ts handlers (hit-tested clicks, typing modes, risky
+//! Enter detection, "NOTHING CHANGED" checks, dialogs, file choosers) plus the human-like pointer from pointer.ts.
+
+use std::{sync::Arc, time::Duration};
+
+use base64::Engine;
+use serde_json::{Value, json};
+
+use crate::{
+    cdp::{Browser, Dialog},
+    files,
+    safety::{self, Gate},
+    snapshot::{self, Refs},
+};
+
+const MAX_LINES: usize = 400;
+
+// Text nodes act through their parent element, and labels through the control they label.
+const ELEMENT: &str = "let el = this.nodeType === 3 ? this.parentElement : this;
+  if (el.tagName === 'LABEL' && el.control) el = el.control;";
+
+// Injected into the page: one fixed, click-through host with a closed shadow root, so page styles cannot touch it and
+// elementFromPoint / real clicks ignore it (pointer-events: none). Idempotent; recreated after navigation.
+const ENSURE_OVERLAY: &str = r##"function () {
+  let host = document.getElementById('ottoman-overlay');
+  if (host && host.__ottoman) return host.__ottoman;
+  host = document.createElement('div');
+  host.id = 'ottoman-overlay';
+  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+  const root = host.attachShadow({ mode: 'closed' });
+  root.innerHTML = `<style>
+    .cur { position: fixed; left: 0; top: 0; width: 24px; height: 24px; transform: translate(-100px, -100px); filter: drop-shadow(0 1px 2px #0007); }
+    .rip { position: fixed; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; border: 3px solid #0F766E; opacity: 0; }
+    .rip.go { animation: rip .45s ease-out; }
+    @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
+    .hl { position: fixed; border: 2px solid #0F766E; border-radius: 6px; background: #0F766E14; opacity: 0; transition: opacity .2s; }
+    .glow { position: fixed; inset: 0; box-shadow: inset 0 0 0 3px #0F766E99, inset 0 0 28px #0F766E55; opacity: 0; transition: opacity .3s; }
+    .pill { position: fixed; right: 12px; bottom: 12px; background: #134E4A; color: #fff; font: 600 12px system-ui, sans-serif; padding: 6px 12px; border-radius: 14px; opacity: 0; transition: opacity .3s; }
+    .on { opacity: 1; }
+  </style>
+  <div class="glow"></div><div class="hl"></div><div class="rip"></div>
+  <svg class="cur" viewBox="0 0 24 24"><path d="M4 2 L4 19 L8.5 14.5 L11.5 21 L14 20 L11 13.5 L17.5 13.5 Z" fill="#0F766E" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+  <div class="pill">Ottoman is working…</div>`;
+  (document.body || document.documentElement).appendChild(host);
+  const $ = (s) => root.querySelector(s);
+  let idle;
+  host.__ottoman = {
+    move(x, y) { $('.cur').style.transform = 'translate(' + (x - 4) + 'px,' + (y - 2) + 'px)'; },
+    ripple(x, y) { const e = $('.rip'); e.style.left = x + 'px'; e.style.top = y + 'px'; e.classList.remove('go'); void e.offsetWidth; e.classList.add('go'); },
+    highlight(b) {
+      const e = $('.hl');
+      if (!b) return e.classList.remove('on');
+      Object.assign(e.style, { left: b.x - 3 + 'px', top: b.y - 3 + 'px', width: b.w + 6 + 'px', height: b.h + 6 + 'px' });
+      e.classList.add('on');
+    },
+    busy() {
+      $('.glow').classList.add('on'); $('.pill').classList.add('on');
+      clearTimeout(idle);
+      idle = setTimeout(() => { for (const s of ['.glow', '.pill', '.hl']) $(s).classList.remove('on'); }, 1500);
+    },
+    hide(hidden) { host.style.display = hidden ? 'none' : ''; },
+  };
+  return host.__ottoman;
+}"##;
+
+const CLICK_INFO: &str = r##"function (risky) { ELEMENT
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const target = el.closest('button,a,input,[role=button],[role=link],[role=menuitem]') || el;
+  const inside = (n, anc) => { for (; n; n = n.parentNode || n.host) if (n === anc) return true; return false; };
+  const deepHit = (x, y) => {
+    let h = el.ownerDocument.elementFromPoint(x, y);
+    while (h && h.shadowRoot) { const d = h.shadowRoot.elementFromPoint(x, y); if (!d || d === h) break; h = d; }
+    return h;
+  };
+  const box = el.getBoundingClientRect();
+  const spots = [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75], [0.15, 0.15], [0.85, 0.85]];
+  let pick = null;
+  for (const [fx, fy] of spots) {
+    const h = deepHit(box.x + box.width * fx, box.y + box.height * fy);
+    if (h && (inside(h, el) || inside(h, target))) { pick = [fx, fy]; break; }
+  }
+  let blocker = '', overlay = '';
+  if (!pick) {
+    const h = deepHit(box.x + box.width / 2, box.y + box.height / 2);
+    const text = h ? (h.innerText || h.getAttribute('aria-label') || h.tagName).trim().slice(0, 80) : '';
+    let real = false;
+    for (let n = h; n && n.nodeType === 1; n = n.parentNode?.nodeType === 11 ? n.parentNode.host : n.parentElement) {
+      const pos = getComputedStyle(n).position;
+      if (n.matches('[role=dialog],[role=alertdialog],[aria-modal=true],dialog') || pos === 'fixed' || pos === 'sticky') { real = true; break; }
+    }
+    if (real) blocker = text; else overlay = text;
+    pick = [0.5, 0.5];
+  }
+  const names = [target.innerText, target.value, target.getAttribute('aria-label'), target.getAttribute('title')].filter(Boolean).map((s) => String(s).trim());
+  const re = new RegExp(risky, 'i');
+  const label = (names.find((n) => re.test(n)) || names[0] || '').slice(0, 80);
+  const isLink = target.tagName === 'A' && target.hasAttribute('href');
+  return { label, isLink, risky: !isLink && re.test(names.join(' ')), fx: pick[0], fy: pick[1], blocker, overlay };
+}"##;
+
+const TYPE_PREP: &str = r##"function (text, clear) { ELEMENT
+  el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  let input = el;
+  while (input && input.tagName !== 'INPUT') input = input.parentNode || input.host;
+  if (input && input.type === 'password') return 'password';
+  if (input && /^(date|time|datetime-local|month|week|color|range)$/.test(input.type)) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'set';
+  }
+  el.focus();
+  let a = document.activeElement;
+  while (a && (a.shadowRoot?.activeElement || a.contentDocument?.activeElement)) a = a.shadowRoot?.activeElement || a.contentDocument.activeElement;
+  if (a !== el && !el.contains(a)) return 'unfocused';
+  if (clear) {
+    if (el.select) el.select();
+    else { const s = el.ownerDocument.getSelection(); s.removeAllRanges(); const rg = el.ownerDocument.createRange(); rg.selectNodeContents(el); s.addRange(rg); }
+  }
+  return 'focused';
+}"##;
+
+const SELECT: &str = r##"function (values) { ELEMENT
+  if (el.tagName !== 'SELECT') return 'not a native select; click it and then click the option';
+  const want = values.map((v) => v.toLowerCase().trim());
+  const matches = [...el.options].filter((o) => want.includes(o.value.toLowerCase()) || want.includes(o.text.toLowerCase().trim()));
+  if (!matches.length) return 'no matching option. Options: ' + [...el.options].map((o) => o.text).join(', ');
+  for (const o of el.options) o.selected = el.multiple ? matches.includes(o) : o === matches[0];
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return matches.map((o) => o.text);
+}"##;
+
+const RISKY_ENTER: &str = r##"(() => {
+  let a = document.activeElement;
+  while (a?.shadowRoot?.activeElement || a?.contentDocument?.activeElement) a = a.shadowRoot?.activeElement || a.contentDocument.activeElement;
+  if (!a) return null;
+  if (a.form && a.tagName !== 'TEXTAREA') {
+    const b = a.form.querySelector('button:not([type=button]),input[type=submit]');
+    return b ? { kind: 'form', label: (b.innerText || b.value || b.getAttribute('aria-label') || 'Submit').trim() } : null;
+  }
+  if (a.isContentEditable || a.tagName === 'TEXTAREA' || a.getAttribute('role') === 'textbox') {
+    const hint = [a.getAttribute('aria-label'), a.getAttribute('placeholder'), a.dataset?.placeholder, a.closest('[aria-label]')?.getAttribute('aria-label')].filter(Boolean).join(' ');
+    if (a.getAttribute('role') === 'searchbox' || a.closest('[role=search]') || /search|find|filter/i.test(hint)) return null;
+    return { kind: 'box', label: hint.trim().slice(0, 60) || 'text box' };
+  }
+  return null;
+})()"##;
+
+const READ_PAGE: &str = r##"(() => { let t = document.body.innerText; for (const f of document.querySelectorAll('iframe')) { try { t += '\n[iframe]\n' + f.contentDocument.body.innerText; } catch {} } for (const p of document.querySelectorAll('input[type=password]')) { if (p.value) t = t.split(p.value).join('•••'); } return document.title + '\n' + location.href + '\n\n' + t; })()"##;
+
+fn js(src: &str) -> String {
+    src.replace("ELEMENT", ELEMENT)
+}
+
+/// Adds a scheme to bare addresses: http for local hosts, https otherwise.
+pub fn normalize_url(url: &str) -> String {
+    let lower = url.to_lowercase();
+    if ["http:", "https:", "file:", "about:", "data:", "chrome:"].iter().any(|s| lower.starts_with(s)) {
+        return url.into();
+    }
+    let local = lower.starts_with("localhost") || lower.starts_with("127.") || regex::Regex::new(r"^\d+\.\d+\.\d+\.\d+").unwrap().is_match(&lower);
+    format!("{}://{url}", if local { "http" } else { "https" })
+}
+
+/// Points from `from` to `to` (excluding the start), eased in and out; 8 to 20 steps depending on distance.
+pub fn eased_path(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    let dist = (to.0 - from.0).hypot(to.1 - from.1);
+    let steps = (dist / 40.0).round().clamp(8.0, 20.0) as usize;
+    let ease = |t: f64| if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
+    (1..=steps)
+        .map(|i| {
+            let e = ease(i as f64 / steps as f64);
+            (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BoxRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// The browser the agent drives, with the refs and screenshot from its latest view.
+pub struct Web {
+    pub b: Arc<Browser>,
+    refs: Refs,
+    /// Viewport size and scroll at the last frame the planner saw; a grid point is refused if it moved since.
+    shot: Option<String>,
+    pos: Option<(f64, f64)>,
+    pub show_cursor: bool,
+}
+
+pub enum Outcome {
+    Text(String),
+    /// Image saved for the user (the model also sees it).
+    Image {
+        text: String,
+        jpeg: Vec<u8>,
+    },
+}
+
+impl Web {
+    pub fn new(b: Arc<Browser>, show_cursor: bool) -> Self {
+        Self { b, refs: Refs::new(), shot: None, pos: None, show_cursor }
+    }
+
+    pub async fn scope(&self) -> String {
+        self.b.url().await
+    }
+
+    /// Snapshot text; the refs replace the previous ones.
+    pub async fn look(&mut self) -> Result<String, String> {
+        let (text, refs) = snapshot::snapshot(&self.b, MAX_LINES).await?;
+        self.refs = refs;
+        Ok(text)
+    }
+
+    /// A screenshot of the viewport, squared for the 0-1000 grid, and remembered for grid clicks.
+    pub async fn frame(&mut self) -> Result<Vec<u8>, String> {
+        let data = self.hidden(|b| async move { b.send("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 60 })).await }).await?;
+        self.shot = Some(self.viewport().await?);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?)
+    }
+
+    async fn viewport(&self) -> Result<String, String> {
+        let m = self.b.send("Page.getLayoutMetrics", json!({})).await?;
+        let v = &m["cssLayoutViewport"];
+        Ok(format!("{},{},{},{}", v["clientWidth"], v["clientHeight"], v["pageX"], v["pageY"]))
+    }
+
+    async fn grid_point(&self, x: f64, y: f64) -> Result<(f64, f64), String> {
+        let now = self.viewport().await?;
+        let shot = self.shot.as_ref().ok_or("No screenshot of this page yet. Use look first, then click X Y.")?;
+        if now != *shot {
+            return Err("The page moved or resized since the last screenshot. Look again, then click X Y again.".into());
+        }
+        let n: Vec<f64> = now.split(',').map(|s| s.parse().unwrap_or(0.0)).collect();
+        let (w, h) = (n[0], n[1]);
+        let side = w.max(h);
+        let p = (x / 1000.0 * side, y / 1000.0 * side);
+        if p.0 < 0.0 || p.1 < 0.0 || p.0 > w || p.1 > h {
+            return Err("That point is outside the page (in the black padding of the screenshot). Look again and pick a point on the page.".into());
+        }
+        Ok(p)
+    }
+
+    async fn call(&self, r: usize, f: &str, args: Vec<Value>) -> Result<Value, String> {
+        let backend = *self.refs.get(&r).ok_or_else(|| format!("Unknown ref {r}. Look again."))?;
+        let obj = self
+            .b
+            .send("DOM.resolveNode", json!({ "backendNodeId": backend }))
+            .await
+            .map_err(|_| format!("Element {r} is gone (page changed). Look again."))?;
+        let r = self
+            .b
+            .send(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": obj["object"]["objectId"], "functionDeclaration": js(f), "arguments": args.into_iter().map(|v| json!({ "value": v })).collect::<Vec<_>>(), "returnByValue": true }),
+            )
+            .await?;
+        if let Some(e) = r.get("exceptionDetails") {
+            return Err(e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or("script error").into());
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// Bounding box of an element in main-frame viewport coordinates (what CDP input uses).
+    async fn rect(&self, r: usize) -> Result<BoxRect, String> {
+        let backend = *self.refs.get(&r).ok_or_else(|| format!("Unknown ref {r}. Look again."))?;
+        let q = self.b.send("DOM.getContentQuads", json!({ "backendNodeId": backend })).await?;
+        let quad: Vec<f64> = q["quads"][0].as_array().ok_or(format!("Element {r} is not visible."))?.iter().filter_map(Value::as_f64).collect();
+        if quad.len() < 8 {
+            return Err(format!("Element {r} is not visible."));
+        }
+        let xs = [quad[0], quad[2], quad[4], quad[6]];
+        let ys = [quad[1], quad[3], quad[5], quad[7]];
+        let (x, y) = (xs.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MAX, f64::min));
+        Ok(BoxRect { x, y, w: xs.iter().cloned().fold(f64::MIN, f64::max) - x, h: ys.iter().cloned().fold(f64::MIN, f64::max) - y })
+    }
+
+    async fn center(&self, r: usize) -> Result<(f64, f64), String> {
+        let b = self.rect(r).await?;
+        Ok((b.x + b.w / 2.0, b.y + b.h / 2.0))
+    }
+
+    async fn scroll_into_view(&self, r: usize) -> Result<(), String> {
+        self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }", vec![]).await.map(|_| ())
+    }
+
+    // --- pointer ------------------------------------------------------------------------------------------------
+
+    async fn overlay(&self, call: &str) {
+        if !self.show_cursor {
+            return;
+        }
+        // Never let the overlay break an action (a page with a strict CSP or mid-navigation).
+        let _ = self.b.send_t("Runtime.evaluate", json!({ "expression": format!("({ENSURE_OVERLAY})().{call}") }), Duration::from_secs(5)).await;
+    }
+
+    async fn hidden<F, Fut>(&self, f: F) -> Result<Value, String>
+    where
+        F: FnOnce(Arc<Browser>) -> Fut,
+        Fut: Future<Output = Result<Value, String>>,
+    {
+        self.overlay("hide(true)").await;
+        let r = f(self.b.clone()).await;
+        self.overlay("hide(false)").await;
+        r
+    }
+
+    /// Glides to (x, y). The first move starts a little up and to the left, like a hand coming in.
+    async fn move_to(&mut self, x: f64, y: f64, buttons: u8) -> Result<(), String> {
+        let from = self.pos.unwrap_or(((x - 120.0).max(0.0), (y - 80.0).max(0.0)));
+        self.overlay("busy()").await;
+        for (px, py) in eased_path(from, (x, y)) {
+            let mut ev = json!({ "type": "mouseMoved", "x": px, "y": py, "buttons": buttons });
+            if buttons != 0 {
+                ev["button"] = json!("left");
+            }
+            self.b.send("Input.dispatchMouseEvent", ev).await?;
+            self.overlay(&format!("move({px}, {py})")).await;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        self.pos = Some((x, y));
+        Ok(())
+    }
+
+    /// Moves to the point and clicks. Returns a dialog if the click opened one.
+    async fn mouse_click(&mut self, x: f64, y: f64, right: bool, count: u8, highlight: Option<BoxRect>) -> Result<Option<Dialog>, String> {
+        if let Some(b) = highlight {
+            self.overlay(&format!("highlight({{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}})", b.x, b.y, b.w, b.h)).await;
+        }
+        self.move_to(x, y, 0).await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let button = if right { "right" } else { "left" };
+        let mut dialog = None;
+        // A real double-click is two press/release pairs with clickCount 1 then 2.
+        for n in 1..=count {
+            self.b.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n })).await?;
+            dialog = self
+                .b
+                .race_dialog(self.b.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n })))
+                .await?;
+            if dialog.is_some() {
+                break;
+            }
+        }
+        if dialog.is_none() {
+            self.overlay(&format!("ripple({x}, {y})")).await;
+            self.overlay("highlight(null)").await;
+        }
+        Ok(dialog)
+    }
+
+    async fn wheel(&mut self, x: f64, y: f64, dy: f64) -> Result<(), String> {
+        self.move_to(x, y, 0).await?;
+        self.b.send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy })).await.map(|_| ())
+    }
+
+    // --- settling -----------------------------------------------------------------------------------------------
+
+    async fn eval(&self, expr: &str) -> Result<Value, String> {
+        let r = self.b.send_t("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), Duration::from_secs(5)).await?;
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// Lets navigation or re-rendering triggered by an action settle before the next look.
+    async fn settle(&self) {
+        let mut rx = self.b.cdp.subscribe();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if self.b.dialog().is_some() {
+            return;
+        }
+        if self.eval("document.readyState").await.ok().and_then(|v| v.as_str().map(String::from)).as_deref() != Some("complete") {
+            self.b.wait_load(&mut rx, Duration::from_secs(10)).await;
+        }
+    }
+
+    /// Cheap fingerprint of the page, to tell whether an action did anything.
+    async fn signature(&self) -> Option<String> {
+        self.eval("location.href + '|' + document.body.innerText.length + '|' + document.getElementsByTagName('*').length")
+            .await
+            .ok()?
+            .as_str()
+            .map(String::from)
+    }
+
+    /// Lets the page settle, then reports. With `before`, also says when nothing changed.
+    async fn after(&self, mut prefix: String, before: Option<String>) -> Result<String, String> {
+        self.settle().await;
+        if let Some(d) = self.b.dialog() {
+            return Ok(format!("{prefix}\nA {} dialog opened: \"{}\". Use dialog accept or dialog dismiss.", d.kind, d.message));
+        }
+        if let Some(before) = before {
+            // Single-page apps can take a moment to react; recheck briefly before calling it a no-op.
+            let mut same = true;
+            for _ in 0..4 {
+                same = self.signature().await.as_ref() == Some(&before);
+                if !same {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if same {
+                prefix += " NOTHING CHANGED on the page after this (same address and content). Do not repeat it; try a different element, read, or look.";
+            }
+        }
+        Ok(prefix)
+    }
+
+    async fn press_key(&self, combo: &str) -> Result<(), String> {
+        let mut parts: Vec<&str> = combo.split('+').collect();
+        let key = parts.pop().unwrap_or("");
+        let mods = parts.iter().fold(0u8, |m, p| {
+            m | match p.to_lowercase().as_str() {
+                "alt" => 1,
+                "control" | "ctrl" => 2,
+                "meta" => 4,
+                "shift" => 8,
+                _ => 0,
+            }
+        });
+        let known: Option<(&str, u32, Option<&str>)> = match key {
+            "Enter" => Some(("Enter", 13, Some("\r"))),
+            "Tab" => Some(("Tab", 9, None)),
+            "Escape" => Some(("Escape", 27, None)),
+            "Backspace" => Some(("Backspace", 8, None)),
+            "Delete" => Some(("Delete", 46, None)),
+            "ArrowUp" => Some(("ArrowUp", 38, None)),
+            "ArrowDown" => Some(("ArrowDown", 40, None)),
+            "ArrowLeft" => Some(("ArrowLeft", 37, None)),
+            "ArrowRight" => Some(("ArrowRight", 39, None)),
+            "PageUp" => Some(("PageUp", 33, None)),
+            "PageDown" => Some(("PageDown", 34, None)),
+            "Home" => Some(("Home", 36, None)),
+            "End" => Some(("End", 35, None)),
+            "Space" => Some((" ", 32, Some(" "))),
+            _ => None,
+        };
+        let (k, code, text) = match known {
+            Some((k, c, t)) => (k.to_string(), c, t.map(String::from)),
+            None => (key.to_string(), key.to_uppercase().chars().next().map(|c| c as u32).unwrap_or(0), (mods & !8 == 0).then(|| key.to_string())),
+        };
+        let code_name = if key.chars().count() == 1 { format!("Key{}", key.to_uppercase()) } else { k.clone() };
+        let mut down = json!({ "type": if text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": k, "code": code_name, "windowsVirtualKeyCode": code, "modifiers": mods });
+        if let Some(t) = text {
+            down["text"] = json!(t);
+        }
+        self.b.send("Input.dispatchKeyEvent", down).await?;
+        self.b
+            .race_dialog(
+                self.b
+                    .send("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k, "code": code_name, "windowsVirtualKeyCode": code, "modifiers": mods })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Describes what pressing Enter in the focused field would do, if that is risky: submit a form whose submit
+    /// button is risky, or send from a text box outside a form (social sites post on Enter). Search boxes are exempt.
+    async fn risky_enter(&self) -> Result<String, String> {
+        let r = self.eval(RISKY_ENTER).await?;
+        if r.is_null() {
+            return Ok(String::new());
+        }
+        let label = r["label"].as_str().unwrap_or("").to_string();
+        Ok(if r["kind"] == "box" {
+            format!("Press Enter to send in \"{label}\"")
+        } else if safety::is_risky(&label) {
+            format!("Press Enter to submit (\"{label}\")")
+        } else {
+            String::new()
+        })
+    }
+
+    async fn gate(&self, gate: &Gate, action: &str, regex_hit: bool, frame: Option<&[u8]>) -> Option<String> {
+        let scope = self.scope().await;
+        gate.check(action, &scope, &safety::place(&scope, ""), regex_hit, frame).await
+    }
+
+    // --- actions ------------------------------------------------------------------------------------------------
+
+    pub async fn navigate(&mut self, url: &str) -> Result<String, String> {
+        let mut rx = self.b.cdp.subscribe();
+        let r = self.b.send("Page.navigate", json!({ "url": normalize_url(url) })).await?;
+        if let Some(e) = r["errorText"].as_str() {
+            return Err(format!("Navigation failed: {e}"));
+        }
+        self.b.wait_load(&mut rx, Duration::from_secs(15)).await;
+        Ok(format!("Opened {}.", normalize_url(url)))
+    }
+
+    pub async fn back(&mut self) -> Result<String, String> {
+        self.b.send("Runtime.evaluate", json!({ "expression": "history.back()" })).await?;
+        self.after("Went back.".into(), None).await
+    }
+
+    pub async fn click(&mut self, gate: &Gate, r: usize, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
+        let info = self.call(r, CLICK_INFO, vec![json!(safety::RISKY.as_str().trim_start_matches("(?i)"))]).await?;
+        let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
+        let label = s("label");
+        if !s("blocker").is_empty() {
+            return Ok(format!("Not clicked: element {r} is covered by \"{}\" (a popup, dialog or fixed bar). Close it or scroll first.", s("blocker")));
+        }
+        if !info["isLink"].as_bool().unwrap_or(false)
+            && let Some(declined) = self.gate(gate, &format!("Click \"{label}\""), info["risky"].as_bool().unwrap_or(false), frame).await
+        {
+            return Ok(declined);
+        }
+        let b = self.rect(r).await?;
+        let before = self.signature().await;
+        let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
+        self.mouse_click(b.x + b.w * fx, b.y + b.h * fy, right, if double { 2 } else { 1 }, Some(b)).await?;
+        let via = if s("overlay").is_empty() { String::new() } else { format!(" (through \"{}\" layered on top)", s("overlay")) };
+        let kind = if double {
+            "Double-clicked"
+        } else if right {
+            "Right-clicked"
+        } else {
+            "Clicked"
+        };
+        self.after(format!("{kind} \"{label}\"{via}."), before).await
+    }
+
+    pub async fn click_at(&mut self, gate: &Gate, x: f64, y: f64, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
+        let (cx, cy) = self.grid_point(x, y).await?;
+        let label = self
+            .eval(&format!(
+                "(() => {{ const e = document.elementFromPoint({cx}, {cy})?.closest('button,a,input,[role=button]') || document.elementFromPoint({cx}, {cy});
+                 return e ? [e.innerText, e.value, e.getAttribute('aria-label'), e.getAttribute('title')].filter(Boolean).join(' ').trim().slice(0, 80) : ''; }})()"
+            ))
+            .await?;
+        let label = label.as_str().unwrap_or("").to_string();
+        if let Some(declined) = self.gate(gate, &format!("Click \"{label}\""), safety::is_risky(&label), frame).await {
+            return Ok(declined);
+        }
+        let before = self.signature().await;
+        self.mouse_click(cx, cy, right, if double { 2 } else { 1 }, None).await?;
+        self.after(format!("Clicked at {},{}.", cx.round(), cy.round()), before).await
+    }
+
+    pub async fn hover(&mut self, r: Option<usize>, point: Option<(f64, f64)>) -> Result<String, String> {
+        let (x, y) = match (r, point) {
+            (Some(r), _) => {
+                self.scroll_into_view(r).await?;
+                self.center(r).await?
+            }
+            (None, Some((x, y))) => self.grid_point(x, y).await?,
+            _ => return Err("hover needs a ref or a point.".into()),
+        };
+        self.move_to(x, y, 0).await?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.after("Hovering.".into(), None).await
+    }
+
+    pub async fn drag(
+        &mut self,
+        from: (Option<usize>, Option<(f64, f64)>),
+        to: (Option<usize>, Option<(f64, f64)>),
+        by: Option<(f64, f64)>,
+    ) -> Result<String, String> {
+        let from_pt = match from {
+            (Some(r), _) => {
+                self.scroll_into_view(r).await?;
+                self.center(r).await?
+            }
+            (None, Some((x, y))) => self.grid_point(x, y).await?,
+            _ => return Err("drag needs a start.".into()),
+        };
+        let to_pt = match (to, by) {
+            (_, Some((dx, dy))) => (from_pt.0 + dx, from_pt.1 + dy),
+            ((Some(r), _), _) => self.center(r).await?,
+            ((None, Some((x, y))), _) => self.grid_point(x, y).await?,
+            _ => return Err("drag needs an end.".into()),
+        };
+        let before = self.signature().await;
+        self.move_to(from_pt.0, from_pt.1, 0).await?;
+        self.b.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": from_pt.0, "y": from_pt.1, "button": "left", "clickCount": 1 })).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.move_to(to_pt.0, to_pt.1, 1).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.b.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": to_pt.0, "y": to_pt.1, "button": "left", "clickCount": 1 })).await?;
+        self.after("Dragged.".into(), before).await
+    }
+
+    pub async fn type_text(&mut self, gate: &Gate, r: usize, text: &str, clear: bool, enter: bool, frame: Option<&[u8]>) -> Result<String, String> {
+        let mode = self.call(r, TYPE_PREP, vec![json!(text), json!(clear)]).await?;
+        let mode = mode.as_str().unwrap_or("");
+        if mode == "password" {
+            return Err("That is a password field. Ottoman never types passwords; ask the user to type it themselves in the browser.".into());
+        }
+        if mode == "unfocused" {
+            // Not focusable by script (a label or wrapper); a real click usually focuses the right field.
+            let (x, y) = self.center(r).await?;
+            self.mouse_click(x, y, false, 1, None).await?;
+            if clear {
+                self.press_key("Control+A").await?;
+            }
+        }
+        if mode != "set" {
+            if !text.is_empty() {
+                self.b.send("Input.insertText", json!({ "text": text })).await?;
+            } else if clear {
+                self.press_key("Backspace").await?;
+            }
+        }
+        let mut note = format!("Typed into {r}.");
+        if enter {
+            let action = self.risky_enter().await?;
+            if let Some(declined) = self.gate(gate, if action.is_empty() { "Press Enter" } else { &action }, !action.is_empty(), frame).await {
+                return Ok(format!("{note} {declined}"));
+            }
+            self.press_key("Enter").await?;
+            note += " Pressed Enter.";
+        }
+        self.after(note, None).await
+    }
+
+    pub async fn select(&mut self, r: usize, values: &[String]) -> Result<String, String> {
+        let picked = self.call(r, SELECT, vec![json!(values)]).await?;
+        if let Some(e) = picked.as_str() {
+            return Err(e.into());
+        }
+        let names: Vec<&str> = picked.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        self.after(format!("Selected {}.", names.join(", ")), None).await
+    }
+
+    pub async fn press(&mut self, gate: &Gate, key: &str, frame: Option<&[u8]>) -> Result<String, String> {
+        if key.eq_ignore_ascii_case("enter") {
+            let action = self.risky_enter().await?;
+            if let Some(declined) = self.gate(gate, if action.is_empty() { "Press Enter" } else { &action }, !action.is_empty(), frame).await {
+                return Ok(declined);
+            }
+        }
+        self.press_key(key).await?;
+        self.after(format!("Pressed {key}."), None).await
+    }
+
+    pub async fn scroll(&mut self, r: Option<usize>, point: Option<(f64, f64)>, up: Option<bool>) -> Result<String, String> {
+        let sign = if up == Some(true) { -1.0 } else { 1.0 };
+        match (r, up) {
+            (Some(r), None) => {
+                self.scroll_into_view(r).await?;
+                return self.after("Scrolled it into view.".into(), None).await;
+            }
+            (Some(r), Some(_)) => {
+                // Turn the wheel over that element, so its own scroll area (a feed, chat or side panel) moves.
+                let height = self
+                    .call(
+                        r,
+                        "function () { ELEMENT
+                          el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+                          for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+                            const o = getComputedStyle(n).overflowY;
+                            if ((o === 'auto' || o === 'scroll') && n.scrollHeight > n.clientHeight) return n.clientHeight;
+                          }
+                          return innerHeight;
+                        }",
+                        vec![],
+                    )
+                    .await?
+                    .as_f64()
+                    .unwrap_or(600.0);
+                let b = self.rect(r).await?;
+                self.wheel(b.x + b.w / 2.0, b.y + (b.h / 2.0).min(200.0), sign * 0.8 * height).await?;
+            }
+            (None, _) => {
+                let m = self.b.send("Page.getLayoutMetrics", json!({})).await?;
+                let (w, h) =
+                    (m["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(800.0), m["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(600.0));
+                let (x, y) = match point {
+                    Some((x, y)) => self.grid_point(x, y).await?,
+                    None => (w / 2.0, h / 2.0),
+                };
+                self.wheel(x, y, sign * 0.8 * h).await?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await; // infinite-scroll pages load more after a scroll
+        self.after("Scrolled.".into(), None).await
+    }
+
+    pub async fn wait_text(&mut self, text: &str, secs: u64) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs.min(30));
+        let expr = format!("document.body.innerText.includes({})", json!(text));
+        while tokio::time::Instant::now() < deadline {
+            if self.eval(&expr).await? == json!(true) {
+                return Ok(format!("\"{text}\" appeared."));
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(format!("\"{text}\" did not appear."))
+    }
+
+    pub async fn read(&self) -> Result<String, String> {
+        let t = self.eval(READ_PAGE).await?;
+        let text = t.as_str().unwrap_or("").to_string();
+        Ok(if text.chars().count() > 20000 { text.chars().take(20000).collect::<String>() + "\n… (truncated)" } else { text })
+    }
+
+    /// Saves a screenshot for the user: page (visible), full_page, or one element.
+    pub async fn save_shot(&mut self, kind: &str, r: Option<usize>, name: Option<&str>, copy: bool) -> Result<Outcome, String> {
+        let mut params = json!({ "format": "png" });
+        if kind == "full_page" {
+            let m = self.b.send("Page.getLayoutMetrics", json!({})).await?;
+            let c = &m["cssContentSize"];
+            params["captureBeyondViewport"] = json!(true);
+            params["clip"] = json!({ "x": 0, "y": 0, "width": c["width"], "height": c["height"], "scale": 1 });
+        } else if kind == "element" {
+            let r = r.ok_or("element screenshot needs a ref.")?;
+            self.scroll_into_view(r).await?;
+            let backend = self.refs.get(&r).copied().ok_or_else(|| format!("Unknown ref {r}."))?;
+            let model = self.b.send("DOM.getBoxModel", json!({ "backendNodeId": backend })).await?;
+            let bd: Vec<f64> = model["model"]["border"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+            let m = self.b.send("Page.getLayoutMetrics", json!({})).await?;
+            let v = &m["cssVisualViewport"];
+            let (px, py) = (v["pageX"].as_f64().unwrap_or(0.0), v["pageY"].as_f64().unwrap_or(0.0));
+            if bd.len() < 8 {
+                return Err(format!("Element {r} has no box."));
+            }
+            // Box model is relative to the viewport; the clip is in page coordinates.
+            params["clip"] = json!({ "x": bd[0] + px, "y": bd[1] + py, "width": bd[4] - bd[0], "height": bd[5] - bd[1], "scale": 1 });
+        }
+        let data = self.hidden(|b| async move { b.send_t("Page.captureScreenshot", params, Duration::from_secs(60)).await }).await?;
+        let png = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        let saved = files::save_png(&png, name, copy)?;
+        let jpeg = files::squared_jpeg(&image::load_from_memory(&png).map_err(|e| e.to_string())?)?;
+        let text =
+            format!("Saved {} screenshot as {} ({}){}.", kind.replace('_', " "), saved.file, saved.path, if copy { ", copied to clipboard" } else { "" });
+        Ok(Outcome::Image { text, jpeg })
+    }
+
+    pub async fn upload(&mut self, r: usize, file: &str) -> Result<String, String> {
+        let path = files::resolve(file)?.display().to_string();
+        let is_input = self.call(r, "function () { ELEMENT return el.tagName === 'INPUT' && el.type === 'file'; }", vec![]).await? == json!(true);
+        let backend = self.refs.get(&r).copied().ok_or_else(|| format!("Unknown ref {r}."))?;
+        if is_input {
+            self.b.send("DOM.setFileInputFiles", json!({ "files": [path], "backendNodeId": backend })).await?;
+            return self.after(format!("Attached {file}."), None).await;
+        }
+        // An "Attach" button usually opens a hidden file input; catch its chooser instead of showing a dialog.
+        self.b.send("Page.setInterceptFileChooserDialog", json!({ "enabled": true })).await?;
+        let mut rx = self.b.cdp.subscribe();
+        let session = self.b.session();
+        let result: Result<(), String> = async {
+            let (x, y) = self.center(r).await?;
+            self.mouse_click(x, y, false, 1, None).await?;
+            let ev =
+                crate::cdp::wait_event(&mut rx, Duration::from_secs(5), |e| e.method == "Page.fileChooserOpened" && e.session.as_deref() == Some(&session))
+                    .await
+                    .ok_or(format!("Clicking {r} did not open a file chooser. Use the ref of the attach button or file input."))?;
+            self.b.send("DOM.setFileInputFiles", json!({ "files": [path], "backendNodeId": ev.params["backendNodeId"] })).await?;
+            Ok(())
+        }
+        .await;
+        let _ = self.b.send("Page.setInterceptFileChooserDialog", json!({ "enabled": false })).await;
+        result?;
+        self.after(format!("Attached {file}."), None).await
+    }
+
+    pub async fn paste_image(&mut self, r: usize, file: Option<&str>) -> Result<String, String> {
+        let name = match file {
+            Some(f) => f.to_string(),
+            None => files::list_saved()?.into_iter().next().ok_or("No saved image to paste. Take a screenshot first.")?,
+        };
+        files::copy_file(&name)?;
+        self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus(); }", vec![]).await?;
+        let (x, y) = self.center(r).await?;
+        self.mouse_click(x, y, false, 1, None).await?;
+        let key = json!({ "key": "v", "code": "KeyV", "windowsVirtualKeyCode": 86, "modifiers": 2, "commands": ["paste"] });
+        let mut down = key.clone();
+        down["type"] = json!("rawKeyDown");
+        let mut up = key;
+        up["type"] = json!("keyUp");
+        self.b.send("Input.dispatchKeyEvent", down).await?;
+        self.b.send("Input.dispatchKeyEvent", up).await?;
+        self.after(format!("Pasted {name}."), None).await
+    }
+
+    pub async fn tabs(&self) -> Result<String, String> {
+        let active = self.b.target();
+        let lines: Vec<String> = self
+            .b
+            .all_tabs()
+            .await?
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "{i}: {} {}  ({}){}",
+                    if t.title.is_empty() { "(untitled)" } else { &t.title },
+                    t.url,
+                    if t.own { "Ottoman" } else { "user" },
+                    if t.target_id == active { " (active)" } else { "" }
+                )
+            })
+            .collect();
+        Ok(format!("{}\nUse tab N to work in any of these, including the user's own tabs.", lines.join("\n")))
+    }
+
+    pub async fn switch_tab(&mut self, index: usize) -> Result<String, String> {
+        let tab = self.b.all_tabs().await?.into_iter().nth(index).ok_or(format!("No tab {index}."))?;
+        self.b.adopt(&tab.target_id).await?;
+        self.pos = None;
+        Ok(format!("Now working in tab {index}: {}.", tab.title))
+    }
+
+    pub async fn new_tab(&mut self, url: &str) -> Result<String, String> {
+        self.b.new_tab(&normalize_url(url)).await?;
+        self.pos = None;
+        Ok(format!("Opened a new tab with {}.", normalize_url(url)))
+    }
+
+    pub async fn close_tab(&mut self, gate: &Gate, index: usize) -> Result<String, String> {
+        let tabs = self.b.all_tabs().await?;
+        let tab = tabs.get(index).ok_or(format!("No tab {index}."))?.clone();
+        // Closing a tab the user opened can lose their work.
+        if !tab.own
+            && let Some(declined) =
+                gate.gate(&format!("Close your tab \"{}\"", if tab.title.is_empty() { &tab.url } else { &tab.title }), &self.scope().await, "in Chrome").await
+        {
+            return Ok(declined);
+        }
+        self.b.cdp.send("Target.closeTarget", json!({ "targetId": tab.target_id }), None, crate::cdp::TIMEOUT).await?;
+        if tab.target_id == self.b.target() {
+            match tabs.iter().find(|t| t.own && t.target_id != tab.target_id) {
+                Some(next) => self.b.use_target(&next.target_id).await?,
+                None => self.b.new_tab("about:blank").await?,
+            }
+        }
+        self.tabs().await
+    }
+
+    pub async fn dialog(&mut self, gate: &Gate, accept: bool, text: Option<&str>) -> Result<String, String> {
+        let Some(d) = self.b.dialog() else { return Ok("No dialog is open.".into()) };
+        if accept
+            && d.kind == "confirm"
+            && let Some(declined) =
+                gate.check(&format!("Accept dialog \"{}\"", d.message), &self.scope().await, "in Chrome", safety::is_risky(&d.message), None).await
+        {
+            return Ok(declined);
+        }
+        let mut p = json!({ "accept": accept });
+        if let Some(t) = text {
+            p["promptText"] = json!(t);
+        }
+        self.b.send("Page.handleJavaScriptDialog", p).await?;
+        self.b.clear_dialog();
+        self.after(format!("Dialog {}.", if accept { "accepted" } else { "dismissed" }), None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_urls() {
+        assert_eq!(normalize_url("localhost:5555/shop.html"), "http://localhost:5555/shop.html");
+        assert_eq!(normalize_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+        assert_eq!(normalize_url("https://x.dev/a"), "https://x.dev/a");
+    }
+
+    #[test]
+    fn eased_path_ends_on_target() {
+        let p = eased_path((0.0, 0.0), (400.0, 0.0));
+        assert_eq!(p.len(), 10);
+        assert_eq!(*p.last().unwrap(), (400.0, 0.0));
+        assert!(p.windows(2).all(|w| w[1].0 >= w[0].0));
+        assert_eq!(eased_path((0.0, 0.0), (1.0, 0.0)).len(), 8);
+    }
+}

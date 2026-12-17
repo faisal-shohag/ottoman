@@ -1,0 +1,253 @@
+//! Ottoman: startup order is log → single instance → config → audio/agent → tray → hotkey → hooks → message loop.
+#![windows_subsystem = "windows"]
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use global_hotkey::{
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{Code, HotKey, Modifiers},
+};
+use ottoman::{
+    UiEvent,
+    audio::Audio,
+    config::{self, Config},
+    decider::Decider,
+    files,
+    gemini::{self, Command},
+    hands::Hands,
+    hooks, orb,
+    planner::{Gemini, Planner},
+    safety::{Abort, Approvals, Gate, Takeover},
+    settings,
+    tray::{self, Tray},
+};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage},
+    },
+    core::w,
+};
+
+fn logs() -> tracing_appender::non_blocking::WorkerGuard {
+    let dir = std::env::var("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join("Ottoman").join("logs");
+    let (writer, guard) = tracing_appender::non_blocking(tracing_appender::rolling::daily(dir, "ottoman.log"));
+    tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "ottoman=info".into()))
+        .init();
+    guard
+}
+
+fn open(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+fn main() {
+    // Looks in the working directory and its parents, so `.env` at the project root works for `cargo run`.
+    let _ = dotenvy::dotenv();
+    let _guard = logs();
+    tracing::info!("Ottoman {} starting", env!("CARGO_PKG_VERSION"));
+    std::panic::set_hook(Box::new(|p| {
+        tracing::error!("panic: {p}");
+        tray::toast(&format!("Ottoman hit an error and may need a restart: {p}"));
+    }));
+
+    // SAFETY: named mutex held for the life of the process; the handle is intentionally leaked.
+    let _instance = unsafe { CreateMutexW(None, true, w!("Local\\OttomanSingleInstance")) };
+    // SAFETY: reads the last error of the call above.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        tray::toast("Ottoman is already running (see the tray). Press Ctrl+Shift+Space to talk.");
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let _enter = rt.enter();
+
+    let cfg = Arc::new(Mutex::new(Config::load()));
+    let (ui, ui_rx) = ottoman::Ui::channel();
+    let abort = Arc::new(Abort::default());
+    let takeover = Arc::new(Takeover::default());
+    let approvals = Arc::new(Approvals::new(ui.clone(), abort.clone()));
+    let gate = Arc::new(Gate::new(approvals.clone()));
+    let audio = Audio::start();
+
+    let key = config::api_key();
+    let session = key.as_ref().ok().map(|key| {
+        let c = cfg.lock().unwrap().clone();
+        let decider = Decider::new(key.clone(), c.decision_model.clone());
+        if c.decider.approval {
+            *approvals.decider.lock().unwrap() = Some(decider.clone());
+        }
+        if c.decider.risk {
+            *gate.decider.lock().unwrap() = Some(decider.clone());
+        }
+        let hands = Arc::new(tokio::sync::Mutex::new(Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone())));
+        let (k, cfg2, ui2) = (key.clone(), cfg.clone(), ui.clone());
+        let planner = Arc::new(move || {
+            let c = cfg2.lock().unwrap().clone();
+            let ui3 = ui2.clone();
+            Planner {
+                model: Arc::new(Gemini::new(k.clone(), c.planner_model.clone())),
+                system: ottoman::prompt::planner(&c.user_name),
+                check: c.decider.check.then(|| Decider::new(k.clone(), c.decision_model.clone())),
+                progress: Arc::new(move |line: &str| {
+                    ui3.status(format!("Working · {line}"));
+                    ui3.send(UiEvent::Caption(line.to_string()));
+                }),
+            }
+        });
+        gemini::start(gemini::Deps {
+            key: key.clone(),
+            cfg: cfg.clone(),
+            hands,
+            planner,
+            approvals: approvals.clone(),
+            gate: gate.clone(),
+            abort: abort.clone(),
+            audio: audio.clone(),
+            ui: ui.clone(),
+            url: None,
+        })
+    });
+
+    let tray = match Tray::new() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("tray failed: {e}");
+            tray::toast(&format!("Ottoman could not show its tray icon: {e}"));
+            return;
+        }
+    };
+    match &key {
+        Ok(_) => tray.status("Ready. Ctrl+Shift+Space to talk."),
+        Err(e) => {
+            tray.status("Needs a Gemini API key");
+            tray::toast(e);
+        }
+    }
+
+    let hotkeys = GlobalHotKeyManager::new();
+    let talk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+    if let Err(e) = hotkeys.as_ref().map_err(|e| e.to_string()).and_then(|m| m.register(talk).map_err(|e| e.to_string())) {
+        tray::toast(&format!("Ctrl+Shift+Space is taken by another app ({e}); use the tray menu to talk."));
+    }
+
+    let send = {
+        let s = session.clone();
+        let key_err = key.clone().err();
+        move |c: Command| match &s {
+            Some(s) => drop(s.send(c)),
+            None => tray::toast(key_err.as_deref().unwrap_or("Gemini is not configured.")),
+        }
+    };
+    {
+        let (abort, s) = (abort.clone(), session.clone());
+        hooks::start(takeover.clone(), move || {
+            // Abort first (it is what stops the work); the session then silences speech and declines approvals.
+            abort.abort();
+            if let Some(s) = &s {
+                let _ = s.send(Command::Stop);
+            }
+        });
+    }
+
+    let (orb_tx, orb_rx) = std::sync::mpsc::channel();
+    let (show_orb, orb_at) = {
+        let c = cfg.lock().unwrap();
+        (c.orb, c.orb_x.zip(c.orb_y))
+    };
+    if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
+        tracing::warn!("{e}");
+    }
+
+    // SAFETY: a thread timer so the loop below wakes up to drain the channels.
+    unsafe { SetTimer(None, 0, 50, None) };
+    let mut msg = MSG::default();
+    // SAFETY: standard message loop on the thread that owns the tray icon.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if !settings::dialog_message(&mut msg) {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        settings::pump();
+        while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
+            if e.id == talk.id() && e.state == HotKeyState::Pressed {
+                send(Command::ToggleMic);
+            }
+        }
+        while let Ok(e) = tray::menu_events().try_recv() {
+            let id = e.id;
+            if id == *tray.talk.id() {
+                send(Command::ToggleMic);
+            } else if id == *tray.stop.id() {
+                abort.abort();
+                send(Command::Stop);
+            } else if id == *tray.approve.id() {
+                approvals.resolve(true);
+            } else if id == *tray.decline.id() {
+                approvals.resolve(false);
+            } else if id == *tray.folder.id() {
+                match files::ottoman_dir() {
+                    Ok(d) => open(&d),
+                    Err(e) => tray::toast(&e),
+                }
+            } else if id == *tray.settings.id() {
+                settings::show(cfg.clone());
+            } else if id == *tray.clear.id() {
+                // Re-read the file so Settings choices apply, but keep GEMINI_MODEL from overriding a picked model.
+                *cfg.lock().unwrap() = Config::load_file();
+                send(Command::Clear);
+            } else if id == *tray.quit.id() {
+                abort.abort();
+                rt.shutdown_timeout(Duration::from_millis(500));
+                return;
+            }
+        }
+        while let Ok(e) = orb_rx.try_recv() {
+            match e {
+                orb::OrbEvent::Click => send(Command::ToggleMic),
+                orb::OrbEvent::Stop => {
+                    abort.abort();
+                    send(Command::Stop);
+                }
+                orb::OrbEvent::Moved(x, y) => {
+                    let mut c = cfg.lock().unwrap();
+                    (c.orb_x, c.orb_y) = (Some(x), Some(y));
+                    let _ = c.save();
+                }
+            }
+        }
+        while let Ok(e) = ui_rx.try_recv() {
+            match e {
+                UiEvent::Status(s) => tray.status(&s),
+                UiEvent::Toast(s) => tray::toast(&s),
+                UiEvent::Mic(on) => {
+                    tray.mic(on);
+                    orb::set(|l| l.mic = on);
+                }
+                UiEvent::Working(on) => orb::set(|l| l.working = on),
+                UiEvent::Caption(s) => orb::set(|l| l.caption(&s)),
+                UiEvent::Approval(Some(s)) => {
+                    tray.approval(true);
+                    orb::set(|l| {
+                        l.approval = true;
+                        l.caption(&s);
+                    });
+                    tray::approval_toast(&s, approvals.clone());
+                }
+                UiEvent::Approval(None) => {
+                    tray.approval(false);
+                    orb::set(|l| l.approval = false);
+                }
+            }
+        }
+    }
+}

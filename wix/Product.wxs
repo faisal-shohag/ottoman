@@ -1,0 +1,32 @@
+<!-- Ottoman installer (WiX 5). Built by scripts/build-msi.ps1, which passes Version and the path to ottoman.exe. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Ottoman" Manufacturer="Ottoman" Version="$(var.Version)" UpgradeCode="6C0B7F1E-3D2A-4C5B-9E8F-0A1B2C3D4E5F" Scope="perUser" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Ottoman is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="OttomanIcon" SourceFile="$(var.Root)\assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OttomanIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Ottoman" />
+      </Directory>
+    </StandardDirectory>
+
+    <Component Id="Main" Directory="INSTALLFOLDER" Guid="9D7E2C41-58B3-4F0A-A6E1-3B5C7D9F1A24">
+      <File Id="OttomanExe" Source="$(var.Exe)" KeyPath="no" />
+      <RegistryValue Root="HKCU" Key="Software\Ottoman" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      <RemoveFolder Id="RemovePrograms" Directory="ProgramsDir" On="uninstall" />
+    </Component>
+
+    <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="2A6F4B83-1C9D-4E7A-B5F2-8D0E3A6C9B17">
+      <Shortcut Id="OttomanShortcut" Name="Ottoman" Description="Voice companion for Chrome and Windows apps" Target="[INSTALLFOLDER]ottoman.exe" WorkingDirectory="INSTALLFOLDER" Icon="OttomanIcon" />
+      <RegistryValue Root="HKCU" Key="Software\Ottoman" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Ottoman">
+      <ComponentRef Id="Main" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>
