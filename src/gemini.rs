@@ -5,7 +5,10 @@
 
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -283,6 +286,7 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             mic_task: None,
             pending_text: vec![],
             act: None,
+            act_gen: Arc::new(AtomicU64::new(0)),
             spoken: String::new(),
             transcript: Transcript::default(),
         };
@@ -313,6 +317,8 @@ struct Session {
     pending_text: Vec<Value>,
     /// The running `act`: its call id and task, so a cancellation can stop it.
     act: Option<(String, tokio::task::JoinHandle<()>)>,
+    /// Changes whenever a newer `act` replaces the running one, so the old task's orb update cannot clear the new one.
+    act_gen: Arc<AtomicU64>,
     /// Recent conversation, handed to the planner with `act`; persists across reconnects, cleared by New conversation.
     transcript: Transcript,
 }
@@ -713,6 +719,26 @@ impl Session {
                 let planner = (self.d.planner)();
                 let ui = self.d.ui.clone();
                 let abort = self.d.abort.clone();
+                let generation = self.act_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let current = self.act_gen.clone();
+                // A new request replaces the running one: the user has moved on, so the old task must not keep acting
+                // (or asking for approval) behind the new one.
+                if let Some((old_id, old)) = self.act.take()
+                    && !old.is_finished()
+                {
+                    old.abort();
+                    self.d.approvals.resolve(false);
+                    // Answer the old call now and drop its own completion if abort lost the race.
+                    self.cancelled.insert(old_id.clone());
+                    tracing::info!("act superseded the previous task");
+                    self.send(json!({
+                        "toolResponse": { "functionResponses": [{
+                            "id": old_id,
+                            "name": "act",
+                            "response": { "status": "cancelled", "message": "Superseded by a newer request; ignore the previous task." },
+                        }] }
+                    }));
+                }
                 let handle = tokio::spawn(async move {
                     if abort.stopped() {
                         return done(json!({ "error": crate::safety::STOPPED }));
@@ -720,14 +746,16 @@ impl Session {
                     let started = Instant::now();
                     ui.status(format!("Working: {task}"));
                     // Dropped when the task ends or is aborted, so the orb never stays in "working".
-                    struct Busy(Ui);
+                    struct Busy(Ui, Arc<AtomicU64>, u64);
                     impl Drop for Busy {
                         fn drop(&mut self) {
-                            self.0.send(UiEvent::Working(false));
+                            if self.1.load(Ordering::SeqCst) == self.2 {
+                                self.0.send(UiEvent::Working(false));
+                            }
                         }
                     }
                     ui.send(UiEvent::Working(true));
-                    let _busy = Busy(ui.clone());
+                    let _busy = Busy(ui.clone(), current, generation);
                     tracing::info!("act: {task}");
                     let mut h = hands.lock().await;
                     let report = match crate::planner::instant(&mut h, &task).await {

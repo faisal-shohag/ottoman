@@ -31,6 +31,10 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Desktop apps report "the window looks the same" when an action changed nothing.
 
 ### Fixed
+- Declining an approval now stops that task at once and asks what to do instead, instead of trying again or asking for the same approval over and over.
+- A new request replaces the task still running, so an old task can no longer act or ask for approval behind the new one.
+- The planner no longer claims text was pasted or typed when it was not: `paste` only attaches saved images, and copying text is pasted by clicking the field and pressing Control+V.
+- The planner no longer repeats an approval for, or acts on, a different task mentioned in the conversation or reference notes.
 - The voice model composes short message drafts itself instead of asking the user to dictate them, calls `act` before saying it is working, and treats "okay" or "yes" as approval to continue rather than a new task.
 - Live tool declarations are marked non-blocking for background-thinking models.
 - The planner keeps working through a multi-step task (such as drawing a whole house in Paint) instead of ending after the first action and asking the user what is next. Spoken replies no longer end a finished task with "What's next?".

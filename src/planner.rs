@@ -30,6 +30,8 @@ const CONVO_CHARS: usize = 2000;
 const NOTES_CHARS: usize = 800;
 const PLAN_TIMEOUT: Duration = Duration::from_secs(45);
 const RECOVERY_NOTE: &str = "This approach failed twice. Do not repeat it; try a different route (open a menu or dropdown, use keyboard shortcuts, another element or URL) or ask the user how to proceed. Never use another way after the user declined an approval.";
+const DECLINED_NOTE: &str =
+    "The user declined this action. Stop the task and ask what to do instead; do not retry it, try another route, or claim it was done.";
 
 type CheckTask = tokio::task::JoinHandle<Result<f64, String>>;
 /// The previous action's step line, semantic key and running did-it-work check.
@@ -537,7 +539,11 @@ impl Planner {
                                 return report("stopped", text, said, &history);
                             }
                             let declined = is_declined(&text);
-                            if ok && !declined {
+                            if declined {
+                                history.push(DECLINED_NOTE.into());
+                                return report("question", "You declined. What would you like me to do instead?".into(), said, &history);
+                            }
+                            if ok {
                                 if !look {
                                     turn_progress = true;
                                     if self.check.is_some() {
@@ -547,7 +553,7 @@ impl Planner {
                                     }
                                 }
                                 last_action = Some((line.trim().to_string(), text, key));
-                            } else if !ok && !declined && !confirm && failures.record(&key) {
+                            } else if !confirm && failures.record(&key) {
                                 history.push(RECOVERY_NOTE.into());
                             }
                             if !ok || steps >= MAX_STEPS {
@@ -673,10 +679,10 @@ pub async fn instant(hands: &mut Hands, task: &str) -> Option<Report> {
         if text == safety::STOPPED {
             return Some(Report { status: "stopped", message: text, said: vec![], steps });
         }
+        if is_declined(&text) {
+            return Some(Report { status: "question", message: "You declined. What would you like me to do instead?".into(), said: vec![], steps });
+        }
         if !ok {
-            if text.contains("declined") {
-                return Some(Report { status: "done", message: text, said: vec![], steps });
-            }
             tracing::info!("instant `{line}` failed, handing to the planner: {text}");
             return None;
         }
@@ -943,6 +949,34 @@ mod tests {
         assert!(prompts[2].contains("This approach failed twice"), "{}", prompts[2]);
         assert!(prompts[2].contains("ask the user how to proceed"));
         assert!(prompts[3].contains("This approach failed twice"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declined_approval_stops_the_task_and_asks() {
+        let (url, _push) = mock::serve(mock::one_tab(|_, _| None)).await;
+        std::mem::forget(_push);
+        let (ui, rx) = crate::Ui::channel();
+        std::mem::forget(rx);
+        let abort = Arc::new(crate::safety::Abort::default());
+        let approvals = Arc::new(crate::safety::Approvals::new(ui, abort.clone()));
+        let gate = Arc::new(crate::safety::Gate::new(approvals.clone()));
+        let cfg = Arc::new(std::sync::Mutex::new(crate::config::Config::default()));
+        let mut h = Hands::new(cfg, gate, abort, Arc::default()).with_cdp(url);
+        let s = Script::new(vec!["confirm_action \"Send hi to Alex\"", "ask \"should not be reached\""]);
+        let feed = approvals.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..200 {
+                feed.hear("no");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let r = tokio::time::timeout(Duration::from_secs(5), planner(s.clone()).run(&mut h, "send hi to Alex"))
+            .await
+            .expect("a declined approval must end the task");
+        ticker.abort();
+        assert_eq!(r.status, "question");
+        assert!(r.message.to_lowercase().contains("declined"), "{}", r.message);
+        assert_eq!(s.prompts().len(), 1, "the planner must not get another turn after a decline");
     }
 
     #[test]
