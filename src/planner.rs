@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -29,6 +29,10 @@ const HISTORY: usize = 30;
 const CONVO_CHARS: usize = 2000;
 const NOTES_CHARS: usize = 800;
 const PLAN_TIMEOUT: Duration = Duration::from_secs(45);
+/// Planning passes pause after a rate limit or repeated failures instead of hammering the API while the fast loop
+/// keeps running without a checklist.
+const PLAN_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const PLAN_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const RECOVERY_NOTE: &str = "This approach failed twice. Do not repeat it; try a different route (open a menu or dropdown, use keyboard shortcuts, another element or URL) or ask the user how to proceed. Never use another way after the user declined an approval.";
 const DECLINED_NOTE: &str =
     "The user declined this action. Stop the task and ask what to do instead; do not retry it, try another route, or claim it was done.";
@@ -198,6 +202,63 @@ pub struct Handoff {
     pub notes: String,
 }
 
+/// Shared backoff for the optional planning pass. One process-wide gate is kept across tasks so a rate limit or
+/// repeated failure on the slower model does not cost a failed request for every new task; the fast loop always
+/// continues normally.
+#[derive(Default)]
+pub struct PlanGate {
+    state: Mutex<PlanGateState>,
+}
+
+#[derive(Default)]
+struct PlanGateState {
+    until: Option<Instant>,
+    failures: u32,
+}
+
+impl PlanGate {
+    fn available(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        match s.until {
+            Some(t) if Instant::now() < t => false,
+            Some(_) => {
+                s.until = None;
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn succeeded(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.until = None;
+        s.failures = 0;
+    }
+
+    fn rate_limited(error: &str) -> bool {
+        let e = error.to_lowercase();
+        e.contains("429") || e.contains("too many requests") || e.contains("resource_exhausted")
+    }
+
+    /// Records a failed planning pass and returns how long planning passes should be paused.
+    fn failed(&self, rate_limited: bool) -> Duration {
+        let mut s = self.state.lock().unwrap();
+        s.failures = s.failures.saturating_add(1);
+        let exp = if rate_limited {
+            // The quota is already exhausted: pause immediately, growing on repeated 429s.
+            s.failures.saturating_sub(1).min(4)
+        } else if s.failures >= 2 {
+            // A single ordinary failure falls back silently; concurrent/repeated failures back off too.
+            s.failures.saturating_sub(2).min(4)
+        } else {
+            return Duration::ZERO;
+        };
+        let delay = PLAN_BACKOFF_BASE.saturating_mul(1u32 << exp).min(PLAN_BACKOFF_MAX);
+        s.until = Some(Instant::now() + delay);
+        delay
+    }
+}
+
 pub struct Planner {
     pub model: Arc<dyn Model>,
     pub system: String,
@@ -209,6 +270,8 @@ pub struct Planner {
     pub memory: Option<Arc<Memory>>,
     /// Successful past tasks (precedent hints).
     pub history: Option<Arc<History>>,
+    /// Shared backoff for the optional slow planning pass.
+    pub plan_gate: Arc<PlanGate>,
 }
 
 /// Counts failures of the same semantic action within a task, reset by progress.
@@ -408,7 +471,7 @@ impl Planner {
             let prompt = format!(
                 "Planning pass only: do not write screen commands, refs or actions; nothing in your reply is executed.\n\nTask: {task}{extra}\n\nEstimate how many screen actions this task needs. If it should take at most 8 actions, reply with exactly:\nSKIP\nOtherwise reply with a short checklist of 3 to 8 concrete steps, one per line starting with \"- \". Describe outcomes, not refs or command syntax. Safety rules still apply; note any step that needs approval.\n\nReply ONLY with SKIP or the checklist (no commands, no other text)."
             );
-            if let Some(items) = self.plan_pass(hands, prompt, None).await {
+            if let Some(items) = self.planning_pass(hands, prompt, None).await {
                 checklist = Some(checklist_block(&items));
             }
             if hands.abort.stopped() {
@@ -450,7 +513,7 @@ impl Planner {
                     clip_chars(&view.text, 3500)
                 );
                 let frame = view.frame.clone();
-                if let Some(items) = self.plan_pass(hands, prompt, frame).await {
+                if let Some(items) = self.planning_pass(hands, prompt, frame).await {
                     checklist = Some(checklist_block(&items));
                 }
                 if hands.abort.stopped() {
@@ -618,11 +681,39 @@ impl Planner {
         blocks.join("\n\n")
     }
 
-    /// Runs the one-off slower planning reply. It never executes anything; errors, timeout and Stop all return None
-    /// and the normal loop continues (Stop is checked by the caller).
-    async fn plan_pass(&self, hands: &Hands, prompt: String, frame: Option<Vec<u8>>) -> Option<String> {
+    /// Runs the optional planning pass under the shared backoff. A failed/timed-out pass returns None so the fast
+    /// loop continues; a rate limit or repeated failure pauses later planning passes too.
+    async fn planning_pass(&self, hands: &Hands, prompt: String, frame: Option<Vec<u8>>) -> Option<String> {
         if hands.abort.stopped() {
             return None;
+        }
+        if !self.plan_gate.available() {
+            tracing::info!("planning pass skipped: recent failure backoff");
+            return None;
+        }
+        match self.plan_pass(hands, prompt, frame).await {
+            PassOutcome::Reply(out) => {
+                self.plan_gate.succeeded();
+                out
+            }
+            PassOutcome::Failed(error) => {
+                let pause = self.plan_gate.failed(PlanGate::rate_limited(&error));
+                if pause.is_zero() {
+                    tracing::warn!("planning pass failed: {error}");
+                } else {
+                    tracing::warn!("planning pass failed: {error}; pausing planning passes for {}s", pause.as_secs());
+                }
+                None
+            }
+            PassOutcome::Cancelled => None,
+        }
+    }
+
+    /// Runs the one-off slower planning reply. It never executes anything; errors, timeout and Stop all return
+    /// without a checklist and the normal loop continues (Stop is checked by the caller).
+    async fn plan_pass(&self, hands: &Hands, prompt: String, frame: Option<Vec<u8>>) -> PassOutcome {
+        if hands.abort.stopped() {
+            return PassOutcome::Cancelled;
         }
         let system = format!(
             "{}\n\nThis is a planning pass only: ignore the command-output format above and never write screen commands. Reply with SKIP or a short checklist of steps only; nothing you write is executed.",
@@ -633,10 +724,9 @@ impl Planner {
         let deadline = tokio::time::Instant::now() + PLAN_TIMEOUT;
         loop {
             let chunk = tokio::select! {
-                _ = hands.abort.wait() => return None,
+                _ = hands.abort.wait() => return PassOutcome::Cancelled,
                 _ = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("planning pass timed out");
-                    return None;
+                    return PassOutcome::Failed("timed out".into());
                 }
                 c = rx.recv() => c,
             };
@@ -647,20 +737,23 @@ impl Planner {
                         break;
                     }
                 }
-                Some(Err(e)) => {
-                    tracing::warn!("planning pass failed: {e}");
-                    return None;
-                }
+                Some(Err(e)) => return PassOutcome::Failed(e),
                 None => break,
             }
         }
         if hands.abort.stopped() {
-            return None;
+            return PassOutcome::Cancelled;
         }
         let out = parse_checklist(&buf);
         tracing::info!("planning pass: {}", if out.is_some() { "checklist" } else { "skip or unusable reply" });
-        out
+        PassOutcome::Reply(out)
     }
+}
+
+enum PassOutcome {
+    Reply(Option<String>),
+    Failed(String),
+    Cancelled,
 }
 
 /// Runs an instant request (see `instant`) without the planner model. None when it is not one, or when its command
@@ -866,6 +959,43 @@ mod tests {
         }
     }
 
+    /// Plan calls fail with a chosen error; fast calls finish; records every call's effort.
+    struct PlanFails {
+        error: &'static str,
+        efforts: std::sync::Mutex<Vec<Effort>>,
+    }
+
+    impl Model for PlanFails {
+        fn stream(&self, _system: String, _prompt: String, _frame: Option<Vec<u8>>, effort: Effort) -> mpsc::UnboundedReceiver<Result<String, String>> {
+            self.efforts.lock().unwrap().push(effort);
+            let (tx, rx) = mpsc::unbounded_channel();
+            if effort == Effort::Plan {
+                let _ = tx.send(Err(self.error.to_string()));
+            } else {
+                let _ = tx.send(Ok("done \"ok\"".into()));
+            }
+            rx
+        }
+    }
+
+    #[test]
+    fn plan_gate_backs_off_and_resets_on_success() {
+        let gate = PlanGate::default();
+        assert!(gate.available());
+        assert!(gate.failed(false).is_zero(), "one ordinary error falls back without pausing");
+        assert!(gate.available());
+        assert!(!gate.failed(false).is_zero(), "repeated errors pause the slow pass");
+        assert!(!gate.available());
+        gate.succeeded();
+        assert!(gate.available());
+
+        let gate = PlanGate::default();
+        assert!(!gate.failed(true).is_zero(), "a 429 pauses immediately");
+        assert!(!gate.available());
+        assert!(PlanGate::rate_limited("Planner model error 429 Too Many Requests"));
+        assert!(!PlanGate::rate_limited("Planner model unreachable"));
+    }
+
     async fn hands() -> (Hands, Arc<crate::safety::Abort>) {
         let (url, _push) = mock::serve(mock::one_tab(|_, _| None)).await;
         std::mem::forget(_push);
@@ -878,7 +1008,15 @@ mod tests {
     }
 
     fn planner(s: Arc<dyn Model>) -> Planner {
-        Planner { model: s, system: String::new(), check: None, progress: Arc::new(|_| {}), memory: None, history: None }
+        Planner {
+            model: s,
+            system: String::new(),
+            check: None,
+            progress: Arc::new(|_| {}),
+            memory: None,
+            history: None,
+            plan_gate: Arc::new(PlanGate::default()),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1031,6 +1169,36 @@ mod tests {
         assert_eq!(r.status, "stopped");
         assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
         assert_eq!(model.efforts.lock().unwrap().as_slice(), &[Effort::Plan]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rate_limited_planning_backs_off_while_fast_loop_continues() {
+        let gate = Arc::new(PlanGate::default());
+        let model = Arc::new(PlanFails { error: "Planner model error 429 Too Many Requests", efforts: Default::default() });
+        for _ in 0..2 {
+            let (mut h, _) = hands().await;
+            let mut p = planner(model.clone());
+            p.plan_gate = gate.clone();
+            let r = p.run(&mut h, "open amazon, search for a mouse and add it to the cart").await;
+            assert_eq!(r.status, "done");
+        }
+        // The second complex task skips the paused planning pass and goes straight to the fast loop.
+        assert_eq!(model.efforts.lock().unwrap().as_slice(), &[Effort::Plan, Effort::Fast, Effort::Fast]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_ordinary_planning_failures_also_back_off() {
+        let gate = Arc::new(PlanGate::default());
+        let model = Arc::new(PlanFails { error: "Planner model unreachable", efforts: Default::default() });
+        for _ in 0..3 {
+            let (mut h, _) = hands().await;
+            let mut p = planner(model.clone());
+            p.plan_gate = gate.clone();
+            let r = p.run(&mut h, "open amazon, search for a mouse and add it to the cart").await;
+            assert_eq!(r.status, "done");
+        }
+        // First two tasks try the slow pass; after the second failure the third skips it.
+        assert_eq!(model.efforts.lock().unwrap().as_slice(), &[Effort::Plan, Effort::Fast, Effort::Plan, Effort::Fast, Effort::Fast]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

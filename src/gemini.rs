@@ -33,6 +33,8 @@ const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generati
 const TRANSCRIPT_TURNS: usize = 12;
 const TRANSCRIPT_CHARS: usize = 2000;
 const NOTES_CHARS: usize = 800;
+/// Transcript fragments arriving this soon after a reply to an approval belong to that answer, not a new request.
+const APPROVAL_ANSWER_WINDOW: Duration = Duration::from_secs(2);
 
 /// Rolling conversation context for handing off to the planner: recent speaker turns plus what is being said now.
 #[derive(Default)]
@@ -287,6 +289,8 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             pending_text: vec![],
             act: None,
             act_gen: Arc::new(AtomicU64::new(0)),
+            new_request: true,
+            answer_heard: None,
             spoken: String::new(),
             transcript: Transcript::default(),
         };
@@ -319,8 +323,93 @@ struct Session {
     act: Option<(String, tokio::task::JoinHandle<()>)>,
     /// Changes whenever a newer `act` replaces the running one, so the old task's orb update cannot clear the new one.
     act_gen: Arc<AtomicU64>,
+    /// True once the user has said something that could be a new request; cleared when its `act` is accepted.
+    /// Repeated or paraphrased `act` calls from the Live model without new user speech must not replace the task.
+    new_request: bool,
+    /// When a transcript fragment answered a pending approval, so following fragments of "yes"/"no" are not a request.
+    answer_heard: Option<Instant>,
     /// Recent conversation, handed to the planner with `act`; persists across reconnects, cleared by New conversation.
     transcript: Transcript,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActDecision {
+    Run,
+    Supersede,
+    Duplicate,
+}
+
+/// What to do with an `act` call: only user speech since the last accepted `act` may start a new task or replace
+/// the running one. A repeated paraphrase without new user speech (or right after answering an approval) must not
+/// cancel progress or loop on planning.
+fn act_decision(new_request: bool, active_running: bool) -> ActDecision {
+    if !new_request {
+        ActDecision::Duplicate
+    } else if active_running {
+        ActDecision::Supersede
+    } else {
+        ActDecision::Run
+    }
+}
+
+/// Whether a transcribed utterance is just an answer ("yes", "no, wait", "yes go ahead", "yes send it") to an
+/// approval prompt, rather than speech that also carries a new instruction ("yes, open Notepad").
+fn approval_answer(text: &str) -> bool {
+    if crate::safety::spoken(text).is_none() {
+        return false;
+    }
+    const ANSWER_WORDS: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "sure",
+        "okay",
+        "ok",
+        "confirm",
+        "confirmed",
+        "approve",
+        "approved",
+        "go",
+        "ahead",
+        "do",
+        "it",
+        "no",
+        "nope",
+        "cancel",
+        "stop",
+        "don't",
+        "dont",
+        "wait",
+        "hold",
+        "on",
+        "hang",
+        "please",
+        "thanks",
+        "thank",
+        "you",
+        "that",
+        "this",
+        "not",
+        "send",
+        "post",
+        "delete",
+        "pay",
+        "buy",
+        "order",
+        "submit",
+        "share",
+        "publish",
+        "reply",
+        "comment",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').filter(|w| !w.is_empty()).all(|w| ANSWER_WORDS.contains(&w.to_lowercase().as_str()))
+}
+
+/// Whether a transcribed utterance can be a new request rather than an answer to the pending approval. Fragments
+/// arriving just after a reply to an approval ("yes ...") belong to that answer, unless they add an instruction.
+fn speech_is_request(pending_approval: bool, recently_answered: bool, text: &str) -> bool {
+    !((pending_approval || recently_answered) && approval_answer(text))
 }
 
 impl Session {
@@ -507,6 +596,8 @@ impl Session {
                 }
                 self.handle = None;
                 self.transcript.clear();
+                self.new_request = true;
+                self.answer_heard = None;
                 self.close_session();
                 if self.d.audio.mic_active() {
                     self.connect();
@@ -516,6 +607,8 @@ impl Session {
             Command::Text(t) => {
                 self.muted = false;
                 self.d.abort.reset();
+                self.new_request = true;
+                self.answer_heard = None;
                 self.transcript.user(&t);
                 tracing::info!("user (typed): {t}");
                 self.send(json!({ "realtimeInput": { "text": t } }));
@@ -586,6 +679,15 @@ impl Session {
             self.muted = false;
             tracing::info!("user: {t}");
             self.transcript.user(t);
+            let now = Instant::now();
+            let pending = self.d.approvals.pending().is_some();
+            let recent = self.answer_heard.is_some_and(|at| now.duration_since(at) <= APPROVAL_ANSWER_WINDOW);
+            if speech_is_request(pending, recent, t) {
+                self.new_request = true;
+                self.answer_heard = None;
+            } else {
+                self.answer_heard = Some(now);
+            }
             self.d.approvals.hear(t);
             self.d.abort.reset();
         }
@@ -603,6 +705,7 @@ impl Session {
         if p.turn_complete || p.interrupted {
             self.transcript.flush();
             self.spoken.clear();
+            self.answer_heard = None;
         }
         for id in p.cancelled {
             if let Some((a, task)) = &self.act
@@ -710,6 +813,27 @@ impl Session {
             }
             "act" => {
                 let task = args["task"].as_str().unwrap_or("").to_string();
+                let active_running = self.act.as_ref().is_some_and(|(_, t)| !t.is_finished());
+                match act_decision(self.new_request, active_running) {
+                    ActDecision::Duplicate => {
+                        tracing::info!("act ignored: no new user request (task {})", if active_running { "still running" } else { "already finished" });
+                        let message = if active_running {
+                            "A task for the current request is still running. Wait for its result; do not call act again."
+                        } else {
+                            "The current request was already handled or is finishing. Do not call act again unless the user gives a new instruction."
+                        };
+                        self.send(json!({
+                            "toolResponse": { "functionResponses": [{
+                                "id": call_id,
+                                "name": "act",
+                                "response": { "status": "working", "message": message },
+                            }] }
+                        }));
+                        return;
+                    }
+                    ActDecision::Run | ActDecision::Supersede => {}
+                }
+                self.new_request = false;
                 let notes = memory::clip_chars(&memory::clean(args["context"].as_str().unwrap_or("")), NOTES_CHARS);
                 let conversation = self.transcript.tail();
                 let handoff = Handoff { conversation, notes };
@@ -735,7 +859,7 @@ impl Session {
                         "toolResponse": { "functionResponses": [{
                             "id": old_id,
                             "name": "act",
-                            "response": { "status": "cancelled", "message": "Superseded by a newer request; ignore the previous task." },
+                            "response": { "status": "cancelled", "message": "Superseded by a newer request; ignore the previous task. Do not call act again for the new request; wait for its result." },
                         }] }
                     }));
                 }
@@ -928,5 +1052,29 @@ mod tests {
         assert_eq!(p.calls[0].1, "act");
         assert_eq!(p.cancelled, vec!["0".to_string()]);
         assert!(parse(&json!({ "setupComplete": {} })).setup_complete);
+    }
+
+    #[test]
+    fn act_only_supersedes_on_a_new_user_request() {
+        assert_eq!(act_decision(true, false), ActDecision::Run);
+        assert_eq!(act_decision(true, true), ActDecision::Supersede);
+        assert_eq!(act_decision(false, true), ActDecision::Duplicate);
+        assert_eq!(act_decision(false, false), ActDecision::Duplicate);
+    }
+
+    #[test]
+    fn approval_answers_are_not_new_requests() {
+        assert!(speech_is_request(false, false, "open Notepad"));
+        assert!(!speech_is_request(true, false, "yes"));
+        assert!(!speech_is_request(false, true, "yes"));
+        assert!(speech_is_request(false, true, "open Notepad"));
+        assert!(!speech_is_request(true, true, "go ahead"));
+        assert!(!speech_is_request(true, false, "yes, wait, no"));
+        assert!(!speech_is_request(false, true, "yes, send it"));
+        // An answer that also carries a new instruction is a new request, not just approval speech.
+        assert!(speech_is_request(true, false, "yes, open Notepad"));
+        assert!(speech_is_request(false, true, "yes, open Notepad"));
+        // Ignoring the approval prompt with a different instruction is also a new request.
+        assert!(speech_is_request(true, false, "open Notepad"));
     }
 }

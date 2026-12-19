@@ -19,7 +19,7 @@ use ottoman::{
     gemini::{self, Command},
     hands::Hands,
     hooks, orb,
-    planner::{Gemini, Planner},
+    planner::{Gemini, PlanGate, Planner},
     safety::{Abort, Approvals, Gate, Takeover},
     settings,
     tray::{self, Tray},
@@ -94,6 +94,8 @@ fn main() {
         let (k, cfg2, ui2) = (key.clone(), cfg.clone(), ui.clone());
         let mem = memory.clone();
         let hist = history.clone();
+        let plan_gate = Arc::new(PlanGate::default());
+        let gate_for_planner = plan_gate.clone();
         let planner = Arc::new(move || {
             let c = cfg2.lock().unwrap().clone();
             let ui3 = ui2.clone();
@@ -107,6 +109,7 @@ fn main() {
                 }),
                 memory: Some(mem.clone()),
                 history: Some(hist.clone()),
+                plan_gate: gate_for_planner.clone(),
             }
         });
         gemini::start(gemini::Deps {

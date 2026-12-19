@@ -31,6 +31,8 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Desktop apps report "the window looks the same" when an action changed nothing.
 
 ### Fixed
+- The voice model can no longer cancel a running task by repeating or paraphrasing `act`, or by sending `act` again right after the user answers an approval prompt: only new user speech replaces the running task, and duplicate calls get a "still working" reply instead of restarting it.
+- Planning passes now back off after a rate limit (429) or repeated failures, while the fast planner loop keeps running without a checklist.
 - Declining an approval now stops that task at once and asks what to do instead, instead of trying again or asking for the same approval over and over.
 - A new request replaces the task still running, so an old task can no longer act or ask for approval behind the new one.
 - The planner no longer claims text was pasted or typed when it was not: `paste` only attaches saved images, and copying text is pasted by clicking the field and pressing Control+V.
