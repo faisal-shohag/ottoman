@@ -3,7 +3,11 @@
 //! "already connected" retries, at most three failures in a row, goAway reconnects, tool-call cancellation, a
 //! generation counter so a replaced session's events are ignored, and `muted` after Stop.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -16,11 +20,77 @@ use crate::{
     audio::{self, Audio},
     calc,
     hands::Hands,
-    planner::Planner,
+    history::History,
+    memory::{self, Memory},
+    planner::{Handoff, Planner},
     safety::{Abort, Approvals, Gate},
 };
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const TRANSCRIPT_TURNS: usize = 12;
+const TRANSCRIPT_CHARS: usize = 2000;
+const NOTES_CHARS: usize = 800;
+
+/// Rolling conversation context for handing off to the planner: recent speaker turns plus what is being said now.
+#[derive(Default)]
+struct Transcript {
+    turns: Vec<(bool, String)>,
+    user: String,
+    model: String,
+}
+
+impl Transcript {
+    fn user(&mut self, text: &str) {
+        self.user.push_str(text);
+    }
+
+    fn model(&mut self, text: &str) {
+        self.model.push_str(text);
+    }
+
+    fn flush(&mut self) {
+        let user = memory::clean(&self.user);
+        let model = memory::clean(&self.model);
+        self.user.clear();
+        self.model.clear();
+        if !user.is_empty() {
+            self.turns.push((true, user));
+        }
+        if !model.is_empty() {
+            self.turns.push((false, model));
+        }
+        if self.turns.len() > TRANSCRIPT_TURNS {
+            let drop = self.turns.len() - TRANSCRIPT_TURNS;
+            self.turns.drain(..drop);
+        }
+    }
+
+    fn tail(&self) -> String {
+        let mut lines: Vec<String> = self.turns.iter().map(|(user, text)| format!("{}: {text}", if *user { "User" } else { "Ottoman" })).collect();
+        let user = memory::clean(&self.user);
+        if !user.is_empty() {
+            lines.push(format!("User: {user}"));
+        }
+        let model = memory::clean(&self.model);
+        if !model.is_empty() {
+            lines.push(format!("Ottoman: {model}"));
+        }
+        let mut out = lines.join("\n");
+        let n = out.chars().count();
+        if n >= TRANSCRIPT_CHARS {
+            let keep = TRANSCRIPT_CHARS.saturating_sub(1);
+            let cut: String = out.chars().skip(n - keep).collect();
+            out = format!("…{cut}");
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.turns.clear();
+        self.user.clear();
+        self.model.clear();
+    }
+}
 
 /// Requests from the tray and hotkey.
 #[derive(Debug)]
@@ -44,7 +114,28 @@ pub fn declarations() -> Value {
             "description": "Do something on the user's computer: web pages in their Chrome, tabs, desktop apps, files and screenshots. Give the whole task with every detail it needs. Returns what was done, what was found, or a question for the user.",
             // Background-reasoning Live models require async tool declarations.
             "behavior": "NON_BLOCKING",
-            "parameters": obj(json!({ "task": { "type": "STRING" } }), &["task"]),
+            "parameters": obj(
+                json!({
+                    "task": { "type": "STRING" },
+                    "context": {
+                        "type": "STRING",
+                        "description": "Optional concrete details from the conversation the planner needs (names, choices, recipients, exact wording, amounts, constraints). Omit for self-contained tasks."
+                    }
+                }),
+                &["task"]
+            ),
+        },
+        {
+            "name": "remember",
+            "description": "Save one short fact the user explicitly asks you to remember for future conversations, in their words. Never save passwords, PINs, card or bank numbers, IDs, or one-off task details.",
+            "behavior": "NON_BLOCKING",
+            "parameters": obj(json!({ "fact": { "type": "STRING", "description": "The fact to remember, short and in the user's words." } }), &["fact"]),
+        },
+        {
+            "name": "forget_memory",
+            "description": "Forget saved facts the user asks you to forget. Give a word or phrase from the fact, or \"everything\" to clear all saved facts.",
+            "behavior": "NON_BLOCKING",
+            "parameters": obj(json!({ "query": { "type": "STRING", "description": "What to forget: a word or phrase from the fact, or \"everything\"." } }), &["query"]),
         },
         {
             "name": "confirm_action",
@@ -145,6 +236,9 @@ pub struct Deps {
     pub abort: Arc<Abort>,
     pub audio: Audio,
     pub ui: Ui,
+    /// Persistent saved facts and completed-task history (`%APPDATA%\Ottoman`).
+    pub memory: Arc<Memory>,
+    pub history: Arc<History>,
     /// Test hook: connect here instead of Google.
     pub url: Option<String>,
 }
@@ -190,6 +284,7 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             pending_text: vec![],
             act: None,
             spoken: String::new(),
+            transcript: Transcript::default(),
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -218,6 +313,8 @@ struct Session {
     pending_text: Vec<Value>,
     /// The running `act`: its call id and task, so a cancellation can stop it.
     act: Option<(String, tokio::task::JoinHandle<()>)>,
+    /// Recent conversation, handed to the planner with `act`; persists across reconnects, cleared by New conversation.
+    transcript: Transcript,
 }
 
 impl Session {
@@ -246,9 +343,21 @@ impl Session {
         self.d.ui.status("Connecting to Gemini…");
         let cfg = self.d.cfg.lock().unwrap().clone();
         let url = self.d.url.clone().unwrap_or_else(|| format!("{URL}?key={}", self.d.key));
-        let setup_msg = setup(&cfg.model, &cfg.voice, &crate::prompt::live(&cfg.user_name), self.handle.as_deref());
-        let ev = self.ev.clone();
         let resuming = self.handle.is_some();
+        let mut system = crate::prompt::live(&cfg.user_name);
+        if cfg.remember {
+            if let Some(block) = self.d.memory.prompt_block() {
+                system.push_str("\n\n");
+                system.push_str(&block);
+            }
+            // Offer a time-of-week routine hint only when starting a fresh session, not on reconnects.
+            if !resuming && let Some(block) = self.d.history.routine_block(memory::now_secs(), crate::history::local_offset_minutes()) {
+                system.push_str("\n\n");
+                system.push_str(&block);
+            }
+        }
+        let setup_msg = setup(&cfg.model, &cfg.voice, &system, self.handle.as_deref());
+        let ev = self.ev.clone();
         tokio::spawn(async move {
             // Gemini refuses to resume while the old connection with that handle is still open; give it a moment.
             if resuming {
@@ -391,6 +500,7 @@ impl Session {
                     t.abort();
                 }
                 self.handle = None;
+                self.transcript.clear();
                 self.close_session();
                 if self.d.audio.mic_active() {
                     self.connect();
@@ -400,6 +510,7 @@ impl Session {
             Command::Text(t) => {
                 self.muted = false;
                 self.d.abort.reset();
+                self.transcript.user(&t);
                 tracing::info!("user (typed): {t}");
                 self.send(json!({ "realtimeInput": { "text": t } }));
             }
@@ -468,12 +579,14 @@ impl Session {
             // The user speaks: a new turn may be heard again, and a new request lifts Stop.
             self.muted = false;
             tracing::info!("user: {t}");
+            self.transcript.user(t);
             self.d.approvals.hear(t);
             self.d.abort.reset();
         }
         if !self.muted {
             if let Some(t) = &p.model_text {
                 tracing::info!("ottoman: {t}");
+                self.transcript.model(t);
                 self.spoken.push_str(t);
                 self.d.ui.send(UiEvent::Caption(tail(&self.spoken, 90)));
             }
@@ -482,6 +595,7 @@ impl Session {
             }
         }
         if p.turn_complete || p.interrupted {
+            self.transcript.flush();
             self.spoken.clear();
         }
         for id in p.cancelled {
@@ -534,8 +648,67 @@ impl Session {
                     done(json!({ "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }));
                 });
             }
+            "remember" => {
+                let enabled = self.d.cfg.lock().unwrap().remember;
+                if !enabled {
+                    done(json!({ "error": "Remembering is turned off in Settings." }));
+                } else {
+                    let fact = args["fact"].as_str().unwrap_or("");
+                    done(match self.d.memory.add(fact) {
+                        Ok(saved) => json!({ "output": format!("Saved for future conversations: {saved}") }),
+                        Err(e) => json!({ "error": e }),
+                    });
+                }
+            }
+            "forget_memory" => {
+                let enabled = self.d.cfg.lock().unwrap().remember;
+                if !enabled {
+                    done(json!({ "error": "Remembering is turned off in Settings." }));
+                } else {
+                    let query = args["query"].as_str().unwrap_or("").trim();
+                    let raw = memory::clean(query).to_lowercase();
+                    let stripped = raw.trim_matches(['.', '!', '?']);
+                    let stripped = stripped.strip_prefix("please ").unwrap_or(stripped).trim();
+                    let stripped = stripped.strip_prefix("forget ").unwrap_or(stripped).trim();
+                    let stripped = stripped.strip_prefix("about ").unwrap_or(stripped).trim();
+                    let stripped = stripped.strip_prefix("my ").unwrap_or(stripped).trim();
+                    let all = matches!(
+                        stripped,
+                        "" | "everything"
+                            | "all"
+                            | "*"
+                            | "everything you remember"
+                            | "all of it"
+                            | "all facts"
+                            | "all saved facts"
+                            | "all remembered facts"
+                            | "everything ottoman remembers"
+                            | "everything saved"
+                            | "all memories"
+                            | "it all"
+                            | "them all"
+                    );
+                    if all {
+                        done(match self.d.memory.clear() {
+                            Ok(()) => json!({ "output": "Forgot everything Ottoman remembered." }),
+                            Err(e) => json!({ "error": e }),
+                        });
+                    } else {
+                        done(match self.d.memory.forget(query) {
+                            Ok(r) if r.is_empty() => json!({ "output": "No remembered fact matched that." }),
+                            Ok(r) => json!({ "output": format!("Forgot: {}", r.join("; ")) }),
+                            Err(e) => json!({ "error": e }),
+                        });
+                    }
+                }
+            }
             "act" => {
                 let task = args["task"].as_str().unwrap_or("").to_string();
+                let notes = memory::clip_chars(&memory::clean(args["context"].as_str().unwrap_or("")), NOTES_CHARS);
+                let conversation = self.transcript.tail();
+                let handoff = Handoff { conversation, notes };
+                let remember = self.d.cfg.lock().unwrap().remember;
+                let history = self.d.history.clone();
                 let hands = self.d.hands.clone();
                 let planner = (self.d.planner)();
                 let ui = self.d.ui.clone();
@@ -544,6 +717,7 @@ impl Session {
                     if abort.stopped() {
                         return done(json!({ "error": crate::safety::STOPPED }));
                     }
+                    let started = Instant::now();
                     ui.status(format!("Working: {task}"));
                     // Dropped when the task ends or is aborted, so the orb never stays in "working".
                     struct Busy(Ui);
@@ -558,12 +732,19 @@ impl Session {
                     let mut h = hands.lock().await;
                     let report = match crate::planner::instant(&mut h, &task).await {
                         Some(r) => r,
-                        None => planner.run(&mut h, &task).await,
+                        None => planner.run_with(&mut h, &task, &handoff).await,
                     };
                     if report.status == "stopped" {
                         h.release();
                     }
                     drop(h);
+                    let declined = report.message.to_lowercase().contains("declined") || report.steps.iter().any(|s| s.to_lowercase().contains("declined"));
+                    if remember && report.status == "done" && !report.steps.is_empty() && !declined {
+                        let ms = started.elapsed().as_millis() as u64;
+                        if let Err(e) = history.record(&task, &report.steps, ms) {
+                            tracing::warn!("history save failed: {e}");
+                        }
+                    }
                     ui.status(match report.status {
                         "done" => "Done".to_string(),
                         "question" => "Waiting for your answer".into(),
@@ -647,6 +828,47 @@ mod tests {
     fn caption_keeps_the_latest_words() {
         assert_eq!(tail("Hi there", 90), "Hi there");
         assert_eq!(tail("one two three four five", 10), "…four five");
+    }
+
+    #[test]
+    fn declares_memory_tools_and_optional_act_context() {
+        let d = declarations();
+        let tools = d.as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"act") && names.contains(&"remember") && names.contains(&"forget_memory"), "{names:?}");
+        assert!(tools.iter().all(|t| t["behavior"] == "NON_BLOCKING"));
+        let act = tools.iter().find(|t| t["name"] == "act").unwrap();
+        assert!(act["parameters"]["properties"].get("context").is_some());
+        let required = act["parameters"]["required"].as_array().unwrap();
+        assert_eq!(required, &[json!("task")]);
+    }
+
+    #[test]
+    fn transcript_rolls_bounds_keeps_pending_and_clears() {
+        let mut t = Transcript::default();
+        t.user("hello there");
+        t.model("hi");
+        t.flush();
+        assert_eq!(t.tail(), "User: hello there\nOttoman: hi");
+
+        t.user("do what we discussed");
+        assert!(t.tail().contains("User: do what we discussed"));
+        t.flush();
+        for i in 0..20 {
+            t.user(&format!("turn {i}"));
+            t.flush();
+        }
+        assert!(t.turns.len() <= TRANSCRIPT_TURNS);
+        assert!(!t.tail().contains("turn 0"));
+        assert!(t.tail().contains("turn 19"));
+
+        t.user(&"x".repeat(3000));
+        let tail = t.tail();
+        assert!(tail.chars().count() <= TRANSCRIPT_CHARS, "{}", tail.chars().count());
+        assert!(tail.starts_with('…'));
+
+        t.clear();
+        assert!(t.tail().is_empty());
     }
 
     #[test]

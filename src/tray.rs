@@ -21,6 +21,7 @@ pub struct Tray {
     pub folder: MenuItem,
     pub settings: MenuItem,
     pub clear: MenuItem,
+    pub forget: MenuItem,
     pub quit: MenuItem,
 }
 
@@ -39,6 +40,7 @@ impl Tray {
         let folder = MenuItem::new("Open Pictures\\Ottoman", true, None);
         let settings = MenuItem::new("Settings…", true, None);
         let clear = MenuItem::new("New conversation", true, None);
+        let forget = MenuItem::new("Forget what Ottoman remembers", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let sep = PredefinedMenuItem::separator();
         let menu = Menu::with_items(&[
@@ -51,12 +53,13 @@ impl Tray {
             &folder,
             &settings,
             &clear,
+            &forget,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
         .map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(TOOLTIP).with_icon(icon()?).build().map_err(|e| e.to_string())?;
-        Ok(Self { icon, talk, stop, approve, decline, folder, settings, clear, quit })
+        Ok(Self { icon, talk, stop, approve, decline, folder, settings, clear, forget, quit })
     }
 
     pub fn status(&self, s: &str) {

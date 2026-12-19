@@ -6,6 +6,7 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 ## Unreleased
 
 ### Added
+- Persistent memory and learned habits: ask Ottoman to remember a fact (`remember` / `forget_memory` voice tools) and it recalls relevant facts later. It also keeps a bounded local history of successful tasks, shows similar past step sequences to the planner, and offers time-of-week routine hints in a fresh voice session. Manage it with Settings → Remember and learn and tray → Forget what Ottoman remembers.
 - Chrome's "Allow remote debugging?" prompt is accepted automatically while Ottoman connects, so you no longer have to click Allow yourself.
 - Ottoman's own pointer: a teal rounded arrow that glides to whatever Ottoman clicks in desktop apps and ripples on each click. It stays on screen at rest while enabled. The in-page Chrome pointer has the same shape. Switch it off under Settings → Control.
 - Background input for desktop apps. Clicks, simple keys and scrolling are posted to the app's window, so your mouse and keyboard stay free. If the window does not change, Ottoman falls back to real input (with Drive consent).
@@ -16,6 +17,10 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Ottoman's text uses the Inter typeface, bundled in the exe (SIL Open Font License).
 
 ### Changed
+- Smarter voice-to-planner handoff: the voice model passes recent conversation context and optional concrete details (`act` context) to the planner, so references like "do what we discussed" work.
+- Smarter planning and recovery:
+  - Two-speed planning: the planner stays on the lowest thinking level for routine turns, and runs one slower checklist pass for complex tasks or after two stalled turns.
+  - When the same element or approach fails twice (including a failed "did it work" check), the planner is told to try a different route instead of repeating it. Declined approvals still stop alternate attempts.
 - `GEMINI_MODEL` only seeds the Live model on a fresh install; after that the model chosen in Settings is used.
 - The default planner model is now `gemini-3.8-flash`.
 - Faster steps:

@@ -51,6 +51,9 @@ pub struct Config {
     pub pointer: bool,
     /// Click and press keys in apps with window messages (the user's mouse stays put) before asking for real input.
     pub background_input: bool,
+    /// Save facts the user asks Ottoman to remember, and learn from past successful tasks (history, precedent,
+    /// routines). Off writes neither store and injects neither hint.
+    pub remember: bool,
 }
 
 impl Default for Config {
@@ -71,6 +74,7 @@ impl Default for Config {
             echo_cancel: true,
             pointer: true,
             background_input: true,
+            remember: true,
         }
     }
 }
@@ -142,6 +146,7 @@ mod tests {
         assert_eq!(c.voice, "Puck");
         assert_eq!(c.model, Config::default().model);
         assert!(!c.decider.risk && c.decider.approval);
+        assert!(c.remember);
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }
