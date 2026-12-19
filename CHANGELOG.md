@@ -15,6 +15,8 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Ottoman's text uses the Inter typeface, bundled in the exe (SIL Open Font License).
 
 ### Changed
+- `GEMINI_MODEL` only seeds the Live model on a fresh install; after that the model chosen in Settings is used.
+- The default planner model is now `gemini-3.8-flash`.
 - Faster steps:
   - The planner runs with the lowest thinking level each model allows.
   - Pages are treated as settled once the DOM goes quiet, instead of after a fixed wait.
@@ -23,6 +25,8 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Desktop apps report "the window looks the same" when an action changed nothing.
 
 ### Fixed
+- The voice model composes short message drafts itself instead of asking the user to dictate them, calls `act` before saying it is working, and treats "okay" or "yes" as approval to continue rather than a new task.
+- Live tool declarations are marked non-blocking for background-thinking models.
 - The planner keeps working through a multi-step task (such as drawing a whole house in Paint) instead of ending after the first action and asking the user what is next. Spoken replies no longer end a finished task with "What's next?".
 - Opening a new agent tab in the user's Chrome works again: Chrome turned `about:blank#ottoman-<nonce>` into `chrome://newtab/` and dropped the nonce, so the tab was never found. It now opens a tiny `data:` page that keeps the nonce.
 - If Chrome's "Allow remote debugging?" prompt is left unanswered, the error now tells the user to click Allow.

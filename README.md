@@ -50,8 +50,8 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 
 | Setting | Meaning |
 | --- | --- |
-| `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` overrides it at startup) |
-| `planner_model` | Model that reads the screen and writes commands (default `gemini-3.1-flash-lite`) |
+| `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` seeds it on the first run only) |
+| `planner_model` | Model that reads the screen and writes commands (default `gemini-3.8-flash`) |
 | `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
 | `voice`, `user_name` | Voice and the name Ottoman calls you |
 | `show_cursor` | Draw Ottoman's pointer on pages it works on |
