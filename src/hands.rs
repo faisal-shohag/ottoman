@@ -15,7 +15,7 @@ use crate::{
     commands::{Cmd, Shot, Target},
     config::Config,
     desktop::{self, AppSnap, Desktop, NEEDS_DRIVE},
-    files, input,
+    files, input, pointer,
     safety::{self, Abort, Gate, Takeover},
 };
 
@@ -99,6 +99,11 @@ impl Hands {
     /// A new user request: clean slate for the "failed twice" memory, and start from what is in front.
     pub fn begin(&mut self) {
         self.fruitless.clear();
+        {
+            let c = self.cfg.lock().unwrap();
+            desktop::set_background(c.background_input);
+            pointer::set_enabled(c.pointer);
+        }
         if self.cdp_url.is_some() {
             self.focus = Focus::Web;
             return;
@@ -136,9 +141,15 @@ impl Hands {
                 Some(url) => Browser::connect(url, Opener::Cdp, None).await?,
                 None => {
                     let (ws, profile, nonce) = tokio::task::spawn_blocking(move || chrome::connect(dir)).await.map_err(|e| e.to_string())??;
-                    Browser::connect(&ws, Opener::Chrome { profile }, Some(nonce))
-                        .await
-                        .map_err(|e| if e.contains("403") { chrome::REFUSED_403.to_string() } else { e })?
+                    Browser::connect(&ws, Opener::Chrome { profile }, Some(nonce)).await.map_err(|e| {
+                        if e.contains("403") {
+                            chrome::REFUSED_403.to_string()
+                        } else if e.contains("no answer") {
+                            chrome::CONNECT_PROMPT.to_string()
+                        } else {
+                            e
+                        }
+                    })?
                 }
             };
             self.web = Some(Web::new(b, self.show_cursor()));
@@ -160,7 +171,7 @@ impl Hands {
     /// Builds the planner's view of the current focus. Never fails: problems become text.
     pub async fn observe(&mut self) -> View {
         let mut text = String::new();
-        if let Ok(list) = desktop::windows() {
+        if let Ok(list) = tokio::task::spawn_blocking(desktop::windows).await.map_err(|e| e.to_string()).and_then(|r| r) {
             text += "Open windows (front first):\n";
             for w in list.iter().take(15) {
                 let blocked = desktop::blocked(&w.app) || desktop::blocked(&w.title);
@@ -342,8 +353,13 @@ impl Hands {
     }
 
     fn app_done(&mut self, prefix: &str, s: AppSnap) -> Step {
+        let text = if s.unchanged {
+            format!("{prefix} The window looks the same as before; check the open windows or look before trying it again.")
+        } else {
+            prefix.to_string()
+        };
         self.app = Some(s);
-        Step::Did { ok: true, text: prefix.to_string() }
+        Step::Did { ok: true, text }
     }
 
     /// Screen point for a grid point on the last app or screen frame, refused if the window moved since.
@@ -403,22 +419,28 @@ impl Hands {
                 })
             }
             Cmd::Open(what) => {
+                // Strip quotes the model or speech may leave around the name.
+                let what = what.trim().trim_matches(['"', '\'']).trim().to_string();
                 let url = what.starts_with("http") || what.starts_with("localhost") || (what.contains('.') && !what.contains(' '));
                 if url {
                     self.focus = Focus::Web;
                     let w = self.web(None).await?;
                     return ok(w.navigate(&what).await?);
                 }
+                let before: Vec<isize> = desktop::windows().unwrap_or_default().iter().map(|w| w.hwnd).collect();
                 let name = tokio::task::spawn_blocking({
                     let w = what.clone();
                     move || desktop::open_app(&w)
                 })
                 .await
                 .map_err(|e| e.to_string())??;
-                // Give the app time to show its window, then look at it.
-                for _ in 0..20 {
+                // Give the app time to show its window, then look at it. Prefer a new window over one the user already
+                // had open; apps that reuse their window get that one after a few seconds.
+                for i in 0..20 {
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    if let Ok(w) = desktop::find_window(&name).or_else(|_| desktop::find_window(&what)) {
+                    let found = desktop::find_new_window(&name, &what, &before)
+                        .or_else(|| (i >= 10).then(|| desktop::find_window(&name).or_else(|_| desktop::find_window(&what)).ok()).flatten());
+                    if let Some(w) = found {
                         self.focus = Focus::App(w.hwnd);
                         return ok(format!("Opened {name}; the view is now its window."));
                     }
@@ -429,7 +451,18 @@ impl Hands {
                 let w = desktop::find_window(&q)?;
                 if w.app.to_lowercase().contains("chrome") {
                     self.focus = Focus::Web;
-                    self.web(None).await?;
+                    let w = self.web(None).await?;
+                    let tabs = w.tabs().await?;
+                    // Pick the tab named in the request, if it is listed. Strip "Google Chrome" from the window title.
+                    let want = q.to_lowercase().replace("google chrome", "").trim().to_string();
+                    if !want.is_empty()
+                        && let Some(i) = tabs
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find_map(|(n, rest)| rest.to_lowercase().contains(&want).then(|| n.trim().parse::<usize>().ok()).flatten())
+                    {
+                        let _ = w.switch_tab(i).await;
+                    }
                     return ok("The view is now Chrome (Ottoman's tab; use tabs and tab N for others).".into());
                 }
                 if let Some(why) = desktop::refuse(w.hwnd, &w.title) {
@@ -562,6 +595,10 @@ impl Hands {
         let d = self.desktop.clone();
         match cmd {
             Cmd::Click { target: Target::Ref(r), right, double } => {
+                // The pointer flies to the control while the risk check runs.
+                if let Ok(p) = d.point(r).await {
+                    pointer::glide(p.0, p.1);
+                }
                 let label = self.app.as_ref().and_then(|a| a.labels.get(&r).cloned()).unwrap_or_default();
                 let window_text = self.app.as_ref().map(|a| a.text.clone()).unwrap_or_default();
                 if let Some(declined) = self.app_gate(&format!("Click \"{label}\""), safety::app_risky(&label, &window_text)).await {
@@ -605,11 +642,11 @@ impl Hands {
             }
             Cmd::Click { target: Target::Point(x, y), right, double } => {
                 let p = self.screen_point(x, y)?;
+                pointer::glide(p.0, p.1);
                 if let Some(declined) = self.app_gate(&format!("Click at {x},{y}"), false).await {
                     return Ok(Step::Did { ok: true, text: declined });
                 }
-                self.consent().await?;
-                let s = d.pointer(move |t| input::click(t, p.0, p.1, right, double)).await?;
+                let s = self.drive(|drive| d.click_at(p.0, p.1, right, double, drive)).await?;
                 Ok(self.app_done(&format!("Clicked at {},{}.", p.0, p.1), s))
             }
             Cmd::Hover(t) => {
@@ -656,6 +693,7 @@ impl Hands {
         let text = match cmd {
             Cmd::Click { target: Target::Point(x, y), right, double } => {
                 let p = self.screen_point(x, y)?;
+                pointer::glide(p.0, p.1);
                 if let Some(declined) = self.app_gate(&format!("Click at {x},{y} on the screen"), false).await {
                     return Ok(Step::Did { ok: true, text: declined });
                 }

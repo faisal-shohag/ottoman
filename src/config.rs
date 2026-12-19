@@ -43,6 +43,14 @@ pub struct Config {
     /// Where the orb was dragged to (screen pixels); unset means top centre.
     pub orb_x: Option<i32>,
     pub orb_y: Option<i32>,
+    /// Ctrl+Shift+Space: hold to talk (mic only while held) instead of press to start and stop.
+    pub hold_to_talk: bool,
+    /// Echo cancellation on the mic, so the user can talk over Ottoman; off falls back to muting the mic while it speaks.
+    pub echo_cancel: bool,
+    /// Ottoman's own pointer: glides to each control it acts on in desktop apps.
+    pub pointer: bool,
+    /// Click and press keys in apps with window messages (the user's mouse stays put) before asking for real input.
+    pub background_input: bool,
 }
 
 impl Default for Config {
@@ -59,6 +67,10 @@ impl Default for Config {
             orb: true,
             orb_x: None,
             orb_y: None,
+            hold_to_talk: false,
+            echo_cancel: true,
+            pointer: true,
+            background_input: true,
         }
     }
 }

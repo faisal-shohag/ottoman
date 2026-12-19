@@ -79,13 +79,49 @@ pub fn menu_events() -> &'static tray_icon::menu::MenuEventReceiver {
     MenuEvent::receiver()
 }
 
+/// AppUserModelID for Ottoman's notifications. The installer's Start menu shortcut carries the same id.
+pub const APP_ID: &str = "Ottoman.VoiceCompanion";
+
+/// Registers the AUMID under HKCU so toasts say "Ottoman" (not "Windows PowerShell"), even from `cargo run`.
+pub fn register_toasts() {
+    use windows::{
+        Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW},
+        core::{PCWSTR, w},
+    };
+    let path: Vec<u16> = format!("Software\\Classes\\AppUserModelId\\{APP_ID}").encode_utf16().chain(Some(0)).collect();
+    let mut key = HKEY::default();
+    // SAFETY: path is NUL-terminated and the key is closed at the end.
+    let rc = unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None)
+    };
+    if rc.is_err() {
+        tracing::warn!("toast app id registration failed: {rc:?}");
+        return;
+    }
+    let set = |name: PCWSTR, value: &str| {
+        let v: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: REG_SZ bytes are the UTF-16 string including its NUL terminator.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+        let _ = unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(bytes)) };
+    };
+    set(w!("DisplayName"), "Ottoman");
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|d| d.join("Ottoman")) {
+        let png = dir.join("toast.png");
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&png, include_bytes!("../assets/tray.png")).is_ok() {
+            set(w!("IconUri"), &png.to_string_lossy());
+        }
+    }
+    // SAFETY: key was opened by RegCreateKeyExW above.
+    let _ = unsafe { RegCloseKey(key) };
+}
+
 pub fn toast(text: &str) {
-    let _ = Toast::new(Toast::POWERSHELL_APP_ID).title("Ottoman").text1(text).show();
+    let _ = Toast::new(APP_ID).title("Ottoman").text1(text).show();
 }
 
 /// Approval toast with Approve / Decline buttons; the tray menu and the user's voice answer it too.
 pub fn approval_toast(summary: &str, approvals: Arc<Approvals>) {
-    let r = Toast::new(Toast::POWERSHELL_APP_ID)
+    let r = Toast::new(APP_ID)
         .title("Ottoman asks: OK to do this?")
         .text1(summary)
         .text2("Say yes or no, or use the buttons.")

@@ -19,10 +19,9 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
-            CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-            DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, GetDC, HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONULL, MonitorFromPoint, OUT_DEFAULT_PRECIS,
-            ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, GetDC,
+            HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -196,9 +195,7 @@ fn text_mask(label: &str, detail: &str, scale: f32, max_w: i32) -> Option<TextMa
     let px = (13.0 * scale).round() as i32;
     // SAFETY: GDI text drawing into our own memory DC; fonts are deleted before returning.
     let (label_w, used) = unsafe {
-        let font = |weight: i32| {
-            CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI"))
-        };
+        let font = |weight: i32| crate::fonts::ui(px, weight, ANTIALIASED_QUALITY);
         let (bold, regular) = (font(FW_SEMIBOLD.0 as i32), font(FW_NORMAL.0 as i32));
         SetBkMode(c.dc, TRANSPARENT);
         SetTextColor(c.dc, COLORREF(0x00FF_FFFF));

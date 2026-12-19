@@ -29,7 +29,7 @@ const ENSURE_OVERLAY: &str = r##"function () {
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `<style>
-    .cur { position: fixed; left: 0; top: 0; width: 24px; height: 24px; transform: translate(-100px, -100px); filter: drop-shadow(0 1px 2px #0007); }
+    .cur { position: fixed; left: 0; top: 0; width: 26px; height: 26px; transform: translate(-100px, -100px); filter: drop-shadow(0 2px 3px #0006); transition: transform 14ms linear; }
     .rip { position: fixed; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; border: 3px solid #0F766E; opacity: 0; }
     .rip.go { animation: rip .45s ease-out; }
     @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
@@ -39,13 +39,13 @@ const ENSURE_OVERLAY: &str = r##"function () {
     .on { opacity: 1; }
   </style>
   <div class="glow"></div><div class="hl"></div><div class="rip"></div>
-  <svg class="cur" viewBox="0 0 24 24"><path d="M4 2 L4 19 L8.5 14.5 L11.5 21 L14 20 L11 13.5 L17.5 13.5 Z" fill="#0F766E" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+  <svg class="cur" viewBox="0 0 26 26"><path d="M3.2 3.2 L22.4 10.4 Q23.6 10.9 22.5 11.5 L14.6 14.6 L11.5 22.5 Q10.9 23.6 10.4 22.4 Z" fill="#14B8A6" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
   <div class="pill">Ottoman is working…</div>`;
   (document.body || document.documentElement).appendChild(host);
   const $ = (s) => root.querySelector(s);
   let idle;
   host.__ottoman = {
-    move(x, y) { $('.cur').style.transform = 'translate(' + (x - 4) + 'px,' + (y - 2) + 'px)'; },
+    move(x, y) { $('.cur').style.transform = 'translate(' + (x - 3) + 'px,' + (y - 3) + 'px)'; },
     ripple(x, y) { const e = $('.rip'); e.style.left = x + 'px'; e.style.top = y + 'px'; e.classList.remove('go'); void e.offsetWidth; e.classList.add('go'); },
     highlight(b) {
       const e = $('.hl');
@@ -147,6 +147,18 @@ const RISKY_ENTER: &str = r##"(() => {
   return null;
 })()"##;
 
+// Resolves once the DOM has had no added, removed or changed nodes or text for 120 ms (at most 800 ms).
+// Attribute changes are ignored: animations and carousels change styles all the time.
+const QUIET: &str = r##"new Promise((done) => {
+  let timer;
+  const finish = () => { obs.disconnect(); done(true); };
+  const later = () => { clearTimeout(timer); timer = setTimeout(finish, 100); };
+  const obs = new MutationObserver(later);
+  obs.observe(document, { subtree: true, childList: true, characterData: true });
+  later();
+  setTimeout(finish, 450);
+})"##;
+
 const READ_PAGE: &str = r##"(() => { let t = document.body.innerText; for (const f of document.querySelectorAll('iframe')) { try { t += '\n[iframe]\n' + f.contentDocument.body.innerText; } catch {} } for (const p of document.querySelectorAll('input[type=password]')) { if (p.value) t = t.split(p.value).join('•••'); } return document.title + '\n' + location.href + '\n\n' + t; })()"##;
 
 fn js(src: &str) -> String {
@@ -224,7 +236,10 @@ impl Web {
         let data = self.hidden(|b| async move { b.send("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 60 })).await }).await?;
         self.shot = Some(self.viewport().await?);
         let bytes = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?)
+        // Decode and re-encode off the async threads: this runs on every observe.
+        tokio::task::spawn_blocking(move || files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     async fn viewport(&self) -> Result<String, String> {
@@ -315,16 +330,25 @@ impl Web {
 
     /// Glides to (x, y). The first move starts a little up and to the left, like a hand coming in.
     async fn move_to(&mut self, x: f64, y: f64, buttons: u8) -> Result<(), String> {
+        if buttons == 0 && self.pos == Some((x, y)) {
+            return Ok(());
+        }
         let from = self.pos.unwrap_or(((x - 120.0).max(0.0), (y - 80.0).max(0.0)));
         self.overlay("busy()").await;
+        if buttons == 0 {
+            // The in-page cursor animates with a CSS transition, so one update is enough.
+            self.overlay(&format!("move({x}, {y})")).await;
+        }
         for (px, py) in eased_path(from, (x, y)) {
             let mut ev = json!({ "type": "mouseMoved", "x": px, "y": py, "buttons": buttons });
             if buttons != 0 {
                 ev["button"] = json!("left");
             }
             self.b.send("Input.dispatchMouseEvent", ev).await?;
-            self.overlay(&format!("move({px}, {py})")).await;
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if buttons != 0 {
+            self.overlay(&format!("move({x}, {y})")).await;
         }
         self.pos = Some((x, y));
         Ok(())
@@ -372,7 +396,9 @@ impl Web {
     /// Lets navigation or re-rendering triggered by an action settle before the next look.
     async fn settle(&self) {
         let mut rx = self.b.cdp.subscribe();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Until the page stops adding or changing content for a moment (an action's effect has landed), at most 800 ms.
+        // A navigation destroys the page's context, which ends the wait early; the load wait below covers it.
+        let _ = self.b.send_t("Runtime.evaluate", json!({ "expression": QUIET, "awaitPromise": true }), Duration::from_secs(2)).await;
         if self.b.dialog().is_some() {
             return;
         }
@@ -383,11 +409,14 @@ impl Web {
 
     /// Cheap fingerprint of the page, to tell whether an action did anything.
     async fn signature(&self) -> Option<String> {
-        self.eval("location.href + '|' + document.body.innerText.length + '|' + document.getElementsByTagName('*').length")
-            .await
-            .ok()?
-            .as_str()
-            .map(String::from)
+        self.eval(
+            "location.href + '|' + document.body.innerText.length + '|' + document.getElementsByTagName('*').length + '|' + \
+             document.querySelectorAll('[aria-pressed=\"true\"],[aria-selected=\"true\"],[aria-checked=\"true\"],[aria-expanded=\"true\"]').length",
+        )
+        .await
+        .ok()?
+        .as_str()
+        .map(String::from)
     }
 
     /// Lets the page settle, then reports. With `before`, also says when nothing changed.
@@ -399,12 +428,12 @@ impl Web {
         if let Some(before) = before {
             // Single-page apps can take a moment to react; recheck briefly before calling it a no-op.
             let mut same = true;
-            for _ in 0..4 {
+            for _ in 0..3 {
                 same = self.signature().await.as_ref() == Some(&before);
                 if !same {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
             if same {
                 prefix += " NOTHING CHANGED on the page after this (same address and content). Do not repeat it; try a different element, read, or look.";
@@ -507,15 +536,17 @@ impl Web {
         if !s("blocker").is_empty() {
             return Ok(format!("Not clicked: element {r} is covered by \"{}\" (a popup, dialog or fixed bar). Close it or scroll first.", s("blocker")));
         }
-        if !info["isLink"].as_bool().unwrap_or(false)
-            && let Some(declined) = self.gate(gate, &format!("Click \"{label}\""), info["risky"].as_bool().unwrap_or(false), frame).await
+        let b = self.rect(r).await?;
+        let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
+        let (x, y) = (b.x + b.w * fx, b.y + b.h * fy);
+        let gated = !info["isLink"].as_bool().unwrap_or(false);
+        if let Some(declined) =
+            self.approach_gated(gate, gated, &format!("Click \"{label}\""), info["risky"].as_bool().unwrap_or(false), frame, x, y, Some(b)).await?
         {
             return Ok(declined);
         }
-        let b = self.rect(r).await?;
         let before = self.signature().await;
-        let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
-        self.mouse_click(b.x + b.w * fx, b.y + b.h * fy, right, if double { 2 } else { 1 }, Some(b)).await?;
+        self.mouse_click(x, y, right, if double { 2 } else { 1 }, None).await?;
         let via = if s("overlay").is_empty() { String::new() } else { format!(" (through \"{}\" layered on top)", s("overlay")) };
         let kind = if double {
             "Double-clicked"
@@ -527,6 +558,38 @@ impl Web {
         self.after(format!("{kind} \"{label}\"{via}."), before).await
     }
 
+    /// Glides the cursor to (x, y) while the risk check runs, so the check costs no extra time; then asks the user
+    /// if it said so. Returns the "declined" message, or None to go ahead.
+    #[allow(clippy::too_many_arguments)]
+    async fn approach_gated(
+        &mut self,
+        gate: &Gate,
+        gated: bool,
+        action: &str,
+        regex_hit: bool,
+        frame: Option<&[u8]>,
+        x: f64,
+        y: f64,
+        highlight: Option<BoxRect>,
+    ) -> Result<Option<String>, String> {
+        let scope = self.scope().await;
+        let place = safety::place(&scope, "");
+        let check = async { gated && gate.needs_ask(action, &place, regex_hit, frame).await };
+        let glide = async {
+            if let Some(b) = highlight {
+                self.overlay(&format!("highlight({{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}})", b.x, b.y, b.w, b.h)).await;
+            }
+            self.move_to(x, y, 0).await
+        };
+        let (ask, moved) = tokio::join!(check, glide);
+        moved?;
+        if ask && let Some(declined) = gate.gate(action, &scope, &place).await {
+            self.overlay("highlight(null)").await;
+            return Ok(Some(declined));
+        }
+        Ok(None)
+    }
+
     pub async fn click_at(&mut self, gate: &Gate, x: f64, y: f64, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
         let (cx, cy) = self.grid_point(x, y).await?;
         let label = self
@@ -536,7 +599,7 @@ impl Web {
             ))
             .await?;
         let label = label.as_str().unwrap_or("").to_string();
-        if let Some(declined) = self.gate(gate, &format!("Click \"{label}\""), safety::is_risky(&label), frame).await {
+        if let Some(declined) = self.approach_gated(gate, true, &format!("Click \"{label}\""), safety::is_risky(&label), frame, cx, cy, None).await? {
             return Ok(declined);
         }
         let before = self.signature().await;
@@ -580,11 +643,18 @@ impl Web {
         };
         let before = self.signature().await;
         self.move_to(from_pt.0, from_pt.1, 0).await?;
-        self.b.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": from_pt.0, "y": from_pt.1, "button": "left", "clickCount": 1 })).await?;
+        self.b
+            .send(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": from_pt.0, "y": from_pt.1, "button": "left", "buttons": 1, "clickCount": 1 }),
+            )
+            .await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
         self.move_to(to_pt.0, to_pt.1, 1).await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
-        self.b.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": to_pt.0, "y": to_pt.1, "button": "left", "clickCount": 1 })).await?;
+        self.b
+            .send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": to_pt.0, "y": to_pt.1, "button": "left", "buttons": 0, "clickCount": 1 }))
+            .await?;
         self.after("Dragged.".into(), before).await
     }
 
@@ -680,7 +750,7 @@ impl Web {
                 self.wheel(x, y, sign * 0.8 * h).await?;
             }
         }
-        tokio::time::sleep(Duration::from_millis(600)).await; // infinite-scroll pages load more after a scroll
+        tokio::time::sleep(Duration::from_millis(250)).await; // infinite-scroll pages start loading more after a scroll
         self.after("Scrolled.".into(), None).await
     }
 

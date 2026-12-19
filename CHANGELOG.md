@@ -3,6 +3,33 @@
 All notable changes to Ottoman. Versions follow [Semantic Versioning](https://semver.org); release with
 `pwsh scripts/release.ps1 <version>`.
 
+## Unreleased
+
+### Added
+- Ottoman's own pointer: a teal rounded arrow that glides to whatever Ottoman clicks in desktop apps and ripples on each click. It stays on screen at rest while enabled. The in-page Chrome pointer has the same shape. Switch it off under Settings → Control.
+- Background input for desktop apps. Clicks, simple keys and scrolling are posted to the app's window, so your mouse and keyboard stay free. If the window does not change, Ottoman falls back to real input (with Drive consent).
+- Talk over Ottoman: Windows echo cancellation keeps the mic open while Ottoman speaks, so you can interrupt it. If echo cancellation cannot start, Ottoman falls back to muting the mic while it speaks.
+- Hold-to-talk: Ctrl+Shift+Space can work while held, instead of on/off.
+- Instant commands: short requests such as "scroll down", "go back", "press enter" or "open Notepad" run without the planner.
+- Redesigned Settings window with General, Voice, Models, Control and Safety pages.
+- Ottoman's text uses the Inter typeface, bundled in the exe (SIL Open Font License).
+
+### Changed
+- Faster steps:
+  - The planner runs with the lowest thinking level each model allows.
+  - Pages are treated as settled once the DOM goes quiet, instead of after a fixed wait.
+  - The "did the last step work" check runs alongside the next planner turn instead of before it.
+  - The web risk check runs while the pointer moves.
+- Desktop apps report "the window looks the same" when an action changed nothing.
+
+### Fixed
+- The planner keeps working through a multi-step task (such as drawing a whole house in Paint) instead of ending after the first action and asking the user what is next. Spoken replies no longer end a finished task with "What's next?".
+- Opening a new agent tab in the user's Chrome works again: Chrome turned `about:blank#ottoman-<nonce>` into `chrome://newtab/` and dropped the nonce, so the tab was never found. It now opens a tiny `data:` page that keeps the nonce.
+- If Chrome's "Allow remote debugging?" prompt is left unanswered, the error now tells the user to click Allow.
+- Ottoman no longer asks for approval before reversible steps such as drafting a message or filling a form. A clear spoken yes or no settles the prompt at once, and a repeated `confirm_action` for the same step reuses the answer instead of asking again.
+- Notifications show as Ottoman instead of Windows PowerShell.
+- Opening an app picks the real app over unrelated Start menu shortcuts, so "open Chrome" no longer opens a folder in File Explorer.
+
 ## 0.3.0
 
 Ottoman is now one native Rust program for Windows. See "Ported from Tauri: what changed" in the README.

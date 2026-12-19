@@ -15,6 +15,8 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const REMOTE_DEBUGGING_OFF: &str = "Chrome remote debugging is off. In Chrome, open chrome://inspect/#remote-debugging and turn on \"Allow remote debugging\", then ask again. Tell the user exactly this.";
 pub const REFUSED_403: &str =
     "Chrome refused the remote-debugging connection (403). Fully quit Chrome, reopen it, and click Allow when Chrome asks. Tell the user this.";
+pub const CONNECT_PROMPT: &str =
+    "Chrome did not answer. If Chrome is showing \"Allow remote debugging?\", click Allow there, then ask again. Tell the user exactly this.";
 
 pub fn nonce() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -99,11 +101,12 @@ pub fn find_profile(name: &str) -> Result<String, String> {
 }
 
 pub fn chrome_running() -> bool {
+    // Match the image name, not a substring: "chrome.exe" can appear in a window title.
     Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq chrome.exe", "/NH"])
+        .args(["/FI", "IMAGENAME eq chrome.exe", "/NH", "/FO", "CSV"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("chrome.exe"))
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().lines().any(|l| l.starts_with("\"chrome.exe\"")))
         .unwrap_or(false)
 }
 
@@ -111,10 +114,17 @@ fn open_in_chrome(args: &[String]) -> Result<(), String> {
     Command::new(find_chrome()?).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("Failed to start Chrome: {e}"))
 }
 
-/// Opens `about:blank#ottoman-<nonce>` in `profile`. Without `--new-window`, Chrome adds it as a tab to that profile's
+/// Opens the agent's marker tab in `profile`. Without `--new-window`, Chrome adds it as a tab to that profile's
 /// last active window and only opens a window when the profile has none.
+///
+/// `about:blank#ottoman-<nonce>` is no good here: Chrome turns it into `chrome://newtab/` and drops the nonce, so
+/// the tab could never be recognised. A tiny data page keeps its fragment in the target URL.
 pub fn open_tab(profile: &str, nonce: &str) -> Result<(), String> {
-    open_in_chrome(&[format!("--profile-directory={profile}"), format!("about:blank#ottoman-{nonce}")])
+    open_in_chrome(&[format!("--profile-directory={profile}"), tab_url(nonce)])
+}
+
+fn tab_url(nonce: &str) -> String {
+    format!("data:text/html,<title>Ottoman</title>#ottoman-{nonce}")
 }
 
 /// Opens the agent's first tab in `profile` (or the last-used one), starting Chrome if needed, and returns the
@@ -156,5 +166,11 @@ mod tests {
         assert_eq!(parse_active_port("9222\n/devtools/browser/abc\n").as_deref(), Some("ws://127.0.0.1:9222/devtools/browser/abc"));
         assert_eq!(parse_active_port("x\n/y"), None);
         assert_eq!(parse_active_port("9222"), None);
+    }
+
+    #[test]
+    fn tab_url_keeps_the_nonce() {
+        assert!(tab_url("abc123").contains("#ottoman-abc123"));
+        assert!(!tab_url("abc123").starts_with("about:"));
     }
 }

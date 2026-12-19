@@ -2,6 +2,7 @@
 #   uia.ps1 calc     -> Calculator display text, e.g. "Display is 40"
 #   uia.ps1 notepad  -> text of the Notepad document
 #   uia.ps1 windows  -> "process|title" of every top-level window
+#   uia.ps1 paint    -> Paint's canvas size, Undo state and text box content (if a text box is open)
 #   uia.ps1 cleanup  -> answers a Notepad save prompt with "Don't save", then closes Notepad normally
 param([string]$what)
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -25,6 +26,31 @@ switch ($what) {
   }
   'windows' {
     foreach ($w in $windows) { "{0}|{1}" -f (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName, $w.Current.Name }
+  }
+  'paint' {
+    $win = $windows | Where-Object { (Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName -eq 'mspaint' } | Select-Object -First 1
+    if ($win) {
+      $size = $win.FindFirst($T::Descendants, (Prop $A::AutomationIdProperty 'CanvasSizeTextBlock'))
+      if ($size) { "size={0}" -f $size.Current.Name }
+      $canvas = $win.FindFirst($T::Descendants, (Prop $A::AutomationIdProperty 'image'))
+      if ($canvas) {
+        $r = $canvas.Current.BoundingRectangle
+        "canvas={0},{1},{2},{3}" -f [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height
+        "tool={0}" -f $canvas.Current.Name
+      }
+      $undo = $win.FindAll($T::Descendants, (Prop $A::ControlTypeProperty ([System.Windows.Automation.ControlType]::Button))) | Where-Object { $_.Current.Name -eq 'Undo' } | Select-Object -First 1
+      if ($undo) { "undo={0}" -f $undo.Current.IsEnabled }
+      $edit = $win.FindFirst($T::Descendants, (Prop $A::AutomationIdProperty 'RichEditBox'))
+      if (-not $edit) { $edit = $win.FindAll($T::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -eq 'RichEditBox' } | Select-Object -First 1 }
+      if ($edit) {
+        $tp = $null
+        if ($edit.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) { "text={0}" -f $tp.DocumentRange.GetText(-1).Trim() }
+        else {
+          $vp = $null
+          if ($edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { "text={0}" -f $vp.Current.Value.Trim() }
+        }
+      }
+    }
   }
   'cleanup' {
     $win = $windows | Where-Object { (Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName -eq 'Notepad' } | Select-Object -First 1

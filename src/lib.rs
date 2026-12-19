@@ -4,6 +4,7 @@
 //! (`hands`) and writes one-line commands (`commands`) run by the browser (`browser`, over `cdp`) or desktop
 //! (`desktop`, UI Automation; `input` for real mouse and keys) executors, behind the safety gates (`safety`).
 
+pub mod aec;
 pub mod audio;
 pub mod browser;
 pub mod calc;
@@ -14,12 +15,15 @@ pub mod config;
 pub mod decider;
 pub mod desktop;
 pub mod files;
+pub mod fonts;
 pub mod gemini;
 pub mod hands;
 pub mod hooks;
 pub mod input;
+pub mod instant;
 pub mod orb;
 pub mod planner;
+pub mod pointer;
 pub mod prompt;
 pub mod safety;
 pub mod settings;

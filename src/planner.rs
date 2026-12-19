@@ -1,7 +1,10 @@
 //! The planner loop: look at the screen, ask the planner model for commands (streamed, one per line), run each as
 //! soon as its line arrives, and repeat until `done` or `ask`, a limit, or Stop.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use futures_util::StreamExt;
@@ -37,6 +40,33 @@ impl Gemini {
     }
 }
 
+/// Lowest-latency thinking setting for a control loop (from freefall's `default_thinking`): Gemini 2.x Flash takes
+/// `thinkingBudget: 0`; 3.x Flash (before 3.8) `minimal`; Gemini 4 and 3.8 Flash reject `minimal` and take `low`.
+/// Pro models keep their defaults.
+pub fn thinking(model: &str) -> Option<Value> {
+    let m = regex::Regex::new(r"gemini-(\d+)(?:\.(\d+))?").unwrap();
+    let (major, minor) =
+        m.captures(model).map(|c| (c[1].parse().unwrap_or(2), c.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0))).unwrap_or((2u32, 0u32));
+    if major >= 4 {
+        let special = ["live", "image", "tts", "embedding", "decision"].iter().any(|t| model.contains(t));
+        return (!special).then(|| json!({ "thinkingLevel": "low" }));
+    }
+    if !model.contains("flash") {
+        return None;
+    }
+    Some(match (major, minor) {
+        (0..=2, _) => json!({ "thinkingBudget": 0 }),
+        (3, 8..) => json!({ "thinkingLevel": "low" }),
+        _ => json!({ "thinkingLevel": "minimal" }),
+    })
+}
+
+/// maxOutputTokens: thinking tokens count against it, so a model that may still think gets 2048 more room.
+pub fn output_budget(max: u32, thinking: Option<&Value>) -> u32 {
+    let off = thinking.is_some_and(|t| t["thinkingBudget"] == 0 || t["thinkingLevel"] == "minimal");
+    if off { max } else { max + 2048 }
+}
+
 /// Text parts of one streamed `GenerateContentResponse`.
 pub fn chunk_text(v: &Value) -> String {
     v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten().filter(|p| p["thought"] != true).filter_map(|p| p["text"].as_str()).collect()
@@ -49,10 +79,15 @@ impl Model for Gemini {
         if let Some(f) = frame {
             parts.push(json!({ "inline_data": { "mime_type": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(f) } }));
         }
+        let thinking = thinking(&self.model);
+        let mut gen_cfg = json!({ "temperature": 0.2, "maxOutputTokens": output_budget(2048, thinking.as_ref()) });
+        if let Some(t) = thinking {
+            gen_cfg["thinkingConfig"] = t;
+        }
         let body = json!({
             "systemInstruction": { "parts": [{ "text": system }] },
             "contents": [{ "role": "user", "parts": parts }],
-            "generationConfig": { "temperature": 0.2, "maxOutputTokens": 2048 },
+            "generationConfig": gen_cfg,
         });
         let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse", self.model);
         let req = self.http.post(url).header("x-goog-api-key", &self.key).json(&body);
@@ -67,10 +102,14 @@ impl Model for Gemini {
                 return drop(tx.send(Err(format!("Planner model error {status}: {}", text.chars().take(300).collect::<String>()))));
             }
             let mut stream = res.bytes_stream();
-            let mut buf = LineBuf::default();
+            // Split on bytes: a multibyte UTF-8 character can straddle two network chunks.
+            let mut raw: Vec<u8> = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let Ok(bytes) = chunk else { break };
-                for line in buf.push(&String::from_utf8_lossy(&bytes)) {
+                raw.extend_from_slice(&bytes);
+                while let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                    raw.drain(..=pos);
                     if let Some(data) = line.trim().strip_prefix("data:")
                         && let Ok(v) = serde_json::from_str::<Value>(data.trim())
                         && tx.send(Ok(chunk_text(&v))).is_err()
@@ -115,19 +154,32 @@ impl Planner {
         let mut said = vec![];
         let mut steps = 0;
         let mut last_action: Option<(String, String)> = None;
+        // The "did it work" check on the last action runs while the planner writes the next turn; its answer reaches
+        // the planner one turn later instead of delaying every turn by a decision round trip.
+        let mut check: Option<(String, tokio::task::JoinHandle<Result<f64, String>>)> = None;
         let report = |status, message: String, said: Vec<String>, history: &Vec<String>| Report { status, message, said, steps: history.clone() };
 
         for _turn in 0..MAX_TURNS {
             if hands.abort.stopped() {
                 return report("stopped", safety::STOPPED.into(), said, &history);
             }
+            let t0 = Instant::now();
             let view = hands.observe().await;
+            let observe_ms = t0.elapsed().as_millis();
+            if let Some((step, task)) = check.take() {
+                if !task.is_finished() {
+                    // Not answered in time: the planner already sees a newer screen.
+                    task.abort();
+                } else if let Ok(Ok(p)) = task.await
+                    && p < 0.5
+                {
+                    history.push(format!("check: the screen suggests `{step}` may not have worked (p={p:.2}). Look closely before going on."));
+                }
+            }
             // Did the last action work? Judged on the fresh frame, so it costs no extra capture.
-            if let (Some(d), Some((step, result))) = (&self.check, last_action.take())
-                && let Ok(p) = d.succeeded(&step, &result, view.frame.as_deref()).await
-                && p < 0.5
-            {
-                history.push(format!("check: the screen suggests `{step}` may not have worked (p={p:.2}). Look closely before going on."));
+            if let (Some(d), Some((step, result))) = (&self.check, last_action.take()) {
+                let (d, frame, s) = (d.clone(), view.frame.clone(), step.clone());
+                check = Some((step, tokio::spawn(async move { d.succeeded(&s, &result, frame.as_deref()).await })));
             }
             let recent: Vec<&String> = history.iter().rev().take(HISTORY).rev().collect();
             let prompt = format!(
@@ -135,6 +187,8 @@ impl Planner {
                 if recent.is_empty() { "(none yet)".to_string() } else { recent.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n") },
                 view.text
             );
+            let t_ask = Instant::now();
+            let mut first_token: Option<u128> = None;
             let mut rx = self.model.stream(self.system.clone(), prompt, view.frame);
             let mut buf = LineBuf::default();
             let mut acted = false;
@@ -145,6 +199,10 @@ impl Planner {
                     _ = hands.abort.wait() => return report("stopped", safety::STOPPED.into(), said, &history),
                 };
                 let ended = chunk.is_none();
+                if first_token.is_none() && matches!(chunk, Some(Ok(_))) {
+                    first_token = Some(t_ask.elapsed().as_millis());
+                    tracing::info!("timing: turn {_turn} observe {observe_ms} ms, planner first text {} ms", first_token.unwrap_or(0));
+                }
                 let lines = match chunk {
                     Some(Ok(text)) => buf.push(&text),
                     Some(Err(e)) => {
@@ -166,7 +224,10 @@ impl Planner {
                             break 'stream;
                         }
                     };
-                    match hands.run(&line, cmd).await {
+                    let t_run = Instant::now();
+                    let step = hands.run(&line, cmd).await;
+                    tracing::info!("timing: `{}` {} ms", line.trim(), t_run.elapsed().as_millis());
+                    match step {
                         Step::Say(s) => {
                             (self.progress)(&s);
                             history.push(format!("say \"{s}\""));
@@ -207,6 +268,34 @@ impl Planner {
     }
 }
 
+/// Runs an instant request (see `instant`) without the planner model. None when it is not one, or when its command
+/// failed in a way the planner may solve (an app name that is really a website, say); a decline or Stop is final.
+pub async fn instant(hands: &mut Hands, task: &str) -> Option<Report> {
+    let lines = crate::instant::lines(task)?;
+    hands.begin();
+    let mut steps = vec![];
+    for line in lines {
+        let cmd = commands::parse(&line)?.ok()?;
+        let t = Instant::now();
+        let step = hands.run(&line, cmd).await;
+        tracing::info!("timing: instant `{line}` {} ms", t.elapsed().as_millis());
+        let Step::Did { ok, text } = step else { return None };
+        steps.push(format!("{line} -> {}", first_lines(&text)));
+        if text == safety::STOPPED {
+            return Some(Report { status: "stopped", message: text, said: vec![], steps });
+        }
+        if !ok {
+            if text.contains("declined") {
+                return Some(Report { status: "done", message: text, said: vec![], steps });
+            }
+            tracing::info!("instant `{line}` failed, handing to the planner: {text}");
+            return None;
+        }
+    }
+    let message = steps.iter().map(|s| s.split(" -> ").nth(1).unwrap_or("")).collect::<Vec<_>>().join(" ");
+    Some(Report { status: "done", message, said: vec![], steps })
+}
+
 /// Short form of a result for the history: its first lines.
 fn first_lines(text: &str) -> String {
     let lines: Vec<&str> = text.lines().take(12).collect();
@@ -221,6 +310,17 @@ fn first_lines(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowest_thinking_per_model() {
+        assert_eq!(thinking("gemini-3.1-flash-lite"), Some(json!({ "thinkingLevel": "minimal" })));
+        assert_eq!(thinking("gemini-3.8-flash"), Some(json!({ "thinkingLevel": "low" })));
+        assert_eq!(thinking("gemini-2.5-flash"), Some(json!({ "thinkingBudget": 0 })));
+        assert_eq!(thinking("gemini-4-hydrogen"), Some(json!({ "thinkingLevel": "low" })));
+        assert_eq!(thinking("gemini-2.5-pro"), None);
+        assert_eq!(output_budget(2048, thinking("gemini-3.1-flash-lite").as_ref()), 2048);
+        assert_eq!(output_budget(2048, thinking("gemini-4-neon").as_ref()), 4096);
+    }
 
     #[test]
     fn reads_streamed_chunks() {
