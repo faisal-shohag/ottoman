@@ -6,7 +6,7 @@
 //! unless Drive mode is allowed. Ottoman's pointer (`pointer`) glides to each control it acts on.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::windows::process::CommandExt,
     process::Command,
     sync::{
@@ -15,7 +15,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -32,9 +32,10 @@ use windows::{
             Accessibility::*,
             Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN},
             WindowsAndMessaging::{
-                GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SC_CLOSE, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_KEYDOWN, WM_KEYUP,
-                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WindowFromPoint,
+                EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_CLOSE, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_KEYDOWN,
+                WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
+                WindowFromPoint,
             },
         },
     },
@@ -396,6 +397,106 @@ fn uia_click(el: &IUIAutomationElement) -> bool {
         }
     }
     false
+}
+
+const CHROME_DEBUG_DIALOG_TITLE: &str = "Allow remote debugging?";
+const CHROME_DEBUG_ALLOW_BUTTON: &str = "Allow";
+const CHROME_DEBUG_SETTLE: Duration = Duration::from_millis(1000);
+
+/// Only Chrome's own modal with this exact title counts, so a page title or another app's dialog is ignored.
+fn is_chrome_debug_dialog(title: &str, exe: &str) -> bool {
+    title.eq_ignore_ascii_case(CHROME_DEBUG_DIALOG_TITLE) && exe.eq_ignore_ascii_case("chrome.exe")
+}
+
+fn debug_dialog_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the Vec passed below; the callback runs only during `EnumWindows`.
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() && title_of(hwnd).eq_ignore_ascii_case(CHROME_DEBUG_DIALOG_TITLE) {
+            out.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut out = Vec::new();
+    // SAFETY: callback writes into `out` for the duration of the call.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+fn find_button(el: &IUIAutomationElement, walker: &IUIAutomationTreeWalker, name: &str, depth: usize) -> Option<IUIAutomationElement> {
+    if depth > 20 {
+        return None;
+    }
+    // SAFETY: UIA properties and tree walker belong to the helper thread that created `uia`.
+    unsafe {
+        if el.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
+            && el.CurrentName().ok().is_some_and(|n| n.to_string().trim().eq_ignore_ascii_case(name))
+        {
+            return Some(el.clone());
+        }
+        let mut child = walker.GetFirstChildElement(el).ok();
+        while let Some(c) = child {
+            if let Some(found) = find_button(&c, walker, name, depth + 1) {
+                return Some(found);
+            }
+            child = walker.GetNextSiblingElement(&c).ok();
+        }
+    }
+    None
+}
+
+/// While Ottoman's own CDP handshake waits, Chrome shows "Allow remote debugging?" on each new connection.
+/// Click Allow with UIA, stopping when the handshake finishes (`stop`) or after `timeout`.
+pub(crate) fn approve_chrome_debugging(stop: Arc<AtomicBool>, timeout: Duration) {
+    // SAFETY: COM and UIA are initialised once on this helper thread, which owns the objects until it exits.
+    let uia: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            Ok(u) => u,
+            Err(_) => return,
+        }
+    };
+    let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else { return };
+    let deadline = Instant::now() + timeout;
+    let mut seen: HashMap<isize, Instant> = HashMap::new();
+    let mut clicked: HashSet<isize> = HashSet::new();
+    let mut logged = false;
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        let dialogs = debug_dialog_windows();
+        let current: HashSet<isize> = dialogs.iter().map(|w| w.0 as isize).collect();
+        seen.retain(|h, _| current.contains(h));
+        clicked.retain(|h| current.contains(h));
+        for hwnd in dialogs {
+            let h = hwnd.0 as isize;
+            if clicked.contains(&h) {
+                continue;
+            }
+            let (exe, _, _) = exe_and_elevation(h);
+            if !is_chrome_debug_dialog(&title_of(hwnd), &exe) {
+                continue;
+            }
+            // Chrome can expose the dialog while its Allow button still ignores Invoke; let the modal settle.
+            let first = seen.entry(h).or_insert_with(Instant::now);
+            if first.elapsed() < CHROME_DEBUG_SETTLE {
+                continue;
+            }
+            // SAFETY: UIA call on this thread's object.
+            let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else { continue };
+            let Some(allow) = find_button(&root, &walker, CHROME_DEBUG_ALLOW_BUTTON, 0) else { continue };
+            // SAFETY: UIA calls on this thread's objects. Chrome's Allow button supports InvokePattern and
+            // returns immediately, so call it on this thread rather than through `uia_click`'s helper thread.
+            let ok = unsafe { allow.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p| p.Invoke()).is_ok() };
+            clicked.insert(h);
+            if ok {
+                if !logged {
+                    tracing::info!("accepted Chrome's remote debugging prompt");
+                    logged = true;
+                }
+                tracing::debug!(hwnd = h, "invoked Chrome remote debugging Allow button");
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Background typing: set the value of an editable control through ValuePattern. Only used when replacing the
@@ -943,6 +1044,21 @@ mod tests {
         // 800x400 window at (100, 50): the grid spans 800x800, so y=500 is the bottom padding.
         assert_eq!(grid_to_screen((100, 50, 800, 400), 500.0, 250.0).unwrap(), (500, 250));
         assert!(grid_to_screen((100, 50, 800, 400), 500.0, 600.0).is_err());
+    }
+
+    #[test]
+    fn only_chromes_exact_debug_dialog_is_approved() {
+        assert!(is_chrome_debug_dialog("Allow remote debugging?", "chrome.exe"));
+        assert!(is_chrome_debug_dialog("ALLOW REMOTE DEBUGGING?", "Chrome.EXE"));
+        for (title, exe) in [
+            ("Allow remote debugging? - Google Chrome", "chrome.exe"),
+            ("Allow remote debugging", "chrome.exe"),
+            ("Allow remote debugging?", "msedge.exe"),
+            ("Allow remote debugging?", ""),
+            ("Allow remote debugging?", "chrome.exe.bak"),
+        ] {
+            assert!(!is_chrome_debug_dialog(title, exe), "{title:?} {exe:?}");
+        }
     }
 
     #[test]

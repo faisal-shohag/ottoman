@@ -6,6 +6,7 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 ## Unreleased
 
 ### Added
+- Chrome's "Allow remote debugging?" prompt is accepted automatically while Ottoman connects, so you no longer have to click Allow yourself.
 - Ottoman's own pointer: a teal rounded arrow that glides to whatever Ottoman clicks in desktop apps and ripples on each click. It stays on screen at rest while enabled. The in-page Chrome pointer has the same shape. Switch it off under Settings → Control.
 - Background input for desktop apps. Clicks, simple keys and scrolling are posted to the app's window, so your mouse and keyboard stay free. If the window does not change, Ottoman falls back to real input (with Drive consent).
 - Talk over Ottoman: Windows echo cancellation keeps the mic open while Ottoman speaks, so you can interrupt it. If echo cancellation cannot start, Ottoman falls back to muting the mic while it speaks.

@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -150,6 +150,25 @@ pub enum Opener {
     Chrome { profile: String },
 }
 
+/// Watches for Chrome's "Allow remote debugging?" modal only while Ottoman's own handshake is pending; dropping it
+/// (handshake finished, failed or cancelled) stops the watcher.
+struct ConnectWatcher(Arc<AtomicBool>);
+
+impl ConnectWatcher {
+    fn spawn() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || crate::desktop::approve_chrome_debugging(flag, Duration::from_secs(20)));
+        Self(stop)
+    }
+}
+
+impl Drop for ConnectWatcher {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 struct Active {
     target: String,
@@ -172,7 +191,10 @@ pub struct Browser {
 impl Browser {
     /// Connects and adopts the agent's first tab: the one opened at `#ottoman-<nonce>`, or a new one.
     pub async fn connect(ws_url: &str, opener: Opener, nonce: Option<String>) -> Result<Arc<Self>, String> {
-        let cdp = Cdp::connect(ws_url).await?;
+        let cdp = {
+            let _watcher = matches!(&opener, Opener::Chrome { .. }).then(ConnectWatcher::spawn);
+            Cdp::connect(ws_url).await?
+        };
         let b = Arc::new(Self {
             cdp: cdp.clone(),
             opener: Mutex::new(opener),
