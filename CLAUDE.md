@@ -7,7 +7,7 @@ Ottoman: Windows voice companion. One native Rust program (`windows-rs`, tray ap
 ## Commands
 
 ```sh
-cp .env.example .env            # GEMINI_API_KEY required; GEMINI_MODEL, CHROME_PATH optional
+cp .env.example .env            # GEMINI_API_KEY required; CHROME_PATH optional; GEMINI_MODEL seeds the first run's Live model
 cargo run                       # tray app; logs in %LOCALAPPDATA%\Ottoman\logs (RUST_LOG=ottoman=debug for more)
 cargo test                      # unit tests (in each src/*.rs)
 cargo test --lib snapshot       # tests whose path matches

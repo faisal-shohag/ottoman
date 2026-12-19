@@ -42,19 +42,23 @@ pub fn declarations() -> Value {
         {
             "name": "act",
             "description": "Do something on the user's computer: web pages in their Chrome, tabs, desktop apps, files and screenshots. Give the whole task with every detail it needs. Returns what was done, what was found, or a question for the user.",
+            // Background-reasoning Live models require async tool declarations.
+            "behavior": "NON_BLOCKING",
             "parameters": obj(json!({ "task": { "type": "STRING" } }), &["task"]),
         },
         {
             "name": "confirm_action",
             "description": "Ask the user to approve an important irreversible action right BEFORE doing it: pressing Send, paying, ordering, posting, commenting, replying, publishing, submitting, deleting, subscribing. Never call it for typing, drafting, filling fields, searching or opening apps. Include exactly what will be paid, sent or posted (amount, recipient, full text). Then do that one action right away with act.",
+            "behavior": "NON_BLOCKING",
             "parameters": obj(json!({ "summary": { "type": "STRING" } }), &["summary"]),
         },
         {
             "name": "calculate",
             "description": "Work out arithmetic exactly: + - * / % ^, parentheses, sqrt(). Always use this for any calculation the user asks about; never do math in your head.",
+            "behavior": "NON_BLOCKING",
             "parameters": obj(json!({ "expression": { "type": "STRING", "description": "e.g. \"5 + 5\", \"(12*3+4)/8\", \"sqrt(144)\", \"15% of 80\" as \"0.15*80\"." } }), &["expression"]),
         },
-        { "name": "stop_task", "description": "Stop the task that is running on the computer.", "parameters": obj(json!({}), &[]) },
+        { "name": "stop_task", "description": "Stop the task that is running on the computer.", "behavior": "NON_BLOCKING", "parameters": obj(json!({}), &[]) },
     ])
 }
 
@@ -653,6 +657,7 @@ mod tests {
         assert_eq!(s["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
         assert_eq!(s["setup"]["sessionResumption"]["handle"], "h1");
         assert_eq!(s["setup"]["tools"][0]["functionDeclarations"][0]["name"], "act");
+        assert!(s["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().all(|d| d["behavior"] == "NON_BLOCKING"));
         assert!(setup("gemini-3.8-live", "Puck", "", None)["setup"]["generationConfig"].get("thinkingConfig").is_none());
     }
 

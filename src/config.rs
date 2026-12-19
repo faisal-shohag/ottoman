@@ -57,7 +57,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: "gemini-3.8-live".into(),
-            planner_model: "gemini-3.1-flash-lite".into(),
+            planner_model: "gemini-3.8-flash".into(),
             decision_model: "gemini-decision-2".into(),
             voice: "Achird".into(),
             user_name: String::new(),
@@ -100,13 +100,17 @@ impl Config {
         }
     }
 
-    /// Reads the file; `GEMINI_MODEL` overrides the Live model.
+    /// Reads the file (creating it with defaults). `GEMINI_MODEL` seeds the Live model on the first run only;
+    /// after that the Settings window owns `model`, so a stale environment variable cannot override it.
     pub fn load() -> Self {
+        let first_run = !path().exists();
         let mut c = Self::load_file();
-        if let Ok(m) = std::env::var("GEMINI_MODEL")
+        if first_run
+            && let Ok(m) = std::env::var("GEMINI_MODEL")
             && !m.trim().is_empty()
         {
             c.model = m;
+            let _ = c.save();
         }
         c
     }
