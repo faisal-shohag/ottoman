@@ -57,6 +57,7 @@ fn main() {
         tracing::error!("panic: {p}");
         tray::toast(&format!("Ottoman hit an error and may need a restart: {p}"));
     }));
+    tray::register_toasts();
 
     // SAFETY: named mutex held for the life of the process; the handle is intentionally leaked.
     let _instance = unsafe { CreateMutexW(None, true, w!("Local\\OttomanSingleInstance")) };
@@ -160,6 +161,8 @@ fn main() {
     let (orb_tx, orb_rx) = std::sync::mpsc::channel();
     let (show_orb, orb_at) = {
         let c = cfg.lock().unwrap();
+        ottoman::pointer::start(c.pointer);
+        ottoman::desktop::set_background(c.background_input);
         (c.orb, c.orb_x.zip(c.orb_y))
     };
     if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
@@ -179,7 +182,13 @@ fn main() {
         }
         settings::pump();
         while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
-            if e.id == talk.id() && e.state == HotKeyState::Pressed {
+            if e.id != talk.id() {
+                continue;
+            }
+            let pressed = e.state == HotKeyState::Pressed;
+            if cfg.lock().unwrap().hold_to_talk {
+                send(Command::Mic(pressed));
+            } else if pressed {
                 send(Command::ToggleMic);
             }
         }

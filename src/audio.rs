@@ -1,8 +1,9 @@
 //! Microphone in (16 kHz mono PCM16, 100 ms chunks) and speaker out (24 kHz mono PCM16 from Gemini) with cpal.
 //! cpal streams are not `Send`, so one thread owns them and takes commands.
 //!
-//! There is no echo canceller here, so the mic is gated while Ottoman speaks (half duplex): otherwise the model
-//! hears itself and interrupts its own replies. Press the hotkey to talk over it.
+//! With echo cancellation (`aec`, the default) the mic stays open while Ottoman speaks, so the user can talk over it
+//! and Gemini stops to listen. Without it (turned off, or the Windows DSP is missing) the mic is gated while Ottoman
+//! speaks (half duplex): otherwise the model hears itself and interrupts its own replies.
 
 use std::{
     collections::VecDeque,
@@ -22,8 +23,40 @@ pub const OUT_RATE: u32 = 24_000;
 const CHUNK: usize = 1600; // 100 ms at 16 kHz
 
 enum Job {
-    MicOn(tokio::sync::mpsc::UnboundedSender<Vec<i16>>, mpsc::Sender<Result<(), String>>),
+    /// Start the mic; `bool`: try echo cancellation first.
+    MicOn(tokio::sync::mpsc::UnboundedSender<Vec<i16>>, mpsc::Sender<Result<(), String>>, bool),
     MicOff,
+}
+
+/// Echo-cancelled capture on its own thread (the DSP is a COM object that stays on the thread that made it), until
+/// `stop`. Reports once on `ready` whether it started.
+fn aec_loop(tx: tokio::sync::mpsc::UnboundedSender<Vec<i16>>, levels: Arc<Levels>, stop: Arc<AtomicBool>, ready: mpsc::Sender<Result<(), String>>) {
+    // SAFETY: COM for this thread only.
+    let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let mut aec = match crate::aec::Aec::new() {
+        Ok(a) => a,
+        Err(e) => return drop(ready.send(Err(e))),
+    };
+    let _ = ready.send(Ok(()));
+    let mut chunk: Vec<i16> = vec![];
+    while !stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+        let samples = match aec.read() {
+            Ok(s) => s,
+            Err(e) => return tracing::warn!("{e}"),
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        let f: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        levels.mic.store(level(&f).to_bits(), Ordering::Relaxed);
+        chunk.extend(samples);
+        while chunk.len() >= CHUNK {
+            if tx.send(chunk.drain(..CHUNK).collect()).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -126,10 +159,33 @@ impl Audio {
                 tracing::error!("No speaker available; Ottoman will not be heard.");
             }
             let mut mic: Option<cpal::Stream> = None;
+            let mut aec_stop: Option<Arc<AtomicBool>> = None;
             for job in rx {
+                drop(mic.take());
+                if let Some(s) = aec_stop.take() {
+                    s.store(true, Ordering::SeqCst);
+                }
                 match job {
-                    Job::MicOff => mic = None,
-                    Job::MicOn(tx, done) => {
+                    Job::MicOff => {}
+                    Job::MicOn(tx, done, echo) => {
+                        if echo {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let (ready_tx, ready_rx) = mpsc::channel();
+                            let (t, lv, st) = (tx.clone(), lv_in.clone(), stop.clone());
+                            thread::spawn(move || aec_loop(t, lv, st, ready_tx));
+                            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                                Ok(Ok(())) => {
+                                    aec_stop = Some(stop);
+                                    let _ = done.send(Ok(()));
+                                    continue;
+                                }
+                                Ok(Err(e)) => tracing::warn!("{e}; muting the mic while Ottoman speaks instead"),
+                                Err(_) => {
+                                    stop.store(true, Ordering::SeqCst);
+                                    tracing::warn!("Echo cancellation did not start; muting the mic while Ottoman speaks instead");
+                                }
+                            }
+                        }
                         let r = (|| {
                             let d = host.default_input_device().ok_or("No microphone found.")?;
                             let cfg = d.default_input_config().map_err(|e| format!("Microphone unavailable: {e}"))?;
@@ -179,11 +235,12 @@ impl Audio {
         Self { levels, jobs, out, mic_on }
     }
 
-    /// Starts the mic; chunks of 1600 samples (100 ms at 16 kHz) arrive on the returned channel.
-    pub fn mic_on(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>, String> {
+    /// Starts the mic, echo-cancelled when `echo_cancel` and Windows allows it; chunks of 1600 samples (100 ms at
+    /// 16 kHz) arrive on the returned channel.
+    pub fn mic_on(&self, echo_cancel: bool) -> Result<tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>, String> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (done, wait) = mpsc::channel();
-        self.jobs.send(Job::MicOn(tx, done)).map_err(|_| "Audio stopped.")?;
+        self.jobs.send(Job::MicOn(tx, done, echo_cancel)).map_err(|_| "Audio stopped.")?;
         wait.recv_timeout(Duration::from_secs(5)).map_err(|_| "Microphone did not start.")??;
         self.mic_on.store(true, Ordering::SeqCst);
         Ok(rx)

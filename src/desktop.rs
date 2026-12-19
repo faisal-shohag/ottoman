@@ -1,14 +1,28 @@
 //! Desktop app control over Windows UI Automation (UIA), shaped like the browser: a snapshot lists the target
 //! window's controls with [ref] numbers, actions take a ref. UIA objects are COM objects, so one worker thread owns
 //! all of them; async callers send it jobs. Background first: UIA patterns (Invoke, Toggle, Value...) act without
-//! the real mouse. Anything that needs real input fails with `NEEDS_DRIVE` unless Drive mode is allowed.
+//! the real mouse. Next, window messages posted to the target window (`post_*`): the user's mouse and keyboard stay
+//! put, and the result is checked in the next snapshot. Anything that still needs real input fails with `NEEDS_DRIVE`
+//! unless Drive mode is allowed. Ottoman's pointer (`pointer`) glides to each control it acts on.
 
-use std::{collections::HashMap, os::windows::process::CommandExt, process::Command, sync::Arc, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    os::windows::process::CommandExt,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::ScreenToClient,
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
@@ -16,22 +30,31 @@ use windows::{
         },
         UI::{
             Accessibility::*,
-            Input::KeyboardAndMouse::VK_RETURN,
+            Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN},
             WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SC_CLOSE, SW_RESTORE,
-                SetForegroundWindow, ShowWindow, WM_SYSCOMMAND,
+                GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SC_CLOSE, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_KEYDOWN, WM_KEYUP,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WindowFromPoint,
             },
         },
     },
     core::BOOL,
 };
 
-use crate::{chrome::CREATE_NO_WINDOW, input, safety::Takeover};
+use crate::{chrome::CREATE_NO_WINDOW, input, pointer, safety::Takeover};
 
 const MAX_LINES: usize = 400;
 const MAX_DEPTH: usize = 40;
-/// Time for the app to react before the next snapshot.
-const SETTLE: Duration = Duration::from_millis(300);
+/// Time for the app to react before the next snapshot; when it shows no change yet, `SLOW` more before calling it.
+const SETTLE: Duration = Duration::from_millis(100);
+const SLOW: Duration = Duration::from_millis(250);
+
+/// Try window messages before real input (Settings: background clicks).
+static BACKGROUND: AtomicBool = AtomicBool::new(true);
+
+pub fn set_background(on: bool) {
+    BACKGROUND.store(on, Ordering::SeqCst);
+}
 
 pub const NEEDS_DRIVE: &str = "NEEDS_DRIVE";
 
@@ -55,6 +78,8 @@ pub struct AppSnap {
     pub hwnd: isize,
     pub text: String,
     pub labels: HashMap<usize, String>,
+    /// The window looked the same after the action as before it.
+    pub unchanged: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +101,8 @@ struct State {
     /// often sends several actions at once with refs from one snapshot; renumbering would shift them onto
     /// neighbouring controls (Calculator's C/CE swap turned "Five" into "Four").
     ids: HashMap<Vec<i32>, usize>,
+    /// Text of the latest snapshot, to tell whether an action changed anything.
+    last_text: String,
 }
 
 type Job = Box<dyn FnOnce(&mut Option<State>, &IUIAutomation) + Send>;
@@ -281,13 +308,9 @@ fn snapshot(s: &mut State) -> Result<AppSnap, String> {
         lines.push(format!("… {dropped} more controls not shown"));
     }
     let labels = s.refs.iter().map(|(r, (_, name))| (*r, name.clone())).collect();
-    Ok(AppSnap {
-        window: s.title.clone(),
-        exe: s.exe.clone(),
-        hwnd: s.hwnd.0 as isize,
-        text: format!("Window \"{}\" ({}):\n{}", s.title, s.exe, lines.join("\n")),
-        labels,
-    })
+    let text = format!("Window \"{}\" ({}):\n{}", s.title, s.exe, lines.join("\n"));
+    s.last_text = text.clone();
+    Ok(AppSnap { window: s.title.clone(), exe: s.exe.clone(), hwnd: s.hwnd.0 as isize, text, labels, unchanged: false })
 }
 
 /// The element for a ref, refused if the app changed it since the snapshot (stale refs act on the wrong thing).
@@ -410,9 +433,104 @@ pub fn grid_to_screen(rect: (i32, i32, i32, i32), x: f64, y: f64) -> Result<(i32
     Ok((left + px as i32, top + py as i32))
 }
 
+/// Snapshot after an action: soon if the window already changed, else after a little more time; `unchanged` says
+/// it still looks the same.
 fn settled(s: &mut State) -> Result<AppSnap, String> {
+    let before = s.last_text.clone();
     thread::sleep(SETTLE);
-    snapshot(s)
+    let snap = snapshot(s)?;
+    if snap.text != before {
+        return Ok(snap);
+    }
+    thread::sleep(SLOW);
+    let snap = snapshot(s)?;
+    Ok(AppSnap { unchanged: snap.text == before, ..snap })
+}
+
+// MK_* button flags for mouse-message wParams.
+const MK_LBUTTON: usize = 0x0001;
+const MK_RBUTTON: usize = 0x0002;
+
+fn lparam_point(x: i32, y: i32) -> LPARAM {
+    LPARAM((((y as u16) as u32) << 16 | (x as u16) as u32) as isize)
+}
+
+/// Windows that ignore posted mouse input (Chromium, UWP/WinUI): use real input for them.
+fn ignores_posted(h: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    // SAFETY: reads the class name into a local buffer.
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    ["Chrome_", "CoreWindow", "InputSite", "DesktopChildSiteBridge", "MozillaWindow"].iter().any(|c| class.contains(c))
+}
+
+/// The child window of `top` under screen point (x, y), if `top` is really there (not covered by another window).
+fn window_at(top: HWND, x: i32, y: i32) -> Option<HWND> {
+    // SAFETY: plain window queries.
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        (!h.is_invalid() && GetAncestor(h, GA_ROOT) == top && !ignores_posted(h)).then_some(h)
+    }
+}
+
+/// Posts a click at screen point (x, y) to the target's window there. False when it cannot be posted.
+fn post_click(top: HWND, x: i32, y: i32, right: bool, double: bool) -> bool {
+    let Some(h) = window_at(top, x, y) else { return false };
+    let mut p = POINT { x, y };
+    // SAFETY: coordinate conversion and messages posted to a window of the target app.
+    unsafe {
+        let _ = ScreenToClient(h, &mut p);
+        let at = lparam_point(p.x, p.y);
+        let (down, up, held) = if right { (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON) };
+        let post = |m, w: usize| PostMessageW(Some(h), m, WPARAM(w), at).is_ok();
+        let mut ok = post(WM_MOUSEMOVE, 0) && post(down, held) && post(up, 0);
+        if double && ok {
+            ok = post(WM_LBUTTONDBLCLK, MK_LBUTTON) && post(WM_LBUTTONUP, 0);
+        }
+        ok
+    }
+}
+
+/// Posts mouse-wheel notches at screen point (x, y) to the target's window there.
+fn post_wheel(top: HWND, x: i32, y: i32, up: bool) -> bool {
+    let Some(h) = window_at(top, x, y) else { return false };
+    let delta = if up { 5 * 120 } else { -5 * 120 } as i16;
+    // SAFETY: a message posted to a window of the target app; wheel messages carry screen coordinates.
+    unsafe { PostMessageW(Some(h), WM_MOUSEWHEEL, WPARAM(((delta as u16 as u32) << 16) as usize), lparam_point(x, y)).is_ok() }
+}
+
+/// Posts one key without modifiers (Enter, Tab, Escape, arrows...) to the focused control of the target's thread.
+/// Modifier chords need the real keyboard state, so they are not posted.
+fn post_key(top: HWND, keys: &[u16]) -> bool {
+    let [vk] = keys else { return false };
+    // SAFETY: thread and focus queries, then messages posted to a window of the target app.
+    unsafe {
+        let thread = GetWindowThreadProcessId(top, None);
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let h = if GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndFocus.is_invalid() { info.hwndFocus } else { top };
+        if GetAncestor(h, GA_ROOT) != top || ignores_posted(h) {
+            return false;
+        }
+        let scan = MapVirtualKeyW(*vk as u32, MAPVK_VK_TO_VSC);
+        let down = LPARAM((1 | (scan << 16)) as isize);
+        let up = LPARAM((1 | (scan << 16) | (0b11 << 30)) as isize);
+        PostMessageW(Some(h), WM_KEYDOWN, WPARAM(*vk as usize), down).is_ok() && PostMessageW(Some(h), WM_KEYUP, WPARAM(*vk as usize), up).is_ok()
+    }
+}
+
+/// Tries `post` (background input), keeping it when the window changed. None: real input is needed instead.
+// shortcut: a posted action whose effect UIA cannot see (drawing on a canvas) is repeated with real input; upgrade
+// to a pixel diff of the window if that bites.
+fn try_posted(s: &mut State, post: impl FnOnce(HWND) -> bool) -> Result<Option<AppSnap>, String> {
+    if !BACKGROUND.load(Ordering::SeqCst) || !post(s.hwnd) {
+        return Ok(None);
+    }
+    let snap = settled(s)?;
+    if snap.unchanged {
+        tracing::info!("posted input changed nothing in \"{}\"; using real input", s.title);
+        return Ok(None);
+    }
+    Ok(Some(snap))
 }
 
 fn need_drive(drive: bool) -> Result<(), String> {
@@ -456,7 +574,7 @@ impl Desktop {
                     return Err(why);
                 }
                 let (exe, _, _) = exe_and_elevation(hwnd);
-                *state = Some(State { uia: uia.clone(), hwnd: h, title, exe, refs: HashMap::new(), ids: HashMap::new() });
+                *state = Some(State { uia: uia.clone(), hwnd: h, title, exe, refs: HashMap::new(), ids: HashMap::new(), last_text: String::new() });
             }
             snapshot(current(state)?)
         })
@@ -482,12 +600,40 @@ impl Desktop {
         self.run(move |state, _| {
             let s = current(state)?;
             let el = element(s, index)?;
-            if right || double || !uia_click(&el) {
-                need_drive(drive)?;
-                let (x, y) = centre(&el)?;
-                focus_window(s.hwnd, &s.title)?;
-                input::click(&t, x, y, right, double)?;
+            let at = centre(&el);
+            if let Ok((x, y)) = at {
+                pointer::glide_wait(x, y);
             }
+            if !(right || double) && uia_click(&el) {
+                pointer::tap();
+                return settled(s);
+            }
+            let (x, y) = at?;
+            pointer::tap();
+            if let Some(snap) = try_posted(s, |h| post_click(h, x, y, right, double))? {
+                return Ok(snap);
+            }
+            need_drive(drive)?;
+            focus_window(s.hwnd, &s.title)?;
+            input::click(&t, x, y, right, double)?;
+            settled(s)
+        })
+        .await
+    }
+
+    /// A click at a screen point in the target window: posted first, real input if that changed nothing.
+    pub async fn click_at(&self, x: i32, y: i32, right: bool, double: bool, drive: bool) -> Result<AppSnap, String> {
+        let t = self.takeover.clone();
+        self.run(move |state, _| {
+            let s = current(state)?;
+            pointer::glide_wait(x, y);
+            pointer::tap();
+            if let Some(snap) = try_posted(s, |h| post_click(h, x, y, right, double))? {
+                return Ok(snap);
+            }
+            need_drive(drive)?;
+            focus_window(s.hwnd, &s.title)?;
+            input::click(&t, x, y, right, double)?;
             settled(s)
         })
         .await
@@ -500,6 +646,9 @@ impl Desktop {
             let el = element(s, index)?;
             if is_password(&el) {
                 return Err("That is a password field. Ottoman never types passwords; ask the user to type it themselves.".into());
+            }
+            if let Ok((x, y)) = centre(&el) {
+                pointer::glide_wait(x, y);
             }
             let multiline = text.contains('\n');
             if submit || multiline || !uia_set_value(&el, &text, clear) {
@@ -526,10 +675,13 @@ impl Desktop {
 
     pub async fn key(&self, key: String, drive: bool) -> Result<AppSnap, String> {
         let keys = input::parse_key(&key)?;
-        need_drive(drive)?;
         let t = self.takeover.clone();
         self.run(move |state, _| {
             let s = current(state)?;
+            if let Some(snap) = try_posted(s, |h| post_key(h, &keys))? {
+                return Ok(snap);
+            }
+            need_drive(drive)?;
             focus_window(s.hwnd, &s.title)?;
             input::press(&t, &keys)?;
             settled(s)
@@ -551,7 +703,6 @@ impl Desktop {
     }
 
     pub async fn scroll(&self, index: Option<usize>, up: bool, drive: bool) -> Result<AppSnap, String> {
-        need_drive(drive)?;
         let t = self.takeover.clone();
         self.run(move |state, _| {
             let s = current(state)?;
@@ -562,6 +713,11 @@ impl Desktop {
                     (l + w / 2, top + h / 2)
                 }
             };
+            pointer::glide_wait(x, y);
+            if let Some(snap) = try_posted(s, |h| post_wheel(h, x, y, up))? {
+                return Ok(snap);
+            }
+            need_drive(drive)?;
             focus_window(s.hwnd, &s.title)?;
             input::wheel(&t, x, y, up)?;
             settled(s)
@@ -644,6 +800,16 @@ pub fn find_window(query: &str) -> Result<Win, String> {
     Ok(list[i].clone())
 }
 
+/// A window matching `query` (or `alt`) that is not in `before`: the one an app just opened, even when the user
+/// already has a window of the same app.
+pub fn find_new_window(query: &str, alt: &str, before: &[isize]) -> Option<Win> {
+    let list: Vec<Win> = windows().ok()?.into_iter().filter(|w| !before.contains(&w.hwnd)).collect();
+    let titles: Vec<&str> = list.iter().map(|w| w.title.as_str()).collect();
+    let apps: Vec<&str> = list.iter().map(|w| w.app.as_str()).collect();
+    let i = [query, alt].iter().find_map(|q| best_match(&titles, q).or_else(|| best_match(&apps, q)))?;
+    Some(list[i].clone())
+}
+
 /// Brings a window to the front.
 pub fn bring_front(w: &Win) -> Result<(), String> {
     focus_window(hwnd_of(w.hwnd), &w.title)
@@ -684,15 +850,46 @@ struct StartApp {
 
 /// Launches a Start menu app by name. Only Start menu entries, never arbitrary paths or commands, so page text
 /// cannot make the model run something else.
+/// Common spoken aliases for Start menu app names (voice models often say these).
+const ALIASES: &[(&str, &str)] = &[
+    ("painter", "Paint"),
+    ("paint", "Paint"),
+    ("mspaint", "Paint"),
+    ("ms paint", "Paint"),
+    ("notepad", "Notepad"),
+    ("calc", "Calculator"),
+    ("calculator", "Calculator"),
+    ("explorer", "File Explorer"),
+    ("browser", "Google Chrome"),
+    ("chrome", "Google Chrome"),
+    ("word", "Word"),
+    ("excel", "Excel"),
+    ("powerpoint", "PowerPoint"),
+];
+
+fn alias(name: &str) -> Option<&'static str> {
+    ALIASES.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
+}
+
+/// Start menu entry for a spoken app name; known aliases win over fuzzy matches so "chrome" is Google Chrome,
+/// not an unrelated shortcut such as "chrome-mv3".
+fn app_index(names: &[&str], name: &str) -> Option<usize> {
+    alias(name).and_then(|a| best_match(names, a)).or_else(|| best_match(names, name))
+}
+
 pub fn open_app(name: &str) -> Result<String, String> {
+    let name = name.trim().trim_matches(['"', '\'']).trim();
     let out = Command::new("powershell")
         .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -Compress -InputObject @(Get-StartApps)"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Cannot list apps: {e}"))?;
     let apps: Vec<StartApp> = serde_json::from_slice(&out.stdout).map_err(|e| format!("Cannot list apps: {e}"))?;
+    // Stray shortcuts whose AppID is a folder open File Explorer instead of an app.
+    let apps: Vec<StartApp> = apps.into_iter().filter(|a| !std::path::Path::new(&a.app_id).is_dir()).collect();
     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-    let app = &apps[best_match(&names, name).ok_or_else(|| format!("No app named \"{name}\" in the Start menu."))?];
+    let i = app_index(&names, name);
+    let app = &apps[i.ok_or_else(|| format!("No app named \"{name}\" in the Start menu."))?];
     let exe = app.app_id.rsplit('\\').next().unwrap_or_default();
     if blocked(name) || blocked(&app.name) || blocked(exe) {
         return Err(format!("{} is a terminal or system tool. Ottoman is not allowed to open or control it; tell the user to do this themselves.", app.name));
@@ -714,6 +911,31 @@ mod tests {
         for name in ["Calculator", "Notepad", "notepad.exe", "CalculatorApp.exe", "ApplicationFrameHost.exe", "Spotify", "cmdline-tool"] {
             assert!(!blocked(name), "{name}");
         }
+    }
+
+    #[test]
+    fn resolves_spoken_app_aliases() {
+        assert_eq!(alias("Painter"), Some("Paint"));
+        assert_eq!(alias("mspaint"), Some("Paint"));
+        assert_eq!(alias("Calculator"), Some("Calculator"));
+        assert_eq!(alias("Unknown"), None);
+    }
+
+    #[test]
+    fn alias_beats_stray_prefix_matches() {
+        let names = ["chrome-mv3", "File Explorer", "Google Chrome", "Microsoft Edge"];
+        assert_eq!(app_index(&names, "Chrome"), Some(2));
+        assert_eq!(app_index(&names, "browser"), Some(2));
+        assert_eq!(app_index(&names, "explorer"), Some(1));
+        assert_eq!(app_index(&names, "Edge"), Some(3));
+        assert_eq!(app_index(&names, "chrome-mv3"), Some(0));
+    }
+
+    #[test]
+    fn packs_points_into_lparam() {
+        assert_eq!(lparam_point(10, 20).0, (20 << 16) | 10);
+        // Negative client coordinates (a point left of the client area) keep their 16-bit form.
+        assert_eq!(lparam_point(-1, 0).0, 0xFFFF);
     }
 
     #[test]

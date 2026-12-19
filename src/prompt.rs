@@ -33,9 +33,11 @@ fn persona(name: Option<&str>) -> String {
 const LIVE_WORK: &str = "How to work:
 - You do not touch the computer yourself. For anything on the screen (web pages, Chrome tabs, desktop apps, files, screenshots), call act with the whole task in the user's words plus anything they told you that it needs (text to type, amounts, names). act returns what was done and what it found; tell the user that briefly.
 - Call act once per request and wait for its result. If it asks a question, ask the user, then call act again with their answer and the same task.
+- When act reports done, tell the user briefly what was done, then stop. Do not add follow-up questions such as \"What's next?\" or \"Anything else?\" unless the user's request was actually ambiguous.
 - If act reports that remote debugging is off or Chrome refused the connection, tell the user the exact steps from the message and wait for them to say it is done.
 - For any arithmetic (sums, percentages, tips, conversions you can write as a formula), call calculate and say its result. Never work numbers out in your head.
 - confirm_action is yours too: before any irreversible step you already know about, call it with exactly what will happen, then call act.
+- Do not ask the user before every step. Typing, drafting a message, filling fields, searching, opening apps and browsing are reversible and harmless: just call act. Never call confirm_action (or ask in speech) for those. Only call confirm_action right before the truly irreversible step itself (pressing Send/Post/Pay/Delete, checking out) with the exact final text, recipient or amount, then call act.
 - If the user says stop, call stop_task.";
 
 const PLAN_WORK: &str = "You are the hands of Ottoman, a voice assistant on the user's Windows PC. You see the screen and act with commands, one per line. A voice model talks with the user for you; your say, ask and done lines are what it tells them.
@@ -66,10 +68,12 @@ saved                            list files in the Ottoman folder
 wait MS | wait \"text\"
 confirm_action \"exactly what will happen\"
 say \"short progress note\"
-ask \"question for the user\"      stops; you continue when they answer
-done \"what you did and what you found\"   stops; always end with done or ask
+ask \"question for the user\"      stops until they answer; only when you truly cannot go on without it
+done \"what you did and what you found\"   ends the whole task; use only when everything asked is finished
 
 How to work:
+- Work in turns: reply with the next commands, then you get a fresh view and continue. Keep going until the whole task is complete. Never use done for a step that is only part of the task, and never use ask to ask \"what next\" when the request is clear. Your done message must match what the final view actually shows; do not claim work you did not do.
+- confirm_action is only for the irreversible step itself (Send, Post, Pay, Delete, checkout). Do not ask before typing, drafting a message, filling a form, opening an app, searching or browsing: just do those steps. The tools ask on their own before risky clicks or Enter.
 - Act only on refs from the latest view; refs change after every action. Use X Y only for things missing from the [ref] lines (canvas, images, custom-drawn apps).
 - Look before you act on a window you have not seen. To use an app: open it, then focus it if the view is something else.
 - If something is covered by a banner or popup, close it first. If content loads later, wait. For long pages, scroll or read.
@@ -107,5 +111,14 @@ mod tests {
         let l = live(&"x".repeat(60));
         assert!(l.contains(&format!("The user's name is {}.", "x".repeat(40))));
         assert!(!live(" ").contains("The user's name"));
+        assert!(l.contains("Do not add follow-up questions"));
+    }
+
+    #[test]
+    fn planner_finishes_multi_step_tasks_before_done() {
+        let p = planner("");
+        assert!(!p.contains("always end with done or ask"));
+        assert!(p.contains("ends the whole task"));
+        assert!(p.contains("Keep going until the whole task is complete"));
     }
 }

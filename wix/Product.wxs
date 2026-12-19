@@ -20,7 +20,9 @@
     </Component>
 
     <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="2A6F4B83-1C9D-4E7A-B5F2-8D0E3A6C9B17">
-      <Shortcut Id="OttomanShortcut" Name="Ottoman" Description="Voice companion for Chrome and Windows apps" Target="[INSTALLFOLDER]ottoman.exe" WorkingDirectory="INSTALLFOLDER" Icon="OttomanIcon" />
+      <Shortcut Id="OttomanShortcut" Name="Ottoman" Description="Voice companion for Chrome and Windows apps" Target="[INSTALLFOLDER]ottoman.exe" WorkingDirectory="INSTALLFOLDER" Icon="OttomanIcon">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Ottoman.VoiceCompanion" />
+      </Shortcut>
       <RegistryValue Root="HKCU" Key="Software\Ottoman" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 

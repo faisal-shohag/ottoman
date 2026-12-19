@@ -8,7 +8,7 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{GetCursorPos, SetCursorPos},
 };
 
-use crate::safety::Takeover;
+use crate::{pointer, safety::Takeover};
 
 fn send(inputs: &[INPUT]) {
     // SAFETY: inputs is a valid slice of INPUT structs.
@@ -129,7 +129,9 @@ pub fn type_text(t: &Takeover, text: &str) -> Result<(), String> {
 }
 
 pub fn click(t: &Takeover, x: i32, y: i32, right: bool, double: bool) -> Result<(), String> {
+    pointer::glide_wait(x, y);
     hands_off(t)?;
+    pointer::tap();
     // SAFETY: cursor move.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
     let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
@@ -142,6 +144,7 @@ pub fn click(t: &Takeover, x: i32, y: i32, right: bool, double: bool) -> Result<
 }
 
 pub fn hover(t: &Takeover, x: i32, y: i32) -> Result<(), String> {
+    pointer::glide_wait(x, y);
     hands_off(t)?;
     // SAFETY: cursor move.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
@@ -150,11 +153,16 @@ pub fn hover(t: &Takeover, x: i32, y: i32) -> Result<(), String> {
 }
 
 pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String> {
+    pointer::glide_wait(from.0, from.1);
     hands_off(t)?;
+    pointer::glide(to.0, to.1);
     // SAFETY: cursor moves and SendInput.
     unsafe {
         SetCursorPos(from.0, from.1).map_err(|e| e.message())?;
+        // Let the app see the pointer over the start point and register the press before moving, as a hand would.
+        thread::sleep(Duration::from_millis(40));
         send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+        thread::sleep(Duration::from_millis(40));
         for i in 1..=12 {
             let f = i as f64 / 12.0;
             let _ = SetCursorPos(from.0 + ((to.0 - from.0) as f64 * f) as i32, from.1 + ((to.1 - from.1) as f64 * f) as i32);
@@ -166,6 +174,7 @@ pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String
 }
 
 pub fn wheel(t: &Takeover, x: i32, y: i32, up: bool) -> Result<(), String> {
+    pointer::glide_wait(x, y);
     hands_off(t)?;
     // SAFETY: cursor move and SendInput.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;

@@ -26,6 +26,8 @@ const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generati
 #[derive(Debug)]
 pub enum Command {
     ToggleMic,
+    /// Hold to talk: mic on while the hotkey is held, off when released.
+    Mic(bool),
     /// Stop button: silences Ottoman mid-sentence, declines a pending approval, stops the task.
     Stop,
     /// New conversation with the current settings.
@@ -44,7 +46,7 @@ pub fn declarations() -> Value {
         },
         {
             "name": "confirm_action",
-            "description": "Ask the user to approve an important action BEFORE doing it: payment, order, posting, commenting, replying, sending, publishing, submitting, deleting, subscribing. Include exactly what will be paid or posted (amount, text). Then do that one action right away with act.",
+            "description": "Ask the user to approve an important irreversible action right BEFORE doing it: pressing Send, paying, ordering, posting, commenting, replying, publishing, submitting, deleting, subscribing. Never call it for typing, drafting, filling fields, searching or opening apps. Include exactly what will be paid, sent or posted (amount, recipient, full text). Then do that one action right away with act.",
             "parameters": obj(json!({ "summary": { "type": "STRING" } }), &["summary"]),
         },
         {
@@ -358,35 +360,12 @@ impl Session {
     async fn command(&mut self, c: Command) {
         match c {
             Command::ToggleMic => {
-                if self.d.audio.mic_active() {
-                    self.d.audio.mic_off();
-                    if let Some(t) = self.mic_task.take() {
-                        t.abort();
-                    }
-                    if self.setup
-                        && let Some(o) = &self.out
-                    {
-                        let _ = o.send(Message::Text(json!({ "realtimeInput": { "audioStreamEnd": true } }).to_string().into()));
-                    }
-                    self.d.ui.send(UiEvent::Mic(false));
-                    self.d.ui.status("Mic off");
-                    return;
-                }
-                self.connect();
-                match self.d.audio.mic_on() {
-                    Ok(mut rx) => {
-                        let ev = self.ev.clone();
-                        self.mic_task = Some(tokio::spawn(async move {
-                            while let Some(c) = rx.recv().await {
-                                if ev.send(Event::Mic(c)).is_err() {
-                                    break;
-                                }
-                            }
-                        }));
-                        self.d.ui.send(UiEvent::Mic(true));
-                        self.d.ui.status("Listening");
-                    }
-                    Err(e) => self.d.ui.toast(e),
+                let on = !self.d.audio.mic_active();
+                self.mic(on);
+            }
+            Command::Mic(on) => {
+                if on != self.d.audio.mic_active() {
+                    self.mic(on);
                 }
             }
             Command::Stop => {
@@ -420,6 +399,41 @@ impl Session {
                 tracing::info!("user (typed): {t}");
                 self.send(json!({ "realtimeInput": { "text": t } }));
             }
+        }
+    }
+
+    fn mic(&mut self, on: bool) {
+        if !on {
+            self.d.audio.mic_off();
+            if let Some(t) = self.mic_task.take() {
+                t.abort();
+            }
+            if self.setup
+                && let Some(o) = &self.out
+            {
+                let _ = o.send(Message::Text(json!({ "realtimeInput": { "audioStreamEnd": true } }).to_string().into()));
+            }
+            self.d.ui.send(UiEvent::Mic(false));
+            self.d.ui.status("Mic off");
+            return;
+        }
+        // The user wants to talk: stop Ottoman mid-sentence so they are heard right away.
+        self.d.audio.flush();
+        self.connect();
+        match self.d.audio.mic_on(self.d.cfg.lock().unwrap().echo_cancel) {
+            Ok(mut rx) => {
+                let ev = self.ev.clone();
+                self.mic_task = Some(tokio::spawn(async move {
+                    while let Some(c) = rx.recv().await {
+                        if ev.send(Event::Mic(c)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+                self.d.ui.send(UiEvent::Mic(true));
+                self.d.ui.status("Listening");
+            }
+            Err(e) => self.d.ui.toast(e),
         }
     }
 
@@ -538,7 +552,10 @@ impl Session {
                     let _busy = Busy(ui.clone());
                     tracing::info!("act: {task}");
                     let mut h = hands.lock().await;
-                    let report = planner.run(&mut h, &task).await;
+                    let report = match crate::planner::instant(&mut h, &task).await {
+                        Some(r) => r,
+                        None => planner.run(&mut h, &task).await,
+                    };
                     if report.status == "stopped" {
                         h.release();
                     }

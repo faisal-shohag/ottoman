@@ -194,14 +194,15 @@ async fn password_inputs(b: &Browser) -> HashSet<i64> {
 pub async fn snapshot(b: &Browser, max_lines: usize) -> Result<(String, Refs), String> {
     let mut refs = Refs::new();
     let frames = b.send("Page.getFrameTree", json!({})).await?;
-    let r = b
-        .send("Runtime.evaluate", json!({ "expression": "JSON.stringify([document.title, location.href, scrollY, document.documentElement.scrollHeight, innerHeight])", "returnByValue": true }))
-        .await?;
+    let info_expr = json!({ "expression": "JSON.stringify([document.title, location.href, scrollY, document.documentElement.scrollHeight, innerHeight])", "returnByValue": true });
+    let (r, passwords, nodes) = tokio::try_join!(
+        b.send("Runtime.evaluate", info_expr),
+        async { Ok::<_, String>(password_inputs(b).await) },
+        b.send("Accessibility.getFullAXTree", json!({})),
+    )?;
     let info: Value = serde_json::from_str(r["result"]["value"].as_str().unwrap_or("[]")).unwrap_or_default();
     let (title, url) = (text(&info[0]), text(&info[1]));
     let (scroll, height, viewport) = (info[2].as_f64().unwrap_or(0.0), info[3].as_f64().unwrap_or(0.0), info[4].as_f64().unwrap_or(0.0));
-    let passwords = password_inputs(b).await;
-    let nodes = b.send("Accessibility.getFullAXTree", json!({})).await?;
     let mut lines = vec![format!("Page: \"{title}\" {url}"), format!("Scroll: {} of {}px", scroll.round(), (height - viewport).max(0.0).round())];
     lines.extend(format_tree(nodes["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]), &mut refs, max_lines, &passwords));
 

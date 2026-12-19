@@ -1,35 +1,38 @@
-//! Settings window: pick the Gemini models Ottoman uses for voice (Live), the planner and safety decisions.
+//! Settings window: a sidebar of pages (General, Voice, Models, Control, Safety), each a column of cards with a
+//! title, a one-line explanation and a control (switch, dropdown or text box). Saved to `config.toml`.
 //!
-//! Lists the free Gemini models built in, and refreshes from Google's Models API in the background to show
-//! every compatible Gemini model available to the API key. Runs modeless on the main (UI) thread.
+//! The window is painted in software (antialiased cards, switches and buttons in the brand teal, text by GDI) and
+//! hosts standard edit and combo-box controls. The model lists start with the built-in free models and refresh from
+//! Google's Models API in the background. Runs modeless on the main (UI) thread.
 
 use std::{
     cell::RefCell,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicIsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use serde_json::Value;
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
-            OUT_DEFAULT_PRECIS, SetBkMode, SetTextColor, TRANSPARENT,
+            ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
+            DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+            EndPaint, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, InvalidateRect, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
+            SetTextColor, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
-                AdjustWindowRectEx, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GetSystemMetrics, HMENU, IDC_ARROW, IsDialogMessageW, IsWindow, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-                LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LoadCursorW, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-                SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW,
-                WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+                AdjustWindowRectEx, BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
+                CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowTextW,
+                HMENU, IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+                SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+                WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_BORDER,
+                WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
             },
         },
     },
@@ -179,53 +182,269 @@ pub async fn fetch_catalog(key: &str) -> Result<Catalog, String> {
 
 // ---- Window ----
 
-const ID_SAVE: usize = 1;
-const ID_CANCEL: usize = 2;
+const ID_SAVE: usize = 1; // IDOK: Enter saves
+const ID_CANCEL: usize = 2; // IDCANCEL: Escape closes
 const ID_REFRESH: usize = 3;
+const ID_ROW: usize = 100;
 
-const BG_COLOR: COLORREF = COLORREF(0x00F6_F8FA); // #FAF8F6
-const DARK: COLORREF = COLORREF(0x0027_1811); // #111827
-const MUTED: COLORREF = COLORREF(0x008B_7464); // #64748B
-const ACCENT: COLORREF = COLORREF(0x00A6_B814); // #14B8A6
+// Layout at 96 DPI.
+const W: f32 = 880.0;
+const H: f32 = 620.0;
+const SIDEBAR: f32 = 224.0;
+const PAD: f32 = 36.0;
+const NAV_TOP: f32 = 112.0;
+const NAV_H: f32 = 40.0;
+const ROWS_TOP: f32 = 116.0;
+const ROW_H: f32 = 82.0;
+const ROW_GAP: f32 = 12.0;
+const CTL_W: f32 = 250.0;
+const FOOT: f32 = 60.0;
 
-const CLIENT_W: f32 = 1120.0;
-const CLIENT_H: f32 = 640.0;
+// Colours (0xRRGGBB).
+const BG: u32 = 0xF4F7F8;
+const CARD: u32 = 0xFFFFFF;
+const LINE: u32 = 0xE2E8F0;
+const SIDE: u32 = 0x0B1220;
+const SIDE_TEXT: u32 = 0x94A3B8;
+const TEAL: u32 = 0x14B8A6;
+const TEAL_DARK: u32 = 0x0F766E;
+const INK: u32 = 0x0F172A;
+const MUTED: u32 = 0x64748B;
+const OFF: u32 = 0xCBD5E1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Key {
+    Name,
+    Orb,
+    Talk,
+    Echo,
+    Voice,
+    Live,
+    Planner,
+    Decision,
+    Pointer,
+    ChromeCursor,
+    Background,
+    Drive,
+    Risk,
+    Approval,
+    Check,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Switch,
+    Combo,
+    Edit,
+}
+
+struct Row {
+    page: usize,
+    key: Key,
+    kind: Kind,
+    title: &'static str,
+    desc: &'static str,
+}
+
+const PAGES: [(&str, &str); 5] = [
+    ("General", "The basics of how Ottoman works with you."),
+    ("Voice", "How you talk to Ottoman, and how it sounds."),
+    ("Models", "The Gemini models behind Ottoman. Changes apply to the next conversation."),
+    ("Control", "How Ottoman uses your apps, mouse and keyboard."),
+    ("Safety", "Extra checks on top of the rules that are always on."),
+];
+
+const ROWS: &[Row] = &[
+    Row { page: 0, key: Key::Name, kind: Kind::Edit, title: "Your name", desc: "Used to fill in forms for you." },
+    Row {
+        page: 0,
+        key: Key::Orb,
+        kind: Kind::Switch,
+        title: "Floating orb",
+        desc: "The bubble that shows what Ottoman is doing. Takes effect after a restart.",
+    },
+    Row {
+        page: 1,
+        key: Key::Talk,
+        kind: Kind::Combo,
+        title: "Talk shortcut  ·  Ctrl+Shift+Space",
+        desc: "Press once to start and again to stop, or hold it while you talk.",
+    },
+    Row {
+        page: 1,
+        key: Key::Echo,
+        kind: Kind::Switch,
+        title: "Talk over Ottoman",
+        desc: "Echo cancellation keeps the mic open while Ottoman speaks, so you can interrupt it.",
+    },
+    Row { page: 1, key: Key::Voice, kind: Kind::Combo, title: "Ottoman's voice", desc: "Applies to the next conversation." },
+    Row { page: 2, key: Key::Live, kind: Kind::Combo, title: "Voice model (Live)", desc: "Talks and listens to you." },
+    Row {
+        page: 2,
+        key: Key::Planner,
+        kind: Kind::Combo,
+        title: "Planner model",
+        desc: "Looks at the screen and decides each step. Fast models feel snappier.",
+    },
+    Row { page: 2, key: Key::Decision, kind: Kind::Combo, title: "Safety model", desc: "Answers quick yes-or-no safety questions." },
+    Row { page: 3, key: Key::Pointer, kind: Kind::Switch, title: "Ottoman's pointer", desc: "A teal pointer glides to whatever Ottoman clicks in your apps." },
+    Row {
+        page: 3,
+        key: Key::ChromeCursor,
+        kind: Kind::Switch,
+        title: "Pointer in Chrome",
+        desc: "Shows Ottoman's pointer and a soft glow on web pages it works on.",
+    },
+    Row {
+        page: 3,
+        key: Key::Background,
+        kind: Kind::Switch,
+        title: "Work in the background",
+        desc: "Clicks and keys go straight to the app, so your mouse stays where it is.",
+    },
+    Row {
+        page: 3,
+        key: Key::Drive,
+        kind: Kind::Switch,
+        title: "Real mouse and keyboard",
+        desc: "When an app has no other way in. Ottoman pauses whenever you touch them.",
+    },
+    Row {
+        page: 4,
+        key: Key::Risk,
+        kind: Kind::Switch,
+        title: "Double-check risky clicks",
+        desc: "A safety model also looks for buying, sending and deleting that rules miss.",
+    },
+    Row {
+        page: 4,
+        key: Key::Approval,
+        kind: Kind::Switch,
+        title: "Understand spoken answers",
+        desc: "Lets you approve with natural words. A \"no\" always wins.",
+    },
+    Row {
+        page: 4,
+        key: Key::Check,
+        kind: Kind::Switch,
+        title: "Check each step worked",
+        desc: "Looks at the screen after each step, so mistakes are caught early.",
+    },
+];
+
+const ALWAYS_ON: &str = "Payments, orders, posts, messages and deletes always ask you first. Ottoman never types passwords and never \
+                         opens terminals or system tools. Press Esc twice to stop everything.";
+
+const VOICES: &[&str] = &[
+    "Achird",
+    "Achernar",
+    "Algenib",
+    "Algieba",
+    "Alnilam",
+    "Aoede",
+    "Autonoe",
+    "Callirrhoe",
+    "Charon",
+    "Despina",
+    "Enceladus",
+    "Erinome",
+    "Fenrir",
+    "Gacrux",
+    "Iapetus",
+    "Kore",
+    "Laomedeia",
+    "Leda",
+    "Orus",
+    "Puck",
+    "Pulcherrima",
+    "Rasalgethi",
+    "Sadachbia",
+    "Sadaltager",
+    "Schedar",
+    "Sulafat",
+    "Umbriel",
+    "Vindemiatrix",
+    "Zephyr",
+    "Zubenelgenubi",
+];
+
+fn switch_get(c: &Config, k: Key) -> bool {
+    match k {
+        Key::Orb => c.orb,
+        Key::Echo => c.echo_cancel,
+        Key::Pointer => c.pointer,
+        Key::ChromeCursor => c.show_cursor,
+        Key::Background => c.background_input,
+        Key::Drive => c.drive_consent,
+        Key::Risk => c.decider.risk,
+        Key::Approval => c.decider.approval,
+        Key::Check => c.decider.check,
+        _ => false,
+    }
+}
+
+fn switch_set(c: &mut Config, k: Key, v: bool) {
+    match k {
+        Key::Orb => c.orb = v,
+        Key::Echo => c.echo_cancel = v,
+        Key::Pointer => c.pointer = v,
+        Key::ChromeCursor => c.show_cursor = v,
+        Key::Background => c.background_input = v,
+        Key::Drive => c.drive_consent = v,
+        Key::Risk => c.decider.risk = v,
+        Key::Approval => c.decider.approval = v,
+        Key::Check => c.decider.check = v,
+        _ => {}
+    }
+}
+
+/// Fonts: brand, page heading, card title, body, small, nav, selected nav, button.
+const F_BRAND: usize = 0;
+const F_HEAD: usize = 1;
+const F_TITLE: usize = 2;
+const F_BODY: usize = 3;
+const F_SMALL: usize = 4;
+const F_NAV: usize = 5;
+const F_NAV_ON: usize = 6;
+const F_BUTTON: usize = 7;
+
+struct Ctl {
+    hwnd: HWND,
+    /// Page it belongs to; None for the footer buttons, always shown.
+    page: Option<usize>,
+    key: Option<Key>,
+}
 
 struct State {
     hwnd: HWND,
     cfg: Arc<Mutex<Config>>,
-    subtitle: HWND,
-    status: HWND,
-    lists: [HWND; 3],
+    page: usize,
+    scale: f32,
+    ctls: Vec<Ctl>,
+    switches: Vec<(HWND, Key, bool)>,
+    /// Model ids behind the Live, Planner and Decision dropdowns.
     ids: [Vec<String>; 3],
+    voices: Vec<String>,
     fonts: Vec<HFONT>,
+    status: String,
     fetch_rx: Option<std::sync::mpsc::Receiver<Result<Catalog, String>>>,
+    card_brush: HBRUSH,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-static BG_BRUSH: AtomicIsize = AtomicIsize::new(0);
-
-fn brush(slot: &AtomicIsize, color: COLORREF) -> HBRUSH {
-    let h = slot.load(Ordering::Relaxed);
-    if h == 0 {
-        // SAFETY: creates a GDI brush kept for the life of the process (one per slot).
-        let b = unsafe { CreateSolidBrush(color) };
-        slot.store(b.0 as isize, Ordering::Relaxed);
-        b
-    } else {
-        HBRUSH(h as *mut std::ffi::c_void)
-    }
-}
-
-fn bg_brush() -> HBRUSH {
-    brush(&BG_BRUSH, BG_COLOR)
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn cref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
 }
 
 fn current() -> Option<HWND> {
@@ -246,9 +465,7 @@ pub fn dialog_message(msg: &mut MSG) -> bool {
 
 /// Polls the background model refresh; call from the main loop.
 pub fn pump() {
-    let ready = STATE.with(|s| {
-        let Ok(mut b) = s.try_borrow_mut() else { return None };
-        let st = b.as_mut()?;
+    let ready = with(|st| {
         let rx = st.fetch_rx.as_ref()?;
         match rx.try_recv() {
             Ok(r) => {
@@ -261,19 +478,19 @@ pub fn pump() {
                 Some(Err("model request stopped".into()))
             }
         }
-    });
+    })
+    .flatten();
     let Some(r) = ready else { return };
-    STATE.with(|s| {
-        let Ok(mut b) = s.try_borrow_mut() else { return };
-        let Some(st) = b.as_mut() else { return };
+    with(|st| {
         match r {
             Ok(cat) => {
                 let n = cat.len();
                 refill(st, &cat);
-                set_text(st.status, &format!("Loaded {n} Gemini models from Google. Changes apply to the next conversation."));
+                st.status = format!("Loaded {n} Gemini models from Google.");
             }
-            Err(e) => set_text(st.status, &format!("Could not refresh from Google ({e}). Showing built-in free models.")),
+            Err(e) => st.status = format!("Could not refresh from Google ({e}). Showing the built-in free models."),
         }
+        repaint(st.hwnd);
     });
 }
 
@@ -296,10 +513,29 @@ pub fn show(cfg: Arc<Mutex<Config>>) {
     }
 }
 
+fn control(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, pos: [i32; 4], id: usize) -> HWND {
+    let [x, y, w, h] = pos;
+    let text = wide(text);
+    // SAFETY: creates a child control of `parent`; class is a predefined control class.
+    unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(text.as_ptr()), style, x, y, w, h, Some(parent), Some(HMENU(id as *mut _)), None, None)
+            .unwrap_or_default()
+    }
+}
+
+/// Top of row `i` on its page.
+fn row_top(i: usize) -> f32 {
+    ROWS_TOP + i as f32 * (ROW_H + ROW_GAP)
+}
+
+/// Index of each row within its page.
+fn row_index(r: usize) -> usize {
+    ROWS[..r].iter().filter(|x| x.page == ROWS[r].page).count()
+}
+
 fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
     // SAFETY: Win32 window and control creation on the UI thread; handles are checked and live until WM_DESTROY.
     unsafe {
-        // Same per-monitor DPI context as the orb so the window is crisp on scaled displays.
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW {
@@ -307,7 +543,6 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: bg_brush(),
             lpszClassName: w!("OttomanSettings"),
             ..Default::default()
         };
@@ -315,163 +550,203 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
 
         let scale = GetDpiForSystem().max(96) as f32 / 96.0;
         let sc = |v: f32| (v * scale).round() as i32;
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let ex = WINDOW_EX_STYLE(0);
-        let mut rc = RECT { left: 0, top: 0, right: sc(CLIENT_W), bottom: sc(CLIENT_H) };
+        let mut rc = RECT { left: 0, top: 0, right: sc(W), bottom: sc(H) };
         AdjustWindowRectEx(&mut rc, style, false, ex).map_err(|e| e.to_string())?;
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-        let title: Vec<u16> = wide("Ottoman Settings");
+        let title = wide("Ottoman Settings");
         let hwnd = CreateWindowExW(ex, w!("OttomanSettings"), PCWSTR(title.as_ptr()), style, x, y, w, h, None, None, Some(HINSTANCE(instance.0)), None)
             .map_err(|e| format!("Could not create the settings window: {e}"))?;
 
         let font = |px: f32, weight: i32| {
-            CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI"))
+            let q = if px >= 20.0 { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
+            crate::fonts::ui(sc(px), weight, q)
         };
-        let f_title = font(26.0, FW_SEMIBOLD.0 as i32);
-        let f_heading = font(17.0, FW_SEMIBOLD.0 as i32);
-        let f_body = font(15.0, FW_NORMAL.0 as i32);
-        let f_small = font(13.0, FW_NORMAL.0 as i32);
+        let (semi, normal) = (FW_SEMIBOLD.0 as i32, FW_NORMAL.0 as i32);
+        let fonts = vec![
+            font(21.0, semi),
+            font(25.0, semi),
+            font(15.0, semi),
+            font(14.5, normal),
+            font(13.0, normal),
+            font(14.5, normal),
+            font(14.5, semi),
+            font(14.5, semi),
+        ];
         let set_font = |h: HWND, f: HFONT| {
             SendMessageW(h, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
         };
 
-        let label = |text: &str, x: i32, y: i32, w: i32, h: i32, f: HFONT| -> HWND {
-            let c = control(hwnd, w!("STATIC"), text, WS_CHILD | WS_VISIBLE, [x, y, w, h], None);
-            SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
-            c
-        };
-
-        let margin = sc(24.0);
-        let gap = sc(14.0);
-        let col_w = (sc(CLIENT_W) - margin * 2 - gap * 2) / 3;
-        let col3_x = margin + (col_w + gap) * 2;
-        let col_xs = [margin, margin + col_w + gap, col3_x];
-
-        let _title = label("Gemini models", margin, sc(18.0), sc(CLIENT_W) - margin * 2, sc(34.0), f_title);
-        let subtitle = label(
-            "Choose the free Gemini models Ottoman uses. Changes apply to the next conversation.",
-            margin,
-            sc(56.0),
-            sc(CLIENT_W) - margin * 2,
-            sc(20.0),
-            f_small,
-        );
-
-        let headings = ["Voice (Live)", "Planner (screen + commands)", "Decisions (safety checks)"];
-        let list_top = sc(118.0);
-        let list_h = sc(CLIENT_H) - list_top - sc(92.0);
-        let mut lists = [HWND::default(); 3];
-        let list_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_BORDER.0 | WS_TABSTOP.0 | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32);
-        for i in 0..3 {
-            let _ = label(headings[i], col_xs[i], sc(88.0), col_w, sc(24.0), f_heading);
-            let lb = control(hwnd, w!("LISTBOX"), "", list_style, [col_xs[i], list_top, col_w, list_h], None);
-            set_font(lb, f_body);
-            lists[i] = lb;
-        }
-
-        let status = label("", margin, sc(596.0), sc(720.0), sc(20.0), f_small);
-
-        let button = |text: &str, x: i32, w: i32, id: usize, default: bool| -> HWND {
-            let bs = if default { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON };
-            let h =
-                control(hwnd, w!("BUTTON"), text, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | bs as u32), [x, sc(588.0), w, sc(32.0)], Some(id));
-            set_font(h, f_body);
-            h
-        };
-        let save_x = sc(CLIENT_W) - margin - sc(104.0);
-        let cancel_x = save_x - sc(12.0) - sc(100.0);
-        let refresh_x = cancel_x - sc(12.0) - sc(100.0);
-        button("Refresh", refresh_x, sc(100.0), ID_REFRESH, false);
-        button("Cancel", cancel_x, sc(100.0), ID_CANCEL, false);
-        button("Save", save_x, sc(104.0), ID_SAVE, true);
-
-        let initial = cfg.lock().unwrap().clone();
+        let c = cfg.lock().unwrap().clone();
         let builtin = default_catalog();
-        let ids = [
-            fill_list(lists[0], &builtin.live, &initial.model),
-            fill_list(lists[1], &builtin.planner, &initial.planner_model),
-            fill_list(lists[2], &builtin.decision, &initial.decision_model),
-        ];
+        let x0 = SIDEBAR + PAD;
+        let card_w = W - x0 - PAD;
+        let ctl_x = x0 + card_w - 20.0 - CTL_W;
+        let mut ctls = vec![];
+        let mut switches = vec![];
+        let mut ids: [Vec<String>; 3] = Default::default();
+        let mut voices = vec![];
+        for (r, row) in ROWS.iter().enumerate() {
+            let top = row_top(row_index(r));
+            let id = ID_ROW + r;
+            let hwnd_c = match row.kind {
+                Kind::Switch => {
+                    let (sw, sh) = (56.0, 32.0);
+                    let h = control(
+                        hwnd,
+                        w!("BUTTON"),
+                        row.title,
+                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
+                        [sc(x0 + card_w - 20.0 - sw), sc(top + (ROW_H - sh) / 2.0), sc(sw), sc(sh)],
+                        id,
+                    );
+                    switches.push((h, row.key, switch_get(&c, row.key)));
+                    h
+                }
+                Kind::Edit => {
+                    let h = control(
+                        hwnd,
+                        w!("EDIT"),
+                        &c.user_name,
+                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32),
+                        [sc(ctl_x), sc(top + (ROW_H - 30.0) / 2.0), sc(CTL_W), sc(30.0)],
+                        id,
+                    );
+                    set_font(h, fonts[F_BODY]);
+                    let cue = wide("Optional");
+                    SendMessageW(h, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+                    h
+                }
+                Kind::Combo => {
+                    let h = control(
+                        hwnd,
+                        w!("COMBOBOX"),
+                        "",
+                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32),
+                        [sc(ctl_x), sc(top + (ROW_H - 32.0) / 2.0), sc(CTL_W), sc(320.0)],
+                        id,
+                    );
+                    set_font(h, fonts[F_BODY]);
+                    match row.key {
+                        Key::Talk => {
+                            fill_combo(h, &["Press to start and stop".into(), "Hold while talking".into()], usize::from(c.hold_to_talk));
+                        }
+                        Key::Voice => {
+                            voices = VOICES.iter().map(|v| v.to_string()).collect();
+                            if !voices.contains(&c.voice) {
+                                voices.insert(0, c.voice.clone());
+                            }
+                            let at = voices.iter().position(|v| *v == c.voice).unwrap_or(0);
+                            fill_combo(h, &voices, at);
+                        }
+                        Key::Live => ids[0] = fill_models(h, &builtin.live, &c.model),
+                        Key::Planner => ids[1] = fill_models(h, &builtin.planner, &c.planner_model),
+                        Key::Decision => ids[2] = fill_models(h, &builtin.decision, &c.decision_model),
+                        _ => {}
+                    }
+                    h
+                }
+            };
+            ctls.push(Ctl { hwnd: hwnd_c, page: Some(row.page), key: Some(row.key) });
+        }
+        let button = |text: &str, x: f32, y: f32, w: f32, id: usize| -> HWND {
+            control(hwnd, w!("BUTTON"), text, WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32), [sc(x), sc(y), sc(w), sc(36.0)], id)
+        };
+        let refresh_y = row_top(3) + 4.0;
+        ctls.push(Ctl { hwnd: button("Refresh from Google", x0 + card_w - 190.0, refresh_y, 190.0, ID_REFRESH), page: Some(2), key: None });
+        let foot_y = H - FOOT + (FOOT - 36.0) / 2.0 - 4.0;
+        ctls.push(Ctl { hwnd: button("Cancel", W - PAD - 112.0 - 12.0 - 100.0, foot_y, 100.0, ID_CANCEL), page: None, key: None });
+        ctls.push(Ctl { hwnd: button("Save", W - PAD - 112.0, foot_y, 112.0, ID_SAVE), page: None, key: None });
 
-        STATE.with(|s| {
-            *s.borrow_mut() = Some(State { hwnd, cfg, subtitle, status, lists, ids, fonts: vec![f_title, f_heading, f_body, f_small], fetch_rx: None });
+        let st = State {
+            hwnd,
+            cfg,
+            page: 0,
+            scale,
+            ctls,
+            switches,
+            ids,
+            voices,
+            fonts,
+            status: String::new(),
+            fetch_rx: None,
+            card_brush: CreateSolidBrush(cref(CARD)),
+        };
+        STATE.with(|s| *s.borrow_mut() = Some(st));
+        with(|st| {
+            show_page(st, 0);
+            start_fetch(st);
         });
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(lists[0]));
-        STATE.with(|s| {
-            if let Ok(mut b) = s.try_borrow_mut()
-                && let Some(st) = b.as_mut()
-            {
-                start_fetch(st);
-            }
-        });
+        if let Some(first) = with(|st| st.ctls[0].hwnd) {
+            let _ = SetFocus(Some(first));
+        }
     }
     Ok(())
 }
 
-fn control(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, pos: [i32; 4], id: Option<usize>) -> HWND {
-    let [x, y, w, h] = pos;
-    let text = wide(text);
-    let menu = id.map(|i| HMENU(i as *mut std::ffi::c_void));
-    // SAFETY: creates a child control of `parent`; class is a predefined control class.
-    unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(text.as_ptr()), style, x, y, w, h, Some(parent), menu, None, None).unwrap_or_default() }
-}
-
-fn set_text(hwnd: HWND, text: &str) {
-    let w = wide(text);
-    // SAFETY: updates our own static control.
+fn repaint(hwnd: HWND) {
+    // SAFETY: invalidates our own window.
     unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
-fn selected_id(lb: HWND, ids: &[String]) -> Option<String> {
-    // SAFETY: plain listbox query.
-    let idx = unsafe { SendMessageW(lb, LB_GETCURSEL, None, None) }.0;
-    if idx < 0 { None } else { ids.get(idx as usize).cloned() }
-}
-
-/// Fills a listbox with model IDs and selects `current` (adding it at the top if the catalog lacks it).
-fn fill_list(lb: HWND, items: &[ModelInfo], current: &str) -> Vec<String> {
-    // SAFETY: messages to our own listbox.
-    unsafe {
-        SendMessageW(lb, LB_RESETCONTENT, None, None);
-    }
-    let mut ids: Vec<String> = Vec::new();
-    let mut add = |id: &str| {
-        let w = wide(id);
-        // SAFETY: temporary string lives through the synchronous message.
+fn show_page(st: &mut State, page: usize) {
+    st.page = page;
+    for c in &st.ctls {
+        let on = c.page.is_none_or(|p| p == page);
+        // SAFETY: shows or hides our own child controls.
         unsafe {
-            SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
-        }
-        ids.push(id.to_string());
-    };
-    if !current.is_empty() && !items.iter().any(|m| m.id == current) {
-        add(current);
-    }
-    for m in items {
-        add(&m.id);
-    }
-    let sel = ids.iter().position(|id| id == current).unwrap_or(0);
-    if !ids.is_empty() {
-        // SAFETY: valid index for our listbox.
-        unsafe {
-            SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(sel)), None);
+            let _ = ShowWindow(c.hwnd, if on { SW_SHOW } else { SW_HIDE });
         }
     }
-    ids
+    repaint(st.hwnd);
 }
 
-/// Repopulates the lists from `cat`, keeping whatever the user has selected.
+fn fill_combo(cb: HWND, items: &[String], selected: usize) {
+    // SAFETY: messages to our own combo box; each string lives through its synchronous message.
+    unsafe {
+        SendMessageW(cb, CB_RESETCONTENT, None, None);
+        for it in items {
+            let w = wide(it);
+            SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
+        }
+        SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(selected)), None);
+    }
+}
+
+/// Fills a model dropdown with display names and returns the ids behind them; `current` is kept (added on top if
+/// the catalog lacks it) and selected.
+fn fill_models(cb: HWND, items: &[ModelInfo], current: &str) -> Vec<String> {
+    let mut list: Vec<(String, String)> = items.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+    if !current.is_empty() && !list.iter().any(|(id, _)| id == current) {
+        list.insert(0, (current.to_string(), current.to_string()));
+    }
+    let at = list.iter().position(|(id, _)| id == current).unwrap_or(0);
+    fill_combo(cb, &list.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), at);
+    list.into_iter().map(|(id, _)| id).collect()
+}
+
+fn combo_index(cb: HWND) -> Option<usize> {
+    // SAFETY: plain combo-box query.
+    let i = unsafe { SendMessageW(cb, CB_GETCURSEL, None, None) }.0;
+    (i >= 0).then_some(i as usize)
+}
+
+fn ctl(st: &State, key: Key) -> HWND {
+    st.ctls.iter().find(|c| c.key == Some(key)).map(|c| c.hwnd).unwrap_or_default()
+}
+
+/// Repopulates the model dropdowns from `cat`, keeping whatever is selected.
 fn refill(st: &mut State, cat: &Catalog) {
-    let cfg = st.cfg.lock().unwrap().clone();
-    let cat_lists = [&cat.live, &cat.planner, &cat.decision];
-    let defaults = [&cfg.model, &cfg.planner_model, &cfg.decision_model];
-    for i in 0..3 {
-        let pick = selected_id(st.lists[i], &st.ids[i]).unwrap_or_else(|| defaults[i].clone());
-        st.ids[i] = fill_list(st.lists[i], cat_lists[i], &pick);
+    for (i, (key, list)) in [(Key::Live, &cat.live), (Key::Planner, &cat.planner), (Key::Decision, &cat.decision)].into_iter().enumerate() {
+        let cb = ctl(st, key);
+        let pick = combo_index(cb).and_then(|j| st.ids[i].get(j).cloned()).unwrap_or_default();
+        st.ids[i] = fill_models(cb, list, &pick);
     }
 }
 
@@ -479,7 +754,7 @@ fn start_fetch(st: &mut State) {
     let key = match api_key() {
         Ok(k) => k,
         Err(_) => {
-            set_text(st.status, "No GEMINI_API_KEY set. Showing the built-in free models.");
+            st.status = "No GEMINI_API_KEY set. Showing the built-in free models.".into();
             return;
         }
     };
@@ -487,49 +762,63 @@ fn start_fetch(st: &mut State) {
         Ok(handle) => {
             let (tx, rx) = std::sync::mpsc::channel();
             st.fetch_rx = Some(rx);
-            set_text(st.status, "Checking Google for all available Gemini models…");
+            st.status = "Checking Google for every Gemini model your key can use…".into();
             handle.spawn(async move {
-                let res = fetch_catalog(&key).await;
-                let _ = tx.send(res);
+                let _ = tx.send(fetch_catalog(&key).await);
             });
         }
-        Err(e) => set_text(st.status, &format!("Could not start the model list refresh: {e}")),
+        Err(e) => st.status = format!("Could not start the model list refresh: {e}"),
     }
+    repaint(st.hwnd);
 }
 
-fn click(hwnd: HWND, id: usize) {
+/// Reads every control into the config and saves it. Returns the error to show, if any.
+fn save(st: &mut State) -> Result<(), String> {
+    let mut c = st.cfg.lock().unwrap();
+    let mut buf = [0u16; 256];
+    // SAFETY: reads our own edit control into a local buffer.
+    let n = unsafe { GetWindowTextW(ctl(st, Key::Name), &mut buf) };
+    c.user_name = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+    c.hold_to_talk = combo_index(ctl(st, Key::Talk)) == Some(1);
+    if let Some(v) = combo_index(ctl(st, Key::Voice)).and_then(|i| st.voices.get(i)) {
+        c.voice = v.clone();
+    }
+    for (i, key) in [Key::Live, Key::Planner, Key::Decision].into_iter().enumerate() {
+        if let Some(id) = combo_index(ctl(st, key)).and_then(|j| st.ids[i].get(j)).cloned() {
+            match key {
+                Key::Live => c.model = id,
+                Key::Planner => c.planner_model = id,
+                _ => c.decision_model = id,
+            }
+        }
+    }
+    for (_, key, on) in &st.switches {
+        switch_set(&mut c, *key, *on);
+    }
+    crate::pointer::set_enabled(c.pointer);
+    crate::desktop::set_background(c.background_input);
+    c.save()
+}
+
+fn command(hwnd: HWND, id: usize) {
     match id {
         ID_SAVE => {
-            let res = STATE.with(|s| {
-                let Ok(mut b) = s.try_borrow_mut() else { return Err("busy".to_string()) };
-                let Some(st) = b.as_mut() else { return Err("closed".to_string()) };
-                let picks = [selected_id(st.lists[0], &st.ids[0]), selected_id(st.lists[1], &st.ids[1]), selected_id(st.lists[2], &st.ids[2])];
-                let res = {
-                    let mut c = st.cfg.lock().unwrap();
-                    if let Some(v) = picks[0].clone() {
-                        c.model = v;
+            let saved = with(save);
+            match saved {
+                Some(Ok(())) => {
+                    // SAFETY: closes our own window; WM_DESTROY clears STATE.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
                     }
-                    if let Some(v) = picks[1].clone() {
-                        c.planner_model = v;
-                    }
-                    if let Some(v) = picks[2].clone() {
-                        c.decision_model = v;
-                    }
-                    c.save()
-                };
-                if let Err(e) = res {
-                    let msg = format!("Could not save settings: {e}");
-                    set_text(st.status, &msg);
-                    return Err(msg);
+                    crate::tray::toast("Settings saved. Voice and model changes apply to the next conversation.");
                 }
-                Ok(())
-            });
-            if res.is_ok() {
-                // SAFETY: closes our own window; WM_DESTROY clears STATE.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+                Some(Err(e)) => {
+                    with(|st| {
+                        st.status = format!("Could not save settings: {e}");
+                        repaint(st.hwnd);
+                    });
                 }
-                crate::tray::toast("Settings saved. Changes apply to the next conversation.");
+                None => {}
             }
         }
         ID_CANCEL => {
@@ -538,49 +827,337 @@ fn click(hwnd: HWND, id: usize) {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        ID_REFRESH => STATE.with(|s| {
-            if let Ok(mut b) = s.try_borrow_mut()
-                && let Some(st) = b.as_mut()
-            {
-                start_fetch(st);
-            }
-        }),
-        _ => {}
+        ID_REFRESH => {
+            with(start_fetch);
+        }
+        _ => {
+            with(|st| {
+                if let Some(sw) = st.switches.iter_mut().find(|s| s.0 == ctl_by_id(st.hwnd, id)) {
+                    sw.2 = !sw.2;
+                    // SAFETY: redraws our own switch.
+                    unsafe {
+                        let _ = InvalidateRect(Some(sw.0), None, false);
+                    }
+                }
+            });
+        }
     }
+}
+
+fn ctl_by_id(parent: HWND, id: usize) -> HWND {
+    // SAFETY: plain child lookup.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(parent), id as i32) }.unwrap_or_default()
+}
+
+// ---- Painting ----
+
+/// An opaque BGRA pixel buffer with antialiased rounded shapes.
+struct Px<'a> {
+    w: usize,
+    h: usize,
+    p: &'a mut [u8],
+}
+
+impl Px<'_> {
+    fn fill(&mut self, rgb: u32) {
+        let [b, g, r] = [(rgb & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, ((rgb >> 16) & 0xFF) as u8];
+        for px in self.p.chunks_mut(4) {
+            px.copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+
+    /// Rounded rectangle at (x, y) of size w×h and corner radius r, in `rgb` at opacity `a`.
+    #[allow(clippy::too_many_arguments)]
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: f32) {
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+        let col = [(rgb & 0xFF) as f32, ((rgb >> 8) & 0xFF) as f32, ((rgb >> 16) & 0xFF) as f32];
+        let (x0, x1) = ((x - 1.0).max(0.0) as usize, ((x + w + 1.0) as usize).min(self.w));
+        let (y0, y1) = ((y - 1.0).max(0.0) as usize, ((y + h + 1.0) as usize).min(self.h));
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (qx, qy) = (((px as f32 + 0.5) - cx).abs() - hx, ((py as f32 + 0.5) - cy).abs() - hy);
+                let sd = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+                let cov = (0.5 - sd).clamp(0.0, 1.0) * a;
+                if cov <= 0.0 {
+                    continue;
+                }
+                let i = (py * self.w + px) * 4;
+                for (k, c) in col.iter().enumerate() {
+                    self.p[i + k] = (c * cov + self.p[i + k] as f32 * (1.0 - cov)) as u8;
+                }
+            }
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, rgb: u32, a: f32) {
+        self.rrect(cx - r, cy - r, 2.0 * r, 2.0 * r, r, rgb, a);
+    }
+}
+
+/// Draws into a fresh DIB of `w`×`h` with `shapes`, then `text` with GDI, and copies it onto `dc` at (x, y).
+fn blit(dc: HDC, x: i32, y: i32, w: i32, h: i32, shapes: impl FnOnce(&mut Px), text: impl FnOnce(HDC)) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // SAFETY: a memory DC and DIB that live only for this call.
+    unsafe {
+        let mem = CreateCompatibleDC(Some(dc));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(bmp): Result<HBITMAP, _> = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem);
+            return;
+        };
+        let old = SelectObject(mem, bmp.into());
+        shapes(&mut Px { w: w as usize, h: h as usize, p: std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) });
+        SetBkMode(mem, TRANSPARENT);
+        text(mem);
+        let _ = BitBlt(dc, x, y, w, h, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+    }
+}
+
+fn text(dc: HDC, s: &str, font: HFONT, rgb: u32, r: [i32; 4], flags: u32) {
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    let mut rc = RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+    // SAFETY: GDI text into our memory DC.
+    unsafe {
+        SelectObject(dc, font.into());
+        SetTextColor(dc, cref(rgb));
+        DrawTextW(dc, &mut wide, &mut rc, windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | DT_NOPREFIX.0));
+    }
+}
+
+fn paint(st: &State, dc: HDC) {
+    let mut rc = RECT::default();
+    // SAFETY: plain query of our own window.
+    unsafe {
+        let _ = GetClientRect(st.hwnd, &mut rc);
+    }
+    let s = st.scale;
+    let (w, h) = (rc.right, rc.bottom);
+    let x0 = SIDEBAR + PAD;
+    let card_w = W - x0 - PAD;
+    let rows: Vec<(usize, &Row)> = ROWS.iter().filter(|r| r.page == st.page).enumerate().collect();
+    let one = DT_SINGLELINE.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0 | DT_LEFT.0;
+    let px = |v: f32| (v * s).round() as i32;
+    blit(
+        dc,
+        0,
+        0,
+        w,
+        h,
+        |p| {
+            p.fill(BG);
+            p.rrect(0.0, 0.0, SIDEBAR * s, h as f32, 0.0, SIDE, 1.0);
+            // Brand mark: a small lit orb.
+            p.circle(40.0 * s, 46.0 * s, 17.0 * s, TEAL_DARK, 1.0);
+            p.circle(38.5 * s, 44.5 * s, 14.5 * s, TEAL, 1.0);
+            p.circle(34.0 * s, 40.0 * s, 5.0 * s, 0xFFFFFF, 0.35);
+            let y = NAV_TOP + st.page as f32 * (NAV_H + 4.0);
+            p.rrect(14.0 * s, y * s, (SIDEBAR - 28.0) * s, NAV_H * s, 10.0 * s, TEAL, 0.16);
+            p.rrect(14.0 * s, (y + 11.0) * s, 3.0 * s, (NAV_H - 22.0) * s, 1.5 * s, TEAL, 1.0);
+            for (i, _) in &rows {
+                let top = row_top(*i);
+                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 12.0 * s, LINE, 1.0);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 11.0 * s, CARD, 1.0);
+            }
+            if st.page == 4 {
+                let top = row_top(rows.len());
+                p.rrect(x0 * s, top * s, card_w * s, 96.0 * s, 12.0 * s, TEAL, 0.35);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, 94.0 * s, 11.0 * s, 0xEFFAF8, 1.0);
+            }
+            p.rrect(x0 * s, (H - FOOT) * s, card_w * s, 1.0 * s, 0.0, LINE, 1.0);
+        },
+        |m| {
+            let f = &st.fonts;
+            text(m, "Ottoman", f[F_BRAND], 0xFFFFFF, [px(66.0), px(28.0), px(SIDEBAR), px(52.0)], one);
+            text(m, "Settings", f[F_SMALL], SIDE_TEXT, [px(66.0), px(52.0), px(SIDEBAR), px(70.0)], one);
+            for (i, (name, _)) in PAGES.iter().enumerate() {
+                let y = NAV_TOP + i as f32 * (NAV_H + 4.0);
+                let on = i == st.page;
+                text(
+                    m,
+                    name,
+                    if on { f[F_NAV_ON] } else { f[F_NAV] },
+                    if on { 0xFFFFFF } else { SIDE_TEXT },
+                    [px(32.0), px(y), px(SIDEBAR - 20.0), px(y + NAV_H)],
+                    one,
+                );
+            }
+            text(m, concat!("Version ", env!("CARGO_PKG_VERSION")), f[F_SMALL], 0x475569, [px(32.0), px(H - 40.0), px(SIDEBAR), px(H - 20.0)], one);
+            let (name, desc) = PAGES[st.page];
+            text(m, name, f[F_HEAD], INK, [px(x0), px(30.0), px(W - PAD), px(66.0)], one);
+            text(m, desc, f[F_BODY], MUTED, [px(x0), px(68.0), px(W - PAD), px(92.0)], one);
+            for (i, row) in &rows {
+                let top = row_top(*i);
+                let right = x0 + card_w - 20.0 - if row.kind == Kind::Switch { 56.0 } else { CTL_W } - 20.0;
+                text(m, row.title, f[F_TITLE], INK, [px(x0 + 20.0), px(top + 13.0), px(right), px(top + 35.0)], one);
+                text(m, row.desc, f[F_SMALL], MUTED, [px(x0 + 20.0), px(top + 36.0), px(right), px(top + ROW_H - 6.0)], DT_WORDBREAK.0 | DT_LEFT.0);
+            }
+            if st.page == 4 {
+                let top = row_top(rows.len());
+                text(m, "Always on", f[F_TITLE], TEAL_DARK, [px(x0 + 20.0), px(top + 14.0), px(x0 + card_w - 20.0), px(top + 36.0)], one);
+                text(m, ALWAYS_ON, f[F_SMALL], 0x334155, [px(x0 + 20.0), px(top + 38.0), px(x0 + card_w - 20.0), px(top + 92.0)], DT_WORDBREAK.0 | DT_LEFT.0);
+            }
+            text(m, &st.status, f[F_SMALL], MUTED, [px(x0), px(H - FOOT), px(W - PAD - 250.0), px(H - 8.0)], one);
+        },
+    );
+}
+
+/// Owner-drawn switches and buttons.
+fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
+    let r = di.rcItem;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let s = st.scale;
+    let focus = di.itemState.0 & ODS_FOCUS.0 != 0;
+    let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
+    let id = di.CtlID as usize;
+    if let Some(&(_, _, on)) = st.switches.iter().find(|x| x.0 == di.hwndItem) {
+        blit(
+            di.hDC,
+            r.left,
+            r.top,
+            w,
+            h,
+            |p| {
+                p.fill(CARD);
+                let (tw, th) = (44.0 * s, 24.0 * s);
+                let (tx, ty) = ((w as f32 - tw) / 2.0, (h as f32 - th) / 2.0);
+                if focus {
+                    p.rrect(tx - 3.0 * s, ty - 3.0 * s, tw + 6.0 * s, th + 6.0 * s, th / 2.0 + 3.0 * s, TEAL, 0.35);
+                }
+                p.rrect(tx, ty, tw, th, th / 2.0, if on { TEAL } else { OFF }, 1.0);
+                let kx = if on { tx + tw - th / 2.0 } else { tx + th / 2.0 };
+                p.circle(kx, ty + th / 2.0 + 0.8 * s, 9.5 * s, 0x000000, 0.12);
+                p.circle(kx, ty + th / 2.0, 9.0 * s, 0xFFFFFF, 1.0);
+            },
+            |_| {},
+        );
+        return;
+    }
+    let primary = id == ID_SAVE;
+    let bg = BG;
+    let label = match id {
+        ID_SAVE => "Save",
+        ID_CANCEL => "Cancel",
+        _ => "Refresh from Google",
+    };
+    blit(
+        di.hDC,
+        r.left,
+        r.top,
+        w,
+        h,
+        |p| {
+            p.fill(bg);
+            let rad = 9.0 * s;
+            if focus {
+                p.rrect(0.0, 0.0, w as f32, h as f32, rad + 2.0 * s, TEAL, 0.3);
+            }
+            let inset = 2.0 * s;
+            let (bw, bh) = (w as f32 - 2.0 * inset, h as f32 - 2.0 * inset);
+            if primary {
+                p.rrect(inset, inset, bw, bh, rad, if pressed { TEAL_DARK } else { TEAL }, 1.0);
+            } else {
+                p.rrect(inset, inset, bw, bh, rad, LINE, 1.0);
+                p.rrect(inset + s, inset + s, bw - 2.0 * s, bh - 2.0 * s, rad - s, if pressed { 0xF1F5F9 } else { CARD }, 1.0);
+            }
+        },
+        |m| {
+            let color = if primary { 0xFFFFFF } else { INK };
+            text(m, label, st.fonts[F_BUTTON], color, [0, 0, w, h], DT_SINGLELINE.0 | DT_VCENTER.0 | DT_CENTER.0);
+        },
+    );
+}
+
+/// The sidebar page under a client point, if any.
+fn nav_hit(st: &State, x: i32, y: i32) -> Option<usize> {
+    let (x, y) = (x as f32 / st.scale, y as f32 / st.scale);
+    if !(14.0..SIDEBAR - 14.0).contains(&x) || y < NAV_TOP {
+        return None;
+    }
+    let i = ((y - NAV_TOP) / (NAV_H + 4.0)) as usize;
+    (i < PAGES.len() && (y - NAV_TOP) - i as f32 * (NAV_H + 4.0) <= NAV_H).then_some(i)
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
             let wp = w.0 as u32;
-            let id = (wp & 0xFFFF) as usize;
-            let code = wp >> 16;
-            if code == BN_CLICKED {
-                click(hwnd, id);
+            if wp >> 16 == BN_CLICKED {
+                command(hwnd, (wp & 0xFFFF) as usize);
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
-            let hdc = HDC(w.0 as *mut std::ffi::c_void);
-            let ctrl = HWND(l.0 as *mut std::ffi::c_void);
-            let mut color = DARK;
-            STATE.with(|s| {
-                if let Ok(b) = s.try_borrow()
-                    && let Some(st) = b.as_ref()
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: standard paint cycle on our own window.
+            unsafe {
+                let dc = BeginPaint(hwnd, &mut ps);
+                with(|st| paint(st, dc));
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DRAWITEM => {
+            // SAFETY: for WM_DRAWITEM, lParam points to a DRAWITEMSTRUCT for the duration of the call.
+            let di = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
+            with(|st| draw_item(st, di));
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            with(|st| {
+                if let Some(page) = nav_hit(st, x, y)
+                    && page != st.page
                 {
-                    if ctrl == st.subtitle || ctrl == st.status {
-                        color = MUTED;
-                    } else if ctrl != st.hwnd {
-                        color = ACCENT;
-                    }
+                    show_page(st, page);
                 }
             });
-            // SAFETY: colors a static control in our own window.
-            unsafe {
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, color);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if HWND(w.0 as *mut _) == hwnd => {
+            let mut p = POINT::default();
+            // SAFETY: cursor query and conversion for our own window.
+            let over_nav = unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+                with(|st| nav_hit(st, p.x, p.y).is_some()).unwrap_or(false)
+            };
+            if over_nav {
+                // SAFETY: shared system cursor.
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(c));
+                    }
+                }
+                return LRESULT(1);
             }
-            LRESULT(bg_brush().0 as isize)
+            // SAFETY: default handling.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = HDC(w.0 as *mut _);
+            // SAFETY: colours an edit or list in our own window.
+            unsafe {
+                SetTextColor(dc, cref(INK));
+                windows::Win32::Graphics::Gdi::SetBkColor(dc, cref(CARD));
+            }
+            LRESULT(with(|st| st.card_brush.0 as isize).unwrap_or(0))
         }
         WM_CLOSE => {
             // SAFETY: closes our own window.
@@ -594,11 +1171,12 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if let Ok(mut b) = s.try_borrow_mut()
                     && let Some(st) = b.take()
                 {
-                    for f in st.fonts {
-                        // SAFETY: frees fonts created in `build`.
-                        unsafe {
+                    // SAFETY: frees the fonts and brush created in `build`.
+                    unsafe {
+                        for f in st.fonts {
                             let _ = DeleteObject(f.into());
                         }
+                        let _ = DeleteObject(st.card_brush.into());
                     }
                 }
             });
