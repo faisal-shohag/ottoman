@@ -6,6 +6,7 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 ## Unreleased
 
 ### Fixed
+- Single-brain migration regressions caught by CI: the safety policy is now literally first in the Live prompt (it followed the identity line, and the migrated test asserted both), and `type_text` rejects unknown argument fields again (`deny_unknown_fields` was lost when `wait_for` args were inserted), so malformed calls return `INVALID_ARGUMENTS` instead of reaching element lookup.
 - Flaky CI tests: approval tests now wait for the prompt to register instead of sleeping a fixed time (a lost answer used to hang the suite), the abort test asserts cancellation with a timeout instead of a 200 ms wall-clock budget, and temp-dir/decider tests no longer depend on machine state. CI uploads the test log as an artifact on failure.
 
 ### Added
