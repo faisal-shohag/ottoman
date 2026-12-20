@@ -77,6 +77,10 @@ pub fn parse_key(combo: &str) -> Result<Vec<u16>, String> {
         "arrowleft" | "left" => VK_LEFT.0,
         "arrowright" | "right" => VK_RIGHT.0,
         "space" | " " => VK_SPACE.0,
+        "volumeup" => VK_VOLUME_UP.0,
+        "volumedown" => VK_VOLUME_DOWN.0,
+        "volumemute" => VK_VOLUME_MUTE.0,
+        "mediaplaypause" => VK_MEDIA_PLAY_PAUSE.0,
         f if f.len() > 1 && f.starts_with('f') && f[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => {
             VK_F1.0 + f[1..].parse::<u16>().unwrap_or(1) - 1
         }

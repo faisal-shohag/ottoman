@@ -60,6 +60,7 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | `live_frames` | Stream the screen to the voice model while a task runs (default on) |
 | `annotations` | Let Ottoman draw circles, arrows and labels on screen to show/teach (default on) |
 | `perception_updates` | Tell the voice model when the page, dialog, focus or app changes during a task (default on) |
+| `reflexes` | Routine commands ("scroll down", "open Notepad") and enabled macros run locally (default on) |
 | `drive_consent` | Set once you allow real mouse and keyboard input |
 | `[decider] risk / approval / check` | Turn each use of the decision model on or off |
 
@@ -120,6 +121,7 @@ pwsh scripts/release.ps1 0.3.0         # on clean main: bump, commit, tag; then 
 | `src/desktop.rs`, `src/input.rs` | UI Automation, and real input for Drive mode |
 | `src/safety.rs`, `src/decider.rs`, `src/hooks.rs` | Approval gates, decision model, Esc twice and hands-off detection |
 | `src/frames.rs`, `src/overlay.rs`, `src/perception.rs` | Live frame streaming (diff-gated), the annotation overlay, and the event-driven perception bus (CDP/UIA/frame-diff deltas) |
+| `src/reflex.rs` | Local reflex layer: allowlisted instant commands, double-act suppression, learned macros |
 | `src/prompt.rs` | Instructions for both models (safety rules first) |
 
 ## Ported from Tauri: what changed

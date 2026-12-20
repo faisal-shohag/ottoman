@@ -696,6 +696,10 @@ impl Web {
             "Home" => Some(("Home", 36, None)),
             "End" => Some(("End", 35, None)),
             "Space" => Some((" ", 32, Some(" "))),
+            "VolumeUp" => Some(("AudioVolumeUp", 175, None)),
+            "VolumeDown" => Some(("AudioVolumeDown", 174, None)),
+            "VolumeMute" => Some(("AudioVolumeMute", 173, None)),
+            "MediaPlayPause" => Some(("MediaPlayPause", 179, None)),
             _ => None,
         };
         let (k, code, text) = match known {

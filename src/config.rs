@@ -76,6 +76,10 @@ pub struct Config {
     /// changed) to the Live model while a task runs, so it notices changes without a full observation.
     /// Never content from password fields, dialogs, or blocked apps.
     pub perception_updates: bool,
+    /// Routine commands ("scroll down", "go back", "open Notepad") and user-enabled macros run locally
+    /// instead of costing a model round trip. Only reversible allowlisted actions, still through every
+    /// safety gate; anything else goes to the model as before.
+    pub reflexes: bool,
 }
 
 impl Default for Config {
@@ -102,6 +106,7 @@ impl Default for Config {
             live_frames: true,
             annotations: true,
             perception_updates: true,
+            reflexes: true,
         }
     }
 }
@@ -175,7 +180,7 @@ mod tests {
         assert!(!c.decider.risk && c.decider.approval);
         assert!(c.remember);
         assert!(!c.ambient);
-        assert!(c.live_frames && c.annotations && c.perception_updates, "live frames, annotations and perception updates default on");
+        assert!(c.live_frames && c.annotations && c.perception_updates && c.reflexes, "live frames, annotations, perception updates and reflexes default on");
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }

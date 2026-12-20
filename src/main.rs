@@ -122,6 +122,7 @@ fn main() {
             frame_gate,
             perception,
             perception_rx: Some(perception_rx),
+            macros: std::sync::Arc::new(ottoman::reflex::Macros::open()),
             url: None,
         })
     });

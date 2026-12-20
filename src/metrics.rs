@@ -71,6 +71,13 @@ pub struct TaskMetrics {
     pub max_batch_size: u64,
     pub max_parallel: u64,
     pub overlap_saved_ms: u64,
+    /// Local reflex layer: built-in/macro hits, their total latency, macro suggestions surfaced,
+    /// macro executions and fallbacks to the model after a macro step failed.
+    pub reflex_hits: u64,
+    pub reflex_latency_ms: u64,
+    pub macro_suggestions: u64,
+    pub macro_executions: u64,
+    pub macro_fallbacks: u64,
 }
 
 impl TaskMetrics {
@@ -101,6 +108,9 @@ impl TaskMetrics {
             "deltas_sent": self.deltas_sent, "deltas_coalesced": self.deltas_coalesced, "deltas_dropped": self.deltas_dropped,
             "batches": self.batches, "max_batch_size": self.max_batch_size,
             "max_parallel": self.max_parallel, "overlap_saved_ms": self.overlap_saved_ms,
+            "reflex_hits": self.reflex_hits, "reflex_latency_ms": self.reflex_latency_ms,
+            "macro_suggestions": self.macro_suggestions, "macro_executions": self.macro_executions,
+            "macro_fallbacks": self.macro_fallbacks,
         })
     }
 }
@@ -132,7 +142,7 @@ pub fn begin(task: &str) {
 pub fn finish(status: &str) {
     let cur = CURRENT.lock().ok().and_then(|mut g| g.take());
     if let Some(c) = cur
-        && (c.m.tool_calls > 0 || c.m.approvals > 0 || c.m.deltas_sent > 0)
+        && (c.m.tool_calls > 0 || c.m.approvals > 0 || c.m.deltas_sent > 0 || c.m.reflex_hits > 0)
     {
         tracing::info!("timing: task {}", c.m.summary(status, c.started.elapsed()));
     }
@@ -172,6 +182,21 @@ pub fn batch(size: u64, peak_parallel: u64, overlap_saved: Duration) {
         m.max_batch_size = m.max_batch_size.max(size);
         m.max_parallel = m.max_parallel.max(peak_parallel);
         m.overlap_saved_ms += overlap_saved.as_millis() as u64;
+    });
+}
+pub fn reflex(latency: Duration) {
+    with(|m| {
+        m.reflex_hits += 1;
+        m.reflex_latency_ms += latency.as_millis() as u64;
+    });
+}
+pub fn macro_suggested(n: u64) {
+    with(|m| m.macro_suggestions += n);
+}
+pub fn macro_executed(fell_back: bool) {
+    with(|m| {
+        m.macro_executions += 1;
+        m.macro_fallbacks += u64::from(fell_back);
     });
 }
 pub fn frames(sent: u64, skipped: u64) {
