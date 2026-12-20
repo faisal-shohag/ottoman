@@ -1,7 +1,8 @@
-//! Settings window: a sidebar of pages (General, Voice, Models, Control, Safety), each a column of cards with a
-//! title, a one-line explanation and a control (switch, dropdown or text box). Saved to `config.toml`.
+//! Settings window: a sidebar of pages (General, Voice, Models, Control, Safety, Macros), each a column of cards
+//! with a title, a one-line explanation and a control (switch, dropdown or text box). Saved to `config.toml`.
 //!
-//! The window is painted in software (antialiased cards, switches and buttons in the brand teal, text by GDI) and
+//! The window is painted in software as dark glass (theme.rs: deep navy surfaces, hairline borders, soft card
+//! shadows, brand-teal switches/buttons, text by GDI in Inter) and
 //! hosts standard edit and combo-box controls. The model lists start with the built-in free models and refresh from
 //! Google's Models API in the background. Runs modeless on the main (UI) thread.
 
@@ -31,8 +32,8 @@ use windows::{
                 CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowTextW,
                 HMENU, IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
                 SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-                WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_BORDER,
-                WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
+                WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CAPTION,
+                WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
             },
         },
     },
@@ -173,17 +174,9 @@ const ROW_GAP: f32 = 10.0;
 const CTL_W: f32 = 250.0;
 const FOOT: f32 = 60.0;
 
-// Colours (0xRRGGBB).
-const BG: u32 = 0xF4F7F8;
-const CARD: u32 = 0xFFFFFF;
-const LINE: u32 = 0xE2E8F0;
-const SIDE: u32 = 0x0B1220;
-const SIDE_TEXT: u32 = 0x94A3B8;
-const TEAL: u32 = 0x14B8A6;
-const TEAL_DARK: u32 = 0x0F766E;
-const INK: u32 = 0x0F172A;
-const MUTED: u32 = 0x64748B;
-const OFF: u32 = 0xCBD5E1;
+// Colours come from the shared dark-glass theme (0xRRGGBB).
+use crate::theme::{AMBER, BG, CARD, FIELD, INK, LINE, MUTED, OFF, SIDEBAR as SIDE, TEAL, TEAL_BRIGHT, TEAL_DARK};
+const SIDE_TEXT: u32 = MUTED;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
@@ -473,6 +466,7 @@ struct State {
     status: String,
     fetch_rx: Option<std::sync::mpsc::Receiver<Result<Catalog, String>>>,
     card_brush: HBRUSH,
+    field_brush: HBRUSH,
 }
 
 thread_local! {
@@ -654,7 +648,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                         hwnd,
                         w!("EDIT"),
                         &c.user_name,
-                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
                         [sc(ctl_x), sc(top + (ROW_H - 30.0) / 2.0), sc(CTL_W), sc(30.0)],
                         id,
                     );
@@ -763,6 +757,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             status: String::new(),
             fetch_rx: None,
             card_brush: CreateSolidBrush(cref(CARD)),
+            field_brush: CreateSolidBrush(cref(FIELD)),
         };
         STATE.with(|s| *s.borrow_mut() = Some(st));
         with(|st| {
@@ -1092,29 +1087,54 @@ fn paint(st: &State, dc: HDC) {
         h,
         |p| {
             p.fill(BG);
+            // Sidebar: deep glass with a soft teal wash at the top, hairline on its right edge.
             p.rrect(0.0, 0.0, SIDEBAR * s, h as f32, 0.0, SIDE, 1.0);
+            p.rrect(0.0, 0.0, SIDEBAR * s, 190.0 * s, 0.0, TEAL, 0.07);
+            p.rrect((SIDEBAR - 1.0) * s, 0.0, 1.0 * s, h as f32, 0.0, LINE, 1.0);
             // Brand mark: a small lit orb.
             p.circle(40.0 * s, 46.0 * s, 17.0 * s, TEAL_DARK, 1.0);
             p.circle(38.5 * s, 44.5 * s, 14.5 * s, TEAL, 1.0);
             p.circle(34.0 * s, 40.0 * s, 5.0 * s, 0xFFFFFF, 0.35);
             let y = NAV_TOP + st.page as f32 * (NAV_H + 4.0);
-            p.rrect(14.0 * s, y * s, (SIDEBAR - 28.0) * s, NAV_H * s, 10.0 * s, TEAL, 0.16);
-            p.rrect(14.0 * s, (y + 11.0) * s, 3.0 * s, (NAV_H - 22.0) * s, 1.5 * s, TEAL, 1.0);
+            p.rrect(14.0 * s, y * s, (SIDEBAR - 28.0) * s, NAV_H * s, 12.0 * s, TEAL, 0.16);
+            p.rrect(14.0 * s, y * s, (SIDEBAR - 28.0) * s, NAV_H * s, 12.0 * s, TEAL, 0.0);
+            // Nav dots: filled teal for the open page, quiet ring otherwise.
+            for i in 0..PAGES.len() {
+                let cy = NAV_TOP + i as f32 * (NAV_H + 4.0) + NAV_H / 2.0;
+                if i == st.page {
+                    p.circle(34.0 * s, cy * s, 4.0 * s, TEAL_BRIGHT, 1.0);
+                } else {
+                    p.circle(34.0 * s, cy * s, 3.4 * s, SIDE_TEXT, 0.45);
+                    p.circle(34.0 * s, cy * s, 2.2 * s, SIDE, 1.0);
+                }
+            }
+            // Header accent rule under the page title.
+            p.rrect(x0 * s, 100.0 * s, 44.0 * s, 3.0 * s, 1.5 * s, TEAL, 1.0);
             let macro_cards = if st.page == 5 { st.macro_rows.len() } else { 0 };
             for i in 0..macro_cards {
                 let top = row_top(i);
-                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 12.0 * s, LINE, 1.0);
-                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 11.0 * s, CARD, 1.0);
+                p.rrect(x0 * s, (top + 3.0) * s, card_w * s, ROW_H * s, 14.0 * s, 0x000000, 0.28);
+                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 14.0 * s, LINE, 1.0);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 13.0 * s, CARD, 1.0);
             }
             for (i, _) in &rows {
                 let top = row_top(*i);
-                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 12.0 * s, LINE, 1.0);
-                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 11.0 * s, CARD, 1.0);
+                p.rrect(x0 * s, (top + 3.0) * s, card_w * s, ROW_H * s, 14.0 * s, 0x000000, 0.28);
+                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 14.0 * s, LINE, 1.0);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 13.0 * s, CARD, 1.0);
             }
             if st.page == 4 {
                 let top = row_top(rows.len());
-                p.rrect(x0 * s, top * s, card_w * s, 96.0 * s, 12.0 * s, TEAL, 0.35);
-                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, 94.0 * s, 11.0 * s, 0xEFFAF8, 1.0);
+                p.rrect(x0 * s, (top + 3.0) * s, card_w * s, 96.0 * s, 14.0 * s, 0x000000, 0.28);
+                p.rrect(x0 * s, top * s, card_w * s, 96.0 * s, 14.0 * s, TEAL, 0.45);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, 94.0 * s, 13.0 * s, 0x0C2422, 1.0);
+            }
+            if st.page == 0 {
+                // Shortcuts card (painted, Skydive-style): the keys that run Ottoman, at a glance.
+                let top = row_top(5);
+                p.rrect(x0 * s, (top + 3.0) * s, card_w * s, 118.0 * s, 14.0 * s, 0x000000, 0.28);
+                p.rrect(x0 * s, top * s, card_w * s, 118.0 * s, 14.0 * s, LINE, 1.0);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, 116.0 * s, 13.0 * s, CARD, 1.0);
             }
             p.rrect(x0 * s, (H - FOOT) * s, card_w * s, 1.0 * s, 0.0, LINE, 1.0);
         },
@@ -1130,11 +1150,11 @@ fn paint(st: &State, dc: HDC) {
                     name,
                     if on { f[F_NAV_ON] } else { f[F_NAV] },
                     if on { 0xFFFFFF } else { SIDE_TEXT },
-                    [px(32.0), px(y), px(SIDEBAR - 20.0), px(y + NAV_H)],
+                    [px(50.0), px(y), px(SIDEBAR - 20.0), px(y + NAV_H)],
                     one,
                 );
             }
-            text(m, concat!("Version ", env!("CARGO_PKG_VERSION")), f[F_SMALL], 0x475569, [px(32.0), px(H - 40.0), px(SIDEBAR), px(H - 20.0)], one);
+            text(m, concat!("Version ", env!("CARGO_PKG_VERSION")), f[F_SMALL], 0x64748B, [px(32.0), px(H - 40.0), px(SIDEBAR), px(H - 20.0)], one);
             let (name, desc) = PAGES[st.page];
             text(m, name, f[F_HEAD], INK, [px(x0), px(30.0), px(W - PAD), px(66.0)], one);
             text(m, desc, f[F_BODY], MUTED, [px(x0), px(68.0), px(W - PAD), px(92.0)], one);
@@ -1164,8 +1184,24 @@ fn paint(st: &State, dc: HDC) {
             }
             if st.page == 4 {
                 let top = row_top(rows.len());
-                text(m, "Always on", f[F_TITLE], TEAL_DARK, [px(x0 + 20.0), px(top + 14.0), px(x0 + card_w - 20.0), px(top + 36.0)], one);
-                text(m, ALWAYS_ON, f[F_SMALL], 0x334155, [px(x0 + 20.0), px(top + 38.0), px(x0 + card_w - 20.0), px(top + 92.0)], DT_WORDBREAK.0 | DT_LEFT.0);
+                text(m, "Always on", f[F_TITLE], TEAL_BRIGHT, [px(x0 + 20.0), px(top + 14.0), px(x0 + card_w - 20.0), px(top + 36.0)], one);
+                text(m, ALWAYS_ON, f[F_SMALL], 0xCBD5E1, [px(x0 + 20.0), px(top + 38.0), px(x0 + card_w - 20.0), px(top + 92.0)], DT_WORDBREAK.0 | DT_LEFT.0);
+            }
+            if st.page == 0 {
+                let top = row_top(5);
+                text(m, "Shortcuts", f[F_TITLE], INK, [px(x0 + 20.0), px(top + 12.0), px(x0 + card_w - 20.0), px(top + 34.0)], one);
+                for (i, (keys, what)) in [
+                    ("Ctrl+Shift+Space", "Start or stop talking"),
+                    ("Ctrl+Shift+T", "Type instead of talk (same conversation)"),
+                    ("Esc  Esc", "Stop everything, right now"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let y = top + 42.0 + i as f32 * 24.0;
+                    text(m, keys, f[F_SMALL], TEAL_BRIGHT, [px(x0 + 20.0), px(y), px(x0 + 190.0), px(y + 22.0)], one);
+                    text(m, what, f[F_SMALL], MUTED, [px(x0 + 196.0), px(y), px(x0 + card_w - 20.0), px(y + 22.0)], one);
+                }
             }
             text(m, &st.status, f[F_SMALL], MUTED, [px(x0), px(H - FOOT), px(W - PAD - 250.0), px(H - 8.0)], one);
         },
@@ -1196,6 +1232,9 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
                     p.rrect(tx - 3.0 * s, ty - 3.0 * s, tw + 6.0 * s, th + 6.0 * s, th / 2.0 + 3.0 * s, TEAL, 0.35);
                 }
                 p.rrect(tx, ty, tw, th, th / 2.0, if on { TEAL } else { OFF }, 1.0);
+                if !on {
+                    p.rrect(tx + s, ty + s, tw - 2.0 * s, th - 2.0 * s, th / 2.0 - s, FIELD, 0.55);
+                }
                 let kx = if on { tx + tw - th / 2.0 } else { tx + th / 2.0 };
                 p.circle(kx, ty + th / 2.0 + 0.8 * s, 9.5 * s, 0x000000, 0.12);
                 p.circle(kx, ty + th / 2.0, 9.0 * s, 0xFFFFFF, 1.0);
@@ -1205,7 +1244,9 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
         return;
     }
     let primary = id == ID_SAVE;
-    let bg = BG;
+    let danger = (ID_MACRO_DEL..ID_MACRO_DEL + 8).contains(&id);
+    // Delete sits on a card; footer/refresh buttons sit on the page background.
+    let bg = if danger { CARD } else { BG };
     let label = match id {
         ID_SAVE => "Save",
         ID_CANCEL => "Cancel",
@@ -1220,21 +1261,28 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
         h,
         |p| {
             p.fill(bg);
-            let rad = 9.0 * s;
+            let rad = 11.0 * s;
             if focus {
                 p.rrect(0.0, 0.0, w as f32, h as f32, rad + 2.0 * s, TEAL, 0.3);
             }
             let inset = 2.0 * s;
             let (bw, bh) = (w as f32 - 2.0 * inset, h as f32 - 2.0 * inset);
             if primary {
+                p.rrect(inset, inset + 2.0 * s, bw, bh, rad, 0x000000, 0.3);
                 p.rrect(inset, inset, bw, bh, rad, if pressed { TEAL_DARK } else { TEAL }, 1.0);
             } else {
-                p.rrect(inset, inset, bw, bh, rad, LINE, 1.0);
-                p.rrect(inset + s, inset + s, bw - 2.0 * s, bh - 2.0 * s, rad - s, if pressed { 0xF1F5F9 } else { CARD }, 1.0);
+                p.rrect(inset, inset, bw, bh, rad, if danger { AMBER } else { LINE }, if danger { 0.55 } else { 1.0 });
+                p.rrect(inset + s, inset + s, bw - 2.0 * s, bh - 2.0 * s, rad - s, if pressed { 0x27364D } else { 0x1B2A42 }, 1.0);
             }
         },
         |m| {
-            let color = if primary { 0xFFFFFF } else { INK };
+            let color = if primary {
+                0xFFFFFF
+            } else if danger {
+                AMBER
+            } else {
+                INK
+            };
             text(m, label, st.fonts[F_BUTTON], color, [0, 0, w, h], DT_SINGLELINE.0 | DT_VCENTER.0 | DT_CENTER.0);
         },
     );
@@ -1309,12 +1357,13 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = HDC(w.0 as *mut _);
+            let edit = msg == WM_CTLCOLOREDIT;
             // SAFETY: colours an edit or list in our own window.
             unsafe {
                 SetTextColor(dc, cref(INK));
-                windows::Win32::Graphics::Gdi::SetBkColor(dc, cref(CARD));
+                windows::Win32::Graphics::Gdi::SetBkColor(dc, cref(if edit { FIELD } else { CARD }));
             }
-            LRESULT(with(|st| st.card_brush.0 as isize).unwrap_or(0))
+            LRESULT(with(|st| if edit { st.field_brush.0 as isize } else { st.card_brush.0 as isize }).unwrap_or(0))
         }
         WM_CLOSE => {
             // SAFETY: closes our own window.
@@ -1334,6 +1383,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                             let _ = DeleteObject(f.into());
                         }
                         let _ = DeleteObject(st.card_brush.into());
+                        let _ = DeleteObject(st.field_brush.into());
                     }
                 }
             });

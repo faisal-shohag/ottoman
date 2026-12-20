@@ -355,8 +355,7 @@ fn polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
 
 /// One frame into premultiplied BGRA: soft shadow, white rim, teal body lit from the top left, optional ripple.
 fn draw(out: &mut [u8], size: usize, ripple: Option<f32>, alpha: f32) {
-    const TEAL: [f32; 3] = [0x14 as f32 / 255.0, 0xB8 as f32 / 255.0, 0xA6 as f32 / 255.0];
-    const DEEP: [f32; 3] = [0x0F as f32 / 255.0, 0x76 as f32 / 255.0, 0x6E as f32 / 255.0];
+    let bright = crate::theme::rgb(crate::theme::TEAL_BRIGHT);
     let cover = |sd: f32| (0.5 - sd).clamp(0.0, 1.0);
     for y in 0..size {
         for x in 0..size {
@@ -373,15 +372,16 @@ fn draw(out: &mut [u8], size: usize, ripple: Option<f32>, alpha: f32) {
             if let Some(age) = ripple {
                 let r = 6.0 + 18.0 * (1.0 - (1.0 - age).powi(2));
                 let d = (p.0 * p.0 + p.1 * p.1).sqrt();
-                over(TEAL, cover((d - r).abs() - 1.4) * (1.0 - age) * 0.9);
+                over(bright, cover((d - r).abs() - 1.4) * (1.0 - age) * 0.9);
             }
             // Rounded corners: the outline grown by 1.2 px.
             let sd = polygon(p, &ARROW) - 1.2;
             let shadow = polygon((p.0 - 0.8, p.1 - 2.0), &ARROW) - 1.2;
             over([0.0; 3], (1.0 - (shadow / 3.5).clamp(0.0, 1.0)) * 0.32);
             over([1.0; 3], cover(sd - 1.8));
+            // Lit from the tip: bright teal at the point, deepening down the tail.
             let lit = ((p.0 + p.1) / 30.0).clamp(0.0, 1.0);
-            let body = [TEAL[0] + (DEEP[0] - TEAL[0]) * lit, TEAL[1] + (DEEP[1] - TEAL[1]) * lit, TEAL[2] + (DEEP[2] - TEAL[2]) * lit];
+            let body = crate::theme::mix(crate::theme::TEAL_BRIGHT, crate::theme::TEAL_DARK, lit);
             over(body, cover(sd));
             let i = (y * size + x) * 4;
             out[i] = (c[2] * alpha * 255.0) as u8;
