@@ -469,6 +469,38 @@ impl Web {
         Ok((b.x + b.w / 2.0, b.y + b.h / 2.0))
     }
 
+    /// Where the page viewport sits on the physical screen: (origin x, origin y, device pixel ratio), from the
+    /// window geometry the page reports. The browser chrome above/around the viewport is estimated from the
+    /// outer/inner size difference, so this is accurate to a few pixels — plenty for drawing a circle or arrow
+    /// around a control, and never used for clicking.
+    async fn viewport_origin(&self) -> Result<(f64, f64, f64), String> {
+        let v = self
+            .eval("JSON.stringify([window.screenX, window.screenY, window.outerWidth, window.outerHeight, window.innerWidth, window.innerHeight, window.devicePixelRatio])")
+            .await?;
+        let text = v.as_str().ok_or("Chrome did not report its window position.")?;
+        let n: Vec<f64> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if n.len() < 7 || n[6] <= 0.0 {
+            return Err("Chrome did not report its window position.".into());
+        }
+        let side = ((n[2] - n[4]) / 2.0).max(0.0);
+        let top = (n[3] - n[5] - side).max(0.0);
+        Ok(((n[0] + side) * n[6], (n[1] + top) * n[6], n[6]))
+    }
+
+    /// Screen rectangle (left, top, width, height) of an element ref, for annotations.
+    pub async fn screen_rect_of_ref(&self, r: usize) -> Result<(i32, i32, i32, i32), String> {
+        let b = self.rect(r).await?;
+        let (ox, oy, dpr) = self.viewport_origin().await?;
+        Ok(((ox + b.x * dpr).round() as i32, (oy + b.y * dpr).round() as i32, (b.w * dpr).round() as i32, (b.h * dpr).round() as i32))
+    }
+
+    /// Screen point for a 0-1000 grid point on the latest page screenshot, for annotations.
+    pub async fn screen_point_of_grid(&self, x: f64, y: f64) -> Result<(i32, i32), String> {
+        let (vx, vy) = self.grid_point(x, y).await?;
+        let (ox, oy, dpr) = self.viewport_origin().await?;
+        Ok(((ox + vx * dpr).round() as i32, (oy + vy * dpr).round() as i32))
+    }
+
     async fn scroll_into_view(&self, r: usize) -> Result<(), String> {
         self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }", vec![]).await.map(|_| ())
     }

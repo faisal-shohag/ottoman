@@ -57,6 +57,13 @@ pub struct Config {
     /// Opt-in ambient awareness: track the foreground app and window title (no screenshots or audio) so Ottoman can
     /// answer "continue what I was doing". Off by default.
     pub ambient: bool,
+    /// While a task runs, stream the screen to the Live model (one diff-gated frame per second) so it watches
+    /// pages load and actions land instead of waiting for the next observation. Never while a password field is
+    /// focused, a dialog is open, a blocked app is in front, or no task is running.
+    pub live_frames: bool,
+    /// Let Ottoman draw on the screen (circles, arrows, highlights, labels) to show or teach instead of clicking.
+    /// The drawings are click-through, expire on their own, and are excluded from Ottoman's own captures.
+    pub annotations: bool,
 }
 
 impl Default for Config {
@@ -79,6 +86,8 @@ impl Default for Config {
             background_input: true,
             remember: true,
             ambient: false,
+            live_frames: true,
+            annotations: true,
         }
     }
 }
@@ -152,6 +161,7 @@ mod tests {
         assert!(!c.decider.risk && c.decider.approval);
         assert!(c.remember);
         assert!(!c.ambient);
+        assert!(c.live_frames && c.annotations, "live frames and annotations default on");
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }

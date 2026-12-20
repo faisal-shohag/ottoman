@@ -98,7 +98,10 @@ fn main() {
         }
         let workspace = Arc::new(Mutex::new(ottoman::workspace::WorkspaceContext::new()));
         let tasks = Arc::new(Mutex::new(TaskManager::new(Some(memory.clone()), Some(history.clone()))));
-        let hands = Arc::new(tokio::sync::Mutex::new(Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone()).with_workspace(workspace.clone())));
+        let frame_gate = ottoman::frames::FrameGate::new();
+        let hands = Arc::new(tokio::sync::Mutex::new(
+            Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone()).with_workspace(workspace.clone()).with_frame_gate(frame_gate.clone()),
+        ));
         let (k, cfg2, ui2) = (key.clone(), cfg.clone(), ui.clone());
         let mem = memory.clone();
         let hist = history.clone();
@@ -135,6 +138,7 @@ fn main() {
             ambient: ambient.clone(),
             workspace: workspace.clone(),
             tasks,
+            frame_gate,
             url: None,
         })
     });
@@ -184,6 +188,7 @@ fn main() {
     let (show_orb, orb_at) = {
         let c = cfg.lock().unwrap();
         ottoman::pointer::start(c.pointer);
+        ottoman::overlay::start();
         ottoman::desktop::set_background(c.background_input);
         (c.orb, c.orb_x.zip(c.orb_y))
     };
