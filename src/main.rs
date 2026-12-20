@@ -182,7 +182,6 @@ fn main() {
         ottoman::desktop::set_background(c.background_input);
         (c.orb, c.orb_x.zip(c.orb_y))
     };
-    orb::set(|l| l.speed = cfg.lock().unwrap().speed);
     if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
         tracing::warn!("{e}");
     }
@@ -276,17 +275,6 @@ fn main() {
                     let _ = c.save();
                 }
                 orb::OrbEvent::TextInput => panel::show_input(&panel_tx),
-                orb::OrbEvent::CycleSpeed => {
-                    let mut c = cfg.lock().unwrap();
-                    let i = ottoman::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1);
-                    c.speed = ottoman::motion::Speed::ALL[(i + 1) % 3];
-                    let speed = c.speed;
-                    let _ = c.save();
-                    drop(c);
-                    ottoman::pointer::set_speed(speed);
-                    orb::set(|l| l.speed = speed);
-                    tray.status(&format!("Speed: {}", speed.label()));
-                }
             }
         }
         while let Ok(e) = panel_rx.try_recv() {

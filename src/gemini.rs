@@ -1336,7 +1336,6 @@ impl Session {
                     let _ = c.save();
                 }
                 crate::pointer::set_speed(speed);
-                crate::orb::set(|l| l.speed = speed);
                 return self.reflex_done(ReflexDone {
                     label: hit.label,
                     ok: true,

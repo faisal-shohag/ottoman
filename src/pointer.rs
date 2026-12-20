@@ -12,7 +12,7 @@
 use std::{
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -55,6 +55,8 @@ const FADE: Duration = Duration::from_millis(800);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SPEED: AtomicU8 = AtomicU8::new(1); // index into Speed::ALL; Balanced until config loads
 static SEED: AtomicU64 = AtomicU64::new(1);
+/// Where the dot is born when it appears: the pill's bottom edge (i32::MIN: not set, start where it last was).
+static HOME: (AtomicI32, AtomicI32) = (AtomicI32::new(i32::MIN), AtomicI32::new(i32::MIN));
 /// Whether the screen around the dot is dark (the dot then draws white with a dark rim).
 static DARK_BG: AtomicBool = AtomicBool::new(false);
 /// Sample the background every this many frames (~150 ms): screen reads are not free.
@@ -197,6 +199,18 @@ pub fn target() -> (i32, i32) {
     (g.path.to.0.round() as i32, g.path.to.1.round() as i32)
 }
 
+/// Sets where the dot is born when it appears (the pill's bottom centre, screen pixels).
+pub fn set_home(x: i32, y: i32) {
+    HOME.0.store(x, Ordering::Relaxed);
+    HOME.1.store(y, Ordering::Relaxed);
+}
+
+/// The dot's birthplace, if the pill has set one.
+pub fn home() -> Option<(i32, i32)> {
+    let (x, y) = (HOME.0.load(Ordering::Relaxed), HOME.1.load(Ordering::Relaxed));
+    (x != i32::MIN).then_some((x, y))
+}
+
 /// Where Ottoman last acted, if the pointer glided or clicked within `within` (anchors reply bubbles).
 pub fn recent(within: Duration) -> Option<(i32, i32)> {
     let g = GLIDE.lock().unwrap();
@@ -232,7 +246,11 @@ pub fn glide_gentle(x: i32, y: i32, gentle: bool) -> Duration {
     let now = Instant::now();
     let mut g = GLIDE.lock().unwrap();
     let to = (x as f32, y as f32);
-    let from = g.at(now);
+    // A hidden dot does not jump from where it faded: it is born at the pill and flies out to the target.
+    let from = match home() {
+        Some(h) if g.alpha(now) <= 0.0 => (h.0 as f32, h.1 as f32),
+        _ => g.at(now),
+    };
     let dist = (to.0 - from.0).hypot(to.1 - from.1);
     let dur = if dist < 1.0 { Duration::ZERO } else { motion::travel(dist, speed()) };
     let seed = SEED.fetch_add(1, Ordering::SeqCst);

@@ -201,6 +201,11 @@ pub fn show_input(events: &mpsc::Sender<PanelEvent>) {
         if let Some(win) = w.borrow().as_ref() {
             // SAFETY: our own windows.
             unsafe {
+                // Opens just under the pill, like Skydive's text field expanding from its bar.
+                if let Some((x, y)) = crate::pointer::home() {
+                    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+                    let _ = SetWindowPos(win.input, None, x - INPUT_W / 2, y + 8, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 let _ = ShowWindow(win.input, SW_SHOWNORMAL);
                 let _ = SetForegroundWindow(win.input);
                 let _ = SetFocus(Some(win.edit));

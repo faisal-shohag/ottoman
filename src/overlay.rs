@@ -207,7 +207,7 @@ static SPOKEN: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
 const PAGE: usize = 240;
 
 /// Shows Ottoman's words as one live reply bubble, Skydive-style: near where it last acted (the pointer's
-/// target), or at the top centre when it has not been acting. Called with all the turn's words so far: words
+/// target), or just under the pill when it has not been acting. Called with all the turn's words so far: words
 /// that continue the reply grow the bubble in place (only the new ones type on), a long reply turns the page
 /// to a fresh bubble of the words not yet shown, and anything else starts a new reply.
 pub fn say(spoken: &str) {
@@ -245,7 +245,8 @@ fn show_reply(text: &str) {
         return;
     }
     list.retain(|a| !a.reply);
-    let at = crate::pointer::recent(Duration::from_secs(6)).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
+    // Near the last action; otherwise just under the pill (the bubble flips below a point near the top).
+    let at = crate::pointer::recent(Duration::from_secs(6)).or_else(crate::pointer::home).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
         // SAFETY: plain metric query.
         let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
         (w / 2.0, 0.0)

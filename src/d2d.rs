@@ -36,7 +36,7 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-pub use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_REGULAR;
+pub use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD};
 
 /// Screen pixels per 96-DPI pixel, so overlay sizes follow the display scale.
 pub fn scale() -> f32 {

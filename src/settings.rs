@@ -894,7 +894,6 @@ fn save(st: &mut State) -> Result<(), String> {
     }
     crate::pointer::set_enabled(c.pointer);
     crate::pointer::set_speed(c.speed);
-    crate::orb::set(|l| l.speed = c.speed);
     crate::desktop::set_background(c.background_input);
     c.save()
 }

@@ -1,50 +1,44 @@
-//! The floating orb: a small always-on-top bubble at the top of the screen that shows what Ottoman is doing.
-//! Drag it anywhere; click it to start or stop talking; double-click it (or click the pill/panel, or press
-//! Ctrl+Shift+T) to type instead of talk; right-click it to stop everything.
+//! The pill: Ottoman's one control surface, Skydive-style. A light frosted capsule at the top centre of the
+//! screen (drag it anywhere). Idle it shrinks to a small round mic button; hovering, listening or working
+//! widens it to show what Ottoman is doing — a state dot, the current step or state word and a short caption —
+//! with the mic on the right and, while Ottoman is busy, a black Stop button beside it.
 //!
-//! Under it, a pill says what Ottoman is doing (Listening, Thinking, Working, Waiting, Verifying,
-//! Paused by you, Needs your OK, Error) with a one-line caption, and while a task runs a small panel lists
-//! the steps done so far, the current step, and the speed preset (click it to cycle). States come from real
-//! session/tool state, never decoration; progress shows real steps, never a fake percentage.
+//! Click the mic to start or stop talking, the text to type instead (or double-click, or Ctrl+Shift+T),
+//! Stop (or right-click) to stop everything. Ottoman's pointer dot is born at the pill's bottom edge
+//! ([`crate::pointer::set_home`]) and idle replies hang just below it. States come from real session/tool state,
+//! never decoration; progress is a real step count, never a fake percentage.
 //!
-//! It is a layered window drawn in software (per-pixel alpha; text is drawn by GDI into a mask), never takes focus,
-//! and is excluded from screen captures so the model's screenshots never show it. Transparent pixels let clicks
-//! through. Ripples follow the live mic and speaker loudness.
+//! A layered window drawn with Direct2D/DirectWrite (`d2d.rs`), never takes focus, excluded from screen
+//! captures so the model's screenshots never show it. Transparent pixels let clicks through.
 
-use std::{
-    cell::RefCell,
-    f32::consts::{PI, TAU},
-    sync::mpsc,
-    time::Instant,
-};
+use std::{cell::RefCell, sync::mpsc, time::Instant};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-            DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, GetDC,
-            HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-        },
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
             WindowsAndMessaging::{
-                CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, IDC_HAND,
-                LoadCursorW, MA_NOACTIVATE, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
-                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_HAND, LoadCursorW,
+                MA_NOACTIVATE, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
+                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
     core::w,
 };
 
-use crate::{audio::Audio, motion::Speed};
+use crate::{
+    audio::Audio,
+    d2d::{self, Canvas, Surface, Text},
+    theme::{DOT, PAPER},
+};
 
-/// What the user did with the orb.
+/// What the user did with the pill.
 #[derive(Debug, PartialEq)]
 pub enum OrbEvent {
     /// Click the orb: start or stop talking.
@@ -53,10 +47,8 @@ pub enum OrbEvent {
     Stop,
     /// Dropped after a drag, at this top-left corner (screen pixels).
     Moved(i32, i32),
-    /// Double-click, or click the pill/panel: open the text input.
+    /// Double-click, or click the pill: open the text input.
     TextInput,
-    /// Click the speed row on the panel: cycle Deliberate -> Balanced -> Fast.
-    CycleSpeed,
 }
 
 /// What Ottoman is actually doing, for the pill's word, colour and motion. Driven by session/tool state.
@@ -94,15 +86,22 @@ impl OrbState {
     }
 
     fn color(self) -> u32 {
+        self.colors().0
+    }
+
+    /// The state dot's colour (first), plus a second tone and pace kept for the state's motion.
+    fn colors(self) -> (u32, u32, f32) {
         match self {
-            OrbState::NeedsOk => crate::theme::AMBER,
-            OrbState::Error => crate::theme::RED,
-            OrbState::PausedByYou => 0x94A3B8,
-            OrbState::Thinking => 0x38BDF8,
-            OrbState::Waiting => 0x818CF8,
-            OrbState::Verifying => 0x2DD4BF,
-            OrbState::Idle => crate::theme::TEAL_DARK,
-            _ => crate::theme::TEAL,
+            OrbState::NeedsOk => (crate::theme::AMBER, 0xFB923C, 0.5),
+            OrbState::Error => (crate::theme::RED, 0xFB7185, 0.3),
+            OrbState::PausedByYou => (0x94A3B8, 0x64748B, 0.05),
+            OrbState::Thinking => (0x38BDF8, 0x818CF8, 0.7),
+            OrbState::Waiting => (0x818CF8, 0xA78BFA, 0.35),
+            OrbState::Verifying => (0x2DD4BF, 0x4ADE80, 0.45),
+            OrbState::Listening => (crate::theme::TEAL, 0x22D3EE, 0.25),
+            OrbState::Speaking => (crate::theme::TEAL_BRIGHT, 0x38BDF8, 0.35),
+            OrbState::Working => (crate::theme::TEAL, 0x38BDF8, 0.55),
+            OrbState::Idle => (crate::theme::TEAL_DARK, 0x155E75, 0.08),
         }
     }
 
@@ -141,7 +140,7 @@ impl OrbState {
     }
 }
 
-/// Friendly current-step words for the panel, from the tool that just started.
+/// Friendly current-step words for the pill, from the tool that just started.
 pub fn step_label(tool: &str) -> &'static str {
     match tool {
         "observe_workspace" => "Looking at the screen",
@@ -162,7 +161,7 @@ pub fn step_label(tool: &str) -> &'static str {
     }
 }
 
-/// What the orb shows, besides the live loudness.
+/// What the pill shows, besides the live loudness.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
     pub mic: bool,
@@ -174,10 +173,9 @@ pub struct Look {
     pub paused: bool,
     /// An error happened recently; the pill says so briefly, then falls back.
     pub error_until: Option<Instant>,
-    /// Panel progress: recent finished steps and the current one.
+    /// Progress: finished steps (counted, never shown: they hold raw typed text) and the current one.
     pub done: Vec<String>,
     pub current: Option<String>,
-    pub speed: Speed,
     /// Latest caption (spoken words, last step, approval summary) and when it changed.
     pub caption: String,
     pub caption_at: Option<Instant>,
@@ -198,229 +196,176 @@ impl Look {
         OrbState::derive(self.approval, error, self.paused, activity, speaking, self.mic)
     }
 
-    /// The pill's state word, or None when Ottoman is idle (no pill).
+    /// The bare state word (tests; the pill uses `pill_text`).
+    #[cfg(test)]
     fn label(&self, speaking: bool) -> Option<&'static str> {
         self.state(speaking).label()
     }
 
-    /// Panel lines: finished steps, the current step, and the speed row (selected in brackets).
-    fn panel_lines(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.done.iter().map(|d| format!("\u{2713} {d}")).collect();
-        if let Some(c) = &self.current {
-            lines.push(format!("\u{25b8} {c}"));
+    /// The pill's two parts: a short lead in the state colour, and the detail after it. While a step runs the
+    /// lead is that step ("Typing") and the detail its real number; a fresh caption (spoken words, approval
+    /// summary) replaces the detail. The lead is never repeated in the detail.
+    fn pill_text(&self, speaking: bool, fresh: bool) -> Option<(String, String)> {
+        let state = self.state(speaking);
+        let caption = if fresh || state == OrbState::NeedsOk { self.caption.as_str() } else { "" };
+        let (lead, detail) = match (&self.current, state) {
+            (Some(step), OrbState::Working | OrbState::Waiting | OrbState::Verifying) => {
+                (step.clone(), if caption.is_empty() { format!("step {}", self.done.len() + 1) } else { caption.to_string() })
+            }
+            _ => (state.label().unwrap_or(if caption.is_empty() { "" } else { "Ottoman" }).to_string(), caption.to_string()),
+        };
+        if lead.is_empty() {
+            return None;
         }
-        // The speed row is drawn as a segmented control; the chosen segment is filled, so no brackets.
-        lines.push(Speed::ALL.iter().map(|s| s.label()).collect::<Vec<_>>().join("      "));
-        lines
-    }
-
-    fn panel_visible(&self, speaking: bool) -> bool {
-        self.state(speaking).busy() || self.current.is_some() || !self.done.is_empty()
+        let detail = detail.strip_prefix(lead.as_str()).map(|d| d.trim_start_matches([' ', ':', '—', '-', '.']).to_string()).unwrap_or(detail);
+        Some((lead, detail))
     }
 }
 
-/// Orb box at 96 DPI (the orb and its ripples); scaled for the monitor the orb is on.
-const BASE: f32 = 104.0;
-/// The whole window at 96 DPI: wide enough for the caption pill under the orb.
-const WIDTH: f32 = 380.0;
-const PILL_H: f32 = 30.0;
-const PANEL_TOP: f32 = BASE + PILL_H + 10.0;
-const PANEL_LINE: f32 = 21.0;
-const PANEL_MAX_LINES: usize = 5;
-/// Tall enough for orb + pill + panel; transparent pixels let clicks through, so the extra height is free.
-const HEIGHT: f32 = PANEL_TOP + PANEL_LINE * PANEL_MAX_LINES as f32 + 22.0;
+/// The window at 96 DPI: room for the widest pill and its shadow (transparent pixels let clicks through).
+const WIN_W: f32 = 520.0;
+const WIN_H: f32 = 76.0;
+/// The pill's top edge, height, and its narrowest (idle, a round mic button) and widest sizes, at 96 DPI.
+const PILL_TOP: f32 = 10.0;
+const PILL_H: f32 = 44.0;
+const MIN_W: f32 = PILL_H;
+const MAX_W: f32 = 500.0;
+/// Round buttons (mic, Stop): diameter, and the gap between them.
+const BTN: f32 = 32.0;
+const GAP: f32 = 6.0;
+/// Text: size, left padding (before the state dot), and the placeholder shown on hover.
+const TEXT_PX: f32 = 15.0;
+const PAD: f32 = 18.0;
+const PLACEHOLDER: &str = "Ask Ottoman";
+const MUTED: u32 = 0x6B7280;
 /// A caption fades out after this long without news, unless Ottoman is busy.
 const CAPTION_SECS: f32 = 8.0;
 const TICK_MS: u32 = 16;
 /// Pixels the pointer must move before a press becomes a drag instead of a click.
 const DRAG_SLOP: i32 = 4;
 
+/// Where things are in the window this frame, at 96 DPI (for drawing and click routing).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Layout {
+    /// Pill left edge and width.
+    x: f32,
+    w: f32,
+    mic: (f32, f32),
+    stop: Option<(f32, f32)>,
+}
+
+/// What a click at (x, y) in the window (96 DPI) lands on.
+#[derive(Debug, PartialEq)]
+enum Hit {
+    Mic,
+    Stop,
+    Text,
+    Nothing,
+}
+
+impl Layout {
+    /// A pill `w` wide, centred in the window, with Stop shown when `busy`. Buttons sit at the right end.
+    fn new(w: f32, busy: bool) -> Layout {
+        let x = (WIN_W - w) / 2.0;
+        let cy = PILL_TOP + PILL_H / 2.0;
+        let mic = (x + w - PILL_H / 2.0, cy);
+        // Stop only fits once the pill has opened past the mic button.
+        let stop = (busy && w >= MIN_W + BTN + GAP).then_some((mic.0 - BTN - GAP, cy));
+        Layout { x, w, mic, stop }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        let near = |c: (f32, f32)| (x - c.0).hypot(y - c.1) <= BTN / 2.0 + 3.0;
+        if y < PILL_TOP || y > PILL_TOP + PILL_H || x < self.x || x > self.x + self.w {
+            Hit::Nothing
+        } else if near(self.mic) {
+            Hit::Mic
+        } else if self.stop.is_some_and(near) {
+            Hit::Stop
+        } else if self.w > MIN_W + 1.0 {
+            Hit::Text
+        } else {
+            Hit::Mic
+        }
+    }
+
+    /// Room for text: from after the state dot to just before the first button.
+    fn text_room(&self) -> f32 {
+        self.stop.unwrap_or(self.mic).0 - BTN / 2.0 - GAP - (self.x + PAD + 14.0)
+    }
+}
+
+/// The width a pill needs for text `text_w` wide (None: idle, the round button), within the min/max.
+fn pill_width(text_w: Option<f32>, busy: bool) -> f32 {
+    match text_w {
+        None => MIN_W,
+        Some(t) => (PAD + 14.0 + t + GAP + PILL_H + if busy { BTN + GAP } else { 0.0 }).clamp(220.0, MAX_W),
+    }
+}
+
+/// Lays `text` out on one line in at most `room` pixels, cutting it with an ellipsis when it does not fit.
+fn fit(text: &str, px: f32, weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT, room: f32) -> Option<Text> {
+    let t = d2d::text(text, px, weight, 100_000.0)?;
+    if t.w <= room || text.is_empty() {
+        return Some(t);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = ((chars.len() as f32 * room / t.w) as usize).min(chars.len());
+    loop {
+        let cut = chars[..keep].iter().collect::<String>().trim_end().to_string() + "\u{2026}";
+        let t = d2d::text(&cut, px, weight, 100_000.0)?;
+        if t.w <= room || keep == 0 {
+            return Some(t);
+        }
+        keep -= 1;
+    }
+}
+
 struct State {
     hwnd: HWND,
     audio: Audio,
     look: Look,
     events: mpsc::Sender<OrbEvent>,
-    start: Instant,
     last: Instant,
-    /// Smoothed loudness, so the orb swells instead of flickering.
+    start: Instant,
+    /// Smoothed loudness, so the mic ring swells instead of flickering.
     level: f32,
-    /// Ages (0..1) of the expanding rings.
-    ripples: Vec<f32>,
-    since_ripple: f32,
     press: Option<Press>,
-    canvas: Option<Canvas>,
-    text: Option<TextMask>,
-    panel: Option<TextMask>,
-    /// Pill opacity 0..1, eased in and out.
-    pill: f32,
-    /// Panel opacity 0..1, eased in and out (with a small slide) instead of popping.
-    panel_alpha: f32,
-    /// Last shown pill text, kept while it fades out.
-    shown: (String, String),
-}
-
-/// Pill text drawn by GDI as a coverage mask (one byte per pixel), redrawn only when the text changes.
-struct TextMask {
-    key: (String, String, i32),
-    w: usize,
-    h: usize,
-    /// Pixel width of the label part (drawn in the accent colour).
-    label_w: usize,
-    mask: Vec<u8>,
+    surface: Option<Surface>,
+    /// Current (eased) pill width at 96 DPI, and this frame's layout.
+    width: f32,
+    layout: Layout,
+    /// Last shown pill text, kept while the pill closes.
+    shown: Option<(String, String)>,
 }
 
 struct Press {
     cursor: POINT,
     window: POINT,
     dragging: bool,
-    /// Press height within the window at 96 DPI, to tell orb / pill / panel / speed-row clicks apart.
-    rel_y: f32,
-}
-
-/// A 32-bit top-down DIB selected into its own memory DC.
-struct Canvas {
-    dc: HDC,
-    bitmap: HBITMAP,
-    bits: *mut u8,
-    w: i32,
-    h: i32,
-}
-
-impl Canvas {
-    /// SAFETY: GDI calls; the caller owns the returned DC and bitmap (freed by `free`).
-    unsafe fn new(w: i32, h: i32) -> Option<Self> {
-        unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            ReleaseDC(None, screen);
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down rows
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                let _ = DeleteDC(dc);
-                return None;
-            };
-            SelectObject(dc, bitmap.into());
-            Some(Self { dc, bitmap, bits: bits as *mut u8, w, h })
-        }
-    }
-
-    fn pixels(&mut self) -> &mut [u8] {
-        // SAFETY: the DIB holds w*h 32-bit pixels and lives as long as self.
-        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
-    }
-
-    fn free(self) {
-        // SAFETY: releases what `new` created.
-        unsafe {
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
-/// Draws `label` (bold) then `detail` in white on black with grayscale antialiasing, and keeps the coverage.
-fn text_mask(label: &str, detail: &str, scale: f32, max_w: i32) -> Option<TextMask> {
-    let h = (PILL_H * scale).round() as i32;
-    let mut c = unsafe { Canvas::new(max_w, h)? };
-    let px = (13.0 * scale).round() as i32;
-    // SAFETY: GDI text drawing into our own memory DC; fonts are deleted before returning.
-    let (label_w, used) = unsafe {
-        let font = |weight: i32| crate::fonts::ui(px, weight, ANTIALIASED_QUALITY);
-        let (bold, regular) = (font(FW_SEMIBOLD.0 as i32), font(FW_NORMAL.0 as i32));
-        SetBkMode(c.dc, TRANSPARENT);
-        SetTextColor(c.dc, COLORREF(0x00FF_FFFF));
-        // Draws `text` at `x` within `room` pixels; returns the width it took.
-        let put = |f: HFONT, text: &str, x: i32, room: i32| {
-            SelectObject(c.dc, f.into());
-            let mut wide: Vec<u16> = text.encode_utf16().collect();
-            let mut r = RECT { left: x, top: 0, right: x + room.max(0), bottom: h };
-            DrawTextW(c.dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
-            let mut calc = RECT { left: 0, top: 0, right: room.max(0), bottom: h };
-            DrawTextW(c.dc, &mut wide, &mut calc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
-            calc.right.min(room.max(0))
-        };
-        let label_w = put(bold, label, 0, max_w);
-        let mut x = label_w;
-        if !detail.is_empty() {
-            x += put(regular, &format!("  {detail}"), x, max_w - x);
-        }
-        let _ = DeleteObject(bold.into());
-        let _ = DeleteObject(regular.into());
-        (label_w as usize, x.clamp(1, max_w) as usize)
-    };
-    let (w, hh) = (c.w as usize, h as usize);
-    let pixels = c.pixels();
-    let mut mask = vec![0u8; used * hh];
-    for y in 0..hh {
-        for x in 0..used {
-            mask[y * used + x] = pixels[(y * w + x) * 4 + 1];
-        }
-    }
-    c.free();
-    Some(TextMask { key: Default::default(), w: used, h: hh, label_w, mask })
-}
-
-/// Multi-line coverage mask for the panel (one line per row, ellipsised to `max_w`).
-fn lines_mask(lines: &[String], scale: f32, max_w: i32) -> Option<TextMask> {
-    let line_h = (PANEL_LINE * scale).round() as i32;
-    let h = line_h * lines.len().max(1) as i32;
-    let mut c = unsafe { Canvas::new(max_w, h)? };
-    let px = (12.5 * scale).round() as i32;
-    // SAFETY: GDI text drawing into our own memory DC; the font is deleted before returning.
-    unsafe {
-        let font = crate::fonts::ui(px, FW_NORMAL.0 as i32, ANTIALIASED_QUALITY);
-        SelectObject(c.dc, font.into());
-        SetBkMode(c.dc, TRANSPARENT);
-        SetTextColor(c.dc, COLORREF(0x00FF_FFFF));
-        for (i, line) in lines.iter().enumerate() {
-            let mut wide: Vec<u16> = line.encode_utf16().collect();
-            let mut r = RECT { left: 0, top: i as i32 * line_h, right: max_w, bottom: (i as i32 + 1) * line_h };
-            DrawTextW(c.dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
-        }
-        let _ = DeleteObject(font.into());
-    }
-    let (w, hh) = (c.w as usize, h as usize);
-    let pixels = c.pixels();
-    let mut mask = vec![0u8; w * hh];
-    for y in 0..hh {
-        for x in 0..w {
-            mask[y * w + x] = pixels[(y * w + x) * 4 + 1];
-        }
-    }
-    c.free();
-    Some(TextMask { key: Default::default(), w, h: hh, label_w: 0, mask })
+    /// Where the press landed, in window pixels at 96 DPI.
+    at: (f32, f32),
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-/// Creates and shows the orb on the calling (UI) thread, which must run a message loop. `at` is the saved
-/// top-left corner; when missing or off every screen the orb starts at the top centre.
+fn scale_of(hwnd: HWND) -> f32 {
+    // SAFETY: GetDpiForWindow on our own window.
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+/// Creates and shows the pill on the calling (UI) thread, which must run a message loop. `at` is the saved
+/// top-left corner; when missing or off every screen the pill starts at the top centre.
 pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>) -> Result<(), String> {
     // SAFETY: Win32 window creation on this thread; every handle is checked and the window lives for the process.
     unsafe {
-        // Per-monitor DPI for this window only, so the orb is crisp without changing how the rest of Ottoman
+        // Per-monitor DPI for this window only, so the pill is crisp without changing how the rest of Ottoman
         // measures the screen.
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        let class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-            lpfnWndProc: Some(proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("OttomanOrb"),
-            ..Default::default()
-        };
+        let class = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("OttomanOrb"), ..Default::default() };
         RegisterClassW(&class);
         // No title: it stays out of the window list the model sees.
         let hwnd = CreateWindowExW(
@@ -430,20 +375,19 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
             WS_POPUP,
             0,
             0,
-            WIDTH as i32,
-            HEIGHT as i32,
+            WIN_W as i32,
+            WIN_H as i32,
             None,
             None,
             Some(instance.into()),
             None,
         )
-        .map_err(|e| format!("Could not create the orb: {e}"))?;
+        .map_err(|e| format!("Could not create the pill: {e}"))?;
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let (w, h) = ((WIDTH * scale).round() as i32, (HEIGHT * scale).round() as i32);
-        let orb = (BASE * scale) as i32;
+        let k = scale_of(hwnd);
+        let (w, h) = ((WIN_W * k).round() as i32, (WIN_H * k).round() as i32);
         let (x, y) = match at {
-            Some((x, y)) if !MonitorFromPoint(POINT { x: x + w / 2, y: y + orb / 2 }, MONITOR_DEFAULTTONULL).is_invalid() => (x, y),
+            Some((x, y)) if !MonitorFromPoint(POINT { x: x + w / 2, y: y + h / 2 }, MONITOR_DEFAULTTONULL).is_invalid() => (x, y),
             _ => ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, 0),
         };
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -454,18 +398,14 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
                 audio,
                 look: Look::default(),
                 events,
-                start: now,
                 last: now,
+                start: now,
                 level: 0.0,
-                ripples: vec![],
-                since_ripple: 0.0,
                 press: None,
-                canvas: None,
-                text: None,
-                panel: None,
-                pill: 0.0,
-                panel_alpha: 0.0,
-                shown: Default::default(),
+                surface: None,
+                width: MIN_W,
+                layout: Layout::new(MIN_W, false),
+                shown: None,
             })
         });
         render();
@@ -475,7 +415,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
     Ok(())
 }
 
-/// Updates what the orb shows (call on the UI thread).
+/// Updates what the pill shows (call on the UI thread).
 pub fn set(f: impl FnOnce(&mut Look)) {
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut()
@@ -486,6 +426,18 @@ pub fn set(f: impl FnOnce(&mut Look)) {
     });
 }
 
+/// The cursor in the window at 96 DPI, plus the raw cursor point and the window rectangle.
+fn cursor_in(hwnd: HWND) -> ((f32, f32), POINT, RECT) {
+    let (mut c, mut r) = (POINT::default(), RECT::default());
+    // SAFETY: plain queries on our own window.
+    unsafe {
+        let _ = GetCursorPos(&mut c);
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let k = scale_of(hwnd);
+    (((c.x - r.left) as f32 / k, (c.y - r.top) as f32 / k), c, r)
+}
+
 extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
@@ -494,36 +446,27 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let (at, _, _) = cursor_in(hwnd);
+            let button = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|s| matches!(s.layout.hit(at.0, at.1), Hit::Mic | Hit::Stop))));
             // SAFETY: loads a shared system cursor.
             unsafe {
-                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                if let Ok(c) = LoadCursorW(None, if button.unwrap_or(false) { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(c));
                 }
             }
             LRESULT(1)
         }
         WM_LBUTTONDOWN => {
-            let mut cursor = POINT::default();
-            let mut r = RECT::default();
-            // SAFETY: plain queries and mouse capture on our own window.
-            unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                let _ = GetWindowRect(hwnd, &mut r);
-                SetCapture(hwnd);
-            }
-            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            let rel_y = (cursor.y - r.top) as f32 / scale;
-            with(|s| s.press = Some(Press { cursor, window: POINT { x: r.left, y: r.top }, dragging: false, rel_y }));
+            let (at, cursor, r) = cursor_in(hwnd);
+            // SAFETY: mouse capture on our own window.
+            unsafe { SetCapture(hwnd) };
+            with(|s| s.press = Some(Press { cursor, window: POINT { x: r.left, y: r.top }, dragging: false, at }));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             with(|s| {
                 let Some(p) = s.press.as_mut() else { return };
-                let mut c = POINT::default();
-                // SAFETY: plain query.
-                unsafe {
-                    let _ = GetCursorPos(&mut c);
-                }
+                let (_, c, _) = cursor_in(s.hwnd);
                 let (dx, dy) = (c.x - p.cursor.x, c.y - p.cursor.y);
                 if !p.dragging && dx.abs().max(dy.abs()) > DRAG_SLOP {
                     p.dragging = true;
@@ -539,29 +482,23 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_LBUTTONUP => {
             // SAFETY: ends our own mouse capture.
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            let _ = unsafe { ReleaseCapture() };
             with(|s| {
                 let Some(p) = s.press.take() else { return };
-                let event = if !p.dragging
-                    && p.rel_y >= PANEL_TOP + PANEL_LINE * (s.look.panel_lines().len().saturating_sub(1)) as f32
-                    && s.look.panel_visible(false)
-                {
-                    OrbEvent::CycleSpeed
-                } else if !p.dragging && p.rel_y >= BASE {
-                    OrbEvent::TextInput
-                } else if p.dragging {
-                    let mut r = RECT::default();
-                    // SAFETY: plain query.
-                    unsafe {
-                        let _ = GetWindowRect(s.hwnd, &mut r);
-                    }
-                    OrbEvent::Moved(r.left, r.top)
+                let event = if p.dragging {
+                    let (_, _, r) = cursor_in(s.hwnd);
+                    Some(OrbEvent::Moved(r.left, r.top))
                 } else {
-                    OrbEvent::Click
+                    match s.layout.hit(p.at.0, p.at.1) {
+                        Hit::Mic => Some(OrbEvent::Click),
+                        Hit::Stop => Some(OrbEvent::Stop),
+                        Hit::Text => Some(OrbEvent::TextInput),
+                        Hit::Nothing => None,
+                    }
                 };
-                let _ = s.events.send(event);
+                if let Some(e) = event {
+                    let _ = s.events.send(e);
+                }
             });
             LRESULT(0)
         }
@@ -588,6 +525,13 @@ fn with(f: impl FnOnce(&mut State)) {
     });
 }
 
+/// Width of the pill's text (lead, a gap, detail) at 96 DPI.
+fn text_width(text: &(String, String), k: f32) -> f32 {
+    let w = |t: &str, weight| if t.is_empty() { 0.0 } else { d2d::text(t, TEXT_PX * k, weight, 100_000.0).map_or(0.0, |t| t.w) };
+    let gap = if text.0.is_empty() || text.1.is_empty() { 0.0 } else { 6.0 * k };
+    (w(&text.0, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD) + gap + w(&text.1, d2d::DWRITE_FONT_WEIGHT_REGULAR)) / k
+}
+
 /// Advances the animation and pushes a new frame to the window.
 fn render() {
     with(|s| {
@@ -596,401 +540,199 @@ fn render() {
         s.last = now;
         let (mic, speaker) = s.audio.levels();
         let speaking = speaker > 0.01;
-        let target = if s.look.mic || speaking { mic.max(speaker) } else { 0.0 };
+        let target = if s.look.mic { mic } else { 0.0 };
         // Fast attack, slow release.
-        let k = if target > s.level { 1.0 - (-dt * 30.0).exp() } else { 1.0 - (-dt * 6.0).exp() };
-        s.level += (target - s.level) * k;
-        s.since_ripple += dt;
-        // Louder voice, more rings; a quiet breath of rings while just listening.
-        let every = if s.level > 0.08 {
-            0.42 - 0.25 * s.level
-        } else if s.look.mic {
-            1.6
-        } else {
-            f32::INFINITY
-        };
-        if s.since_ripple >= every {
-            s.ripples.push(0.0);
-            s.since_ripple = 0.0;
-        }
-        let speed = 1.0 / (1.5 - 0.5 * s.level);
-        s.ripples.iter_mut().for_each(|a| *a += dt * speed);
-        s.ripples.retain(|a| *a < 1.0);
+        let ease = if target > s.level { 1.0 - (-dt * 30.0).exp() } else { 1.0 - (-dt * 6.0).exp() };
+        s.level += (target - s.level) * ease;
 
-        // The pill: state word plus a caption that goes stale unless Ottoman is busy.
+        let k = scale_of(s.hwnd);
+        let (at, _, r) = cursor_in(s.hwnd);
+        let hover = s.press.is_none() && s.layout.hit(at.0, at.1) != Hit::Nothing;
         let fresh = s.look.caption_at.is_some_and(|t| now.duration_since(t).as_secs_f32() < CAPTION_SECS);
-        let caption = if fresh || s.look.working || s.look.approval { s.look.caption.clone() } else { String::new() };
-        let label = s.look.label(speaking).map(str::to_string).or_else(|| (!caption.is_empty()).then(|| "Ottoman".into()));
-        if let Some(l) = label {
-            s.shown = (l, caption);
+        let text = s.look.pill_text(speaking, fresh).or_else(|| hover.then(|| (String::new(), PLACEHOLDER.to_string())));
+        let state = s.look.state(speaking);
+        let busy = state.busy() || speaking;
+        if text.is_some() {
+            s.shown = text.clone();
         }
-        let want = if label_visible(&s.look, speaking, fresh) { 1.0 } else { 0.0 };
-        s.pill += (want - s.pill) * (1.0 - (-dt * 10.0).exp());
-        let want_panel = if s.look.panel_visible(speaking) { 1.0 } else { 0.0 };
-        s.panel_alpha += (want_panel - s.panel_alpha) * (1.0 - (-dt * 9.0).exp());
-        if (want_panel - s.panel_alpha).abs() < 0.01 {
-            s.panel_alpha = want_panel;
+        let want = pill_width(text.as_ref().map(|t| text_width(t, k)), busy);
+        s.width += (want - s.width) * (1.0 - (-dt * 14.0).exp());
+        if (want - s.width).abs() < 0.5 {
+            s.width = want;
         }
+        s.layout = Layout::new(s.width, busy);
+        // Ottoman's pointer dot is born at the pill's bottom edge.
+        crate::pointer::set_home(r.left + ((s.layout.x + s.layout.w / 2.0) * k) as i32, r.top + ((PILL_TOP + PILL_H) * k) as i32);
 
-        // SAFETY: GetDpiForWindow on our own window.
-        let scale = unsafe { GetDpiForWindow(s.hwnd) }.max(96) as f32 / 96.0;
-        let (w, h) = ((WIDTH * scale).round() as i32, (HEIGHT * scale).round() as i32);
-        if s.canvas.as_ref().is_none_or(|c| c.w != w || c.h != h) {
-            if let Some(c) = s.canvas.take() {
-                c.free();
-            }
-            // SAFETY: creates our DIB; freed when replaced.
-            s.canvas = unsafe { Canvas::new(w, h) };
+        let (w, h) = ((WIN_W * k).round() as i32, (WIN_H * k).round() as i32);
+        if s.surface.as_ref().is_none_or(|c| c.w != w || c.h != h) {
+            s.surface = Surface::new(w, h).map_err(|e| tracing::warn!("pill surface: {e}")).ok();
         }
-        let max_text = w - (28.0 * scale) as i32;
-        let key = (s.shown.0.clone(), s.shown.1.clone(), w);
-        if s.pill > 0.01 && s.text.as_ref().is_none_or(|t| t.key != key) {
-            s.text = text_mask(&s.shown.0, &s.shown.1, scale, max_text).map(|t| TextMask { key, ..t });
-        }
-        let panel_lines = if s.look.panel_visible(speaking) { s.look.panel_lines() } else { Vec::new() };
-        let panel_key = (panel_lines.join("\n"), String::new(), w);
-        if !panel_lines.is_empty() && s.panel.as_ref().is_none_or(|t| t.key != panel_key) {
-            s.panel = lines_mask(&panel_lines, scale, max_text).map(|t| TextMask { key: panel_key, ..t });
-        }
-        let Some(c) = s.canvas.as_mut() else { return };
+        let Some(surface) = s.surface.as_ref() else { return };
+        let open = ((s.width - MIN_W) / 60.0).clamp(0.0, 1.0);
         let frame = Frame {
-            w: w as usize,
-            h: h as usize,
-            scale,
+            k,
             t: now.duration_since(s.start).as_secs_f32(),
+            layout: s.layout,
+            state,
+            mic: s.look.mic,
             level: s.level,
-            look: &s.look,
-            ripples: &s.ripples,
-            pill: s.pill,
-            text: if s.pill > 0.01 { s.text.as_ref() } else { None },
-            panel: if s.panel_alpha > 0.01 { s.panel.as_ref() } else { None },
-            panel_alpha: crate::theme::ease(s.panel_alpha),
+            open,
+            text: s.shown.as_ref().filter(|_| open > 0.0),
         };
-        frame.draw(c.pixels());
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-        // SAFETY: pushes our DIB to our own layered window.
-        unsafe {
-            let _ = UpdateLayeredWindow(
-                s.hwnd,
-                None,
-                None,
-                Some(&SIZE { cx: w, cy: h }),
-                Some(c.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-        }
+        surface.draw((0, 0, w, h), |c| frame.paint(c));
+        surface.present(s.hwnd, (r.left, r.top));
     });
 }
 
-/// The pill shows while Ottoman is doing anything, and briefly after a caption.
-fn label_visible(look: &Look, speaking: bool, fresh_caption: bool) -> bool {
-    look.label(speaking).is_some() || fresh_caption
-}
-
-/// One frame of the orb, drawn into premultiplied BGRA pixels.
+/// One frame of the pill.
 struct Frame<'a> {
-    w: usize,
-    h: usize,
-    scale: f32,
+    k: f32,
     t: f32,
+    layout: Layout,
+    state: OrbState,
+    mic: bool,
     level: f32,
-    look: &'a Look,
-    ripples: &'a [f32],
-    pill: f32,
-    text: Option<&'a TextMask>,
-    panel: Option<&'a TextMask>,
-    panel_alpha: f32,
-}
-
-type Rgb = [f32; 3];
-
-fn hex(c: u32) -> Rgb {
-    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
-}
-
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-}
-
-/// Coverage of a pixel by a shape from its signed distance (negative inside), antialiased over one pixel.
-fn cover(sd: f32) -> f32 {
-    (0.5 - sd).clamp(0.0, 1.0)
-}
-
-/// Paints `color` at `alpha` over a premultiplied pixel.
-fn over(px: &mut [f32; 4], color: Rgb, alpha: f32) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let keep = 1.0 - alpha;
-    for i in 0..3 {
-        px[i] = color[i] * alpha + px[i] * keep;
-    }
-    px[3] = alpha + px[3] * keep;
-}
-
-/// Signed distance to a capsule (rounded segment) from `a` to `b` with radius `r`.
-fn capsule(p: (f32, f32), a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
-    let (pa, ba) = ((p.0 - a.0, p.1 - a.1), (b.0 - a.0, b.1 - a.1));
-    let h = ((pa.0 * ba.0 + pa.1 * ba.1) / (ba.0 * ba.0 + ba.1 * ba.1)).clamp(0.0, 1.0);
-    ((pa.0 - ba.0 * h).powi(2) + (pa.1 - ba.1 * h).powi(2)).sqrt() - r
-}
-
-/// Signed distance to a rounded rectangle (left, top, width, height) with corner radius `r`.
-fn rounded_rect(p: (f32, f32), rect: (f32, f32, f32, f32), r: f32) -> f32 {
-    let c = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
-    let q = ((p.0 - c.0).abs() - (rect.2 / 2.0 - r), (p.1 - c.1).abs() - (rect.3 / 2.0 - r));
-    q.0.max(0.0).hypot(q.1.max(0.0)) + q.0.max(q.1).min(0.0) - r
-}
-
-/// One glass surface pixel: soft shadow, vertical gradient, hairline border and a top highlight.
-/// `alpha` is the surface opacity (fade), `accent` tints the border.
-fn glass(p: &mut [f32; 4], at: (f32, f32), rect: (f32, f32, f32, f32), rad: f32, alpha: f32, accent: Rgb) {
-    let sd = rounded_rect(at, rect, rad);
-    // Shadow: the same shape dropped a few pixels, blurred by distance.
-    let sh = rounded_rect((at.0, at.1 - 3.0), rect, rad);
-    over(p, [0.0; 3], (1.0 - (sh / 9.0).clamp(0.0, 1.0)) * 0.32 * alpha);
-    let a = cover(sd) * alpha;
-    if a <= 0.0 {
-        return;
-    }
-    let v = ((at.1 - rect.1) / rect.3.max(1.0)).clamp(0.0, 1.0);
-    let bg = mix(hex(crate::theme::CARD), hex(crate::theme::BG), v);
-    over(p, bg, 0.88 * a);
-    // Hairline border, accent-tinted, plus a brighter top edge (glass catching light).
-    over(p, mix(hex(crate::theme::LINE), accent, 0.35), cover(sd.abs() - 0.6) * 0.9 * alpha);
-    if at.1 < rect.1 + 2.0 {
-        over(p, [1.0; 3], cover(sd) * 0.10 * alpha);
-    }
+    /// 0 closed (round button) .. 1 fully open: text and Stop fade with it.
+    open: f32,
+    text: Option<&'a (String, String)>,
 }
 
 impl Frame<'_> {
-    fn base(&self) -> Rgb {
-        let state = self.look.state(self.level > 0.02);
-        if state == OrbState::Idle && self.level > 0.02 { hex(crate::theme::TEAL) } else { hex(state.color()) }
-    }
+    fn paint(&self, c: &Canvas) {
+        let k = self.k;
+        let l = self.layout;
+        let rect = (l.x * k, PILL_TOP * k, l.w * k, PILL_H * k);
+        let radius = PILL_H * k / 2.0;
+        // Soft shadow, frosted paper, hairline.
+        for i in 1..=4 {
+            let g = i as f32 * 1.6 * k;
+            c.fill_round_rect((rect.0 - g / 2.0, rect.1 + g * 0.8, rect.2 + g, rect.3 + g / 2.0), radius + g, 0x000000, 0.045);
+        }
+        c.fill_round_rect(rect, radius, PAPER, 0.94);
+        c.stroke_round_rect((rect.0 + 0.5, rect.1 + 0.5, rect.2 - 1.0, rect.3 - 1.0), radius, 1.0, 0x000000, 0.08);
 
-    fn draw(&self, out: &mut [u8]) {
-        out.fill(0);
-        let s = self.scale;
-        let box_ = BASE * s;
-        let (cx, cy) = (self.w as f32 / 2.0, box_ / 2.0);
-        let state = self.look.state(false);
-        let breath_period = match state {
-            OrbState::NeedsOk | OrbState::Error => 1.2,
-            OrbState::Waiting | OrbState::Thinking => 2.4,
-            OrbState::PausedByYou => 6.0,
-            _ => 4.0,
-        };
-        let breath = 0.5 + 0.5 * (self.t * TAU / breath_period).sin();
-        let r = 21.0 * s * (1.0 + 0.16 * self.level + 0.025 * breath);
-        let max_r = box_ / 2.0 - 2.0 * s;
-        let base = self.base();
-        let light = mix(base, [1.0; 3], 0.55);
-        let dark = mix(base, [0.0; 3], 0.35);
-        let spin = self.t * TAU / if matches!(self.look.state(false), OrbState::Thinking | OrbState::Waiting) { 2.2 } else { 1.1 };
-        let mic_on = self.look.mic;
-        // Only the orb's square needs the orb pass.
-        let (x0, x1) = ((cx - box_ / 2.0).max(0.0) as usize, ((cx + box_ / 2.0) as usize).min(self.w));
-        for y in 0..(box_ as usize).min(self.h) {
-            for x in x0..x1 {
-                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                let d = (px * px + py * py).sqrt();
-                let mut p = [0.0f32; 4];
-                // Soft shadow under the orb.
-                let sh = ((px * px + (py - 2.5 * s).powi(2)).sqrt() - r) / (6.0 * s);
-                if sh > -1.0 {
-                    over(&mut p, [0.0; 3], 0.28 * (1.0 - sh.clamp(0.0, 1.0)));
-                }
-                // Expanding rings.
-                for &age in self.ripples {
-                    let rr = r + (max_r - r) * (1.0 - (1.0 - age).powi(2));
-                    let width = (2.6 - 1.4 * age) * s;
-                    let a = cover((d - rr).abs() - width / 2.0) * (1.0 - age).powf(1.4) * (0.35 + 0.45 * self.level);
-                    over(&mut p, light, a);
-                }
-                // Glow that swells with the voice.
-                if d > r - 1.0 {
-                    let glow = ((d - r) / (10.0 * s)).clamp(0.0, 1.0);
-                    over(&mut p, base, (1.0 - glow) * (0.18 + 0.35 * self.level));
-                }
-                // Busy: a bright arc chasing around the orb (slower while thinking/waiting, still when paused).
-                if state.busy() && state != OrbState::NeedsOk && state != OrbState::PausedByYou {
-                    let ring = cover((d - (r + 5.5 * s)).abs() - 1.6 * s);
-                    if ring > 0.0 {
-                        let ang = (py.atan2(px) - spin).rem_euclid(TAU);
-                        let tail = (1.0 - ang / (PI * 0.9)).clamp(0.0, 1.0);
-                        over(&mut p, light, ring * tail.powf(1.5) * 0.95);
-                    }
-                }
-                // Glass rim: a hairline ring just outside the body, brighter at the top.
-                let rim = cover((d - (r + 1.2 * s)).abs() - 0.7 * s);
-                if rim > 0.0 {
-                    let top_light = (0.5 - py / (2.0 * r)).clamp(0.0, 1.0);
-                    over(&mut p, mix(base, [1.0; 3], 0.65), rim * (0.25 + 0.45 * top_light));
-                }
-                // The orb: lit from the top left.
-                let body = cover(d - r);
-                if body > 0.0 {
-                    let lit = (((-px - py) / (r * 2.0)) + 0.5).clamp(0.0, 1.0);
-                    let mut col = mix(dark, light, lit * 0.8);
-                    let spec = ((px + r * 0.35).powi(2) + (py + r * 0.4).powi(2)).sqrt() / (r * 0.55);
-                    col = mix(col, [1.0; 3], (1.0 - spec).clamp(0.0, 1.0) * 0.35);
-                    over(&mut p, col, body);
-                    // Microphone glyph; a slash through it while the mic is off.
-                    let (gx, gy) = (px / s, py / s);
-                    let head = capsule((gx, gy), (0.0, -5.0), (0.0, 1.0), 3.6);
-                    let cup = if gy > 0.5 { ((gx * gx + (gy - 0.5).powi(2)).sqrt() - 6.6).abs() - 0.9 } else { f32::MAX };
-                    let stem = capsule((gx, gy), (0.0, 7.0), (0.0, 9.5), 0.9);
-                    let foot = capsule((gx, gy), (-3.5, 9.8), (3.5, 9.8), 0.9);
-                    let mut glyph = cover(head.min(cup).min(stem).min(foot) * s);
-                    if !mic_on {
-                        let slash = capsule((gx, gy), (-7.0, -7.0), (7.0, 8.0), 1.0);
-                        glyph = glyph * (1.0 - cover((slash - 1.2) * s)) + cover(slash * s);
-                    }
-                    over(&mut p, [1.0; 3], glyph.min(1.0) * if mic_on { 0.95 } else { 0.7 } * body);
-                }
-                put(out, (y * self.w + x) * 4, p);
+        let cy = (PILL_TOP + PILL_H / 2.0) * k;
+        if let Some((lead, detail)) = self.text {
+            let a = self.open;
+            let mut x = (l.x + PAD) * k;
+            // State dot; it breathes while Ottoman is thinking or listening.
+            if self.state != OrbState::Idle {
+                let pulse = if matches!(self.state, OrbState::Thinking | OrbState::Listening) { 0.65 + 0.35 * (self.t * 4.0).sin().abs() } else { 1.0 };
+                c.fill_circle((x + 4.0 * k, cy), 4.0 * k, self.state.color(), a * pulse);
+            }
+            x += 14.0 * k;
+            let mut room = l.text_room() * k;
+            if !lead.is_empty()
+                && let Some(t) = fit(lead, TEXT_PX * k, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, room)
+            {
+                c.text(&t, (x, cy - t.h / 2.0), t.units(), DOT, a);
+                x += t.w + 6.0 * k;
+                room -= t.w + 6.0 * k;
+            }
+            if !detail.is_empty()
+                && room > 20.0 * k
+                && let Some(t) = fit(detail, TEXT_PX * k, d2d::DWRITE_FONT_WEIGHT_REGULAR, room)
+            {
+                c.text(&t, (x, cy - t.h / 2.0), t.units(), if lead.is_empty() { MUTED } else { 0x374151 }, a);
             }
         }
-        self.draw_pill(out);
-        self.draw_panel(out);
-    }
-
-    /// Dark glass pill under the orb: a status dot, the state word in the accent colour, then the caption.
-    fn draw_pill(&self, out: &mut [u8]) {
-        let Some(t) = self.text else { return };
-        if self.pill <= 0.01 {
-            return;
+        let r = BTN / 2.0 * k;
+        // Mic: dark and filled while listening, with a ring that follows your voice.
+        let m = (l.mic.0 * k, l.mic.1 * k);
+        if self.mic {
+            let ring = r - (1.5 + 3.0 * (1.0 - self.level)) * k;
+            c.fill_circle(m, r, DOT, 1.0);
+            c.stroke_ellipse(m, (ring, ring), 1.5 * k, 0xFFFFFF, 0.15 + 0.45 * self.level);
         }
-        let s = self.scale;
-        let alpha = crate::theme::ease(self.pill);
-        let pad = 14.0 * s;
-        let dot = 16.0 * s; // room for the status dot left of the text
-        let (pw, ph) = (t.w as f32 + 2.0 * pad + dot, t.h as f32);
-        let top = BASE * s + 2.0 * s + (1.0 - alpha) * -6.0 * s;
-        let left = (self.w as f32 - pw) / 2.0;
-        let accent = mix(self.base(), [1.0; 3], 0.35);
-        let (y0, y1) = ((top - 8.0 * s).max(0.0) as usize, ((top + ph + 12.0 * s) as usize).min(self.h));
-        let (x0, x1) = ((left - 8.0 * s).max(0.0) as usize, ((left + pw + 8.0 * s) as usize).min(self.w));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let i = (y * self.w + x) * 4;
-                let mut p = get(out, i);
-                glass(&mut p, (fx, fy), (left, top, pw, ph), ph / 2.0, alpha, accent);
-                // Status dot in the state colour, gently pulsing while busy.
-                let pulse = if self.look.state(false).busy() { 0.75 + 0.25 * (self.t * TAU / 1.6).sin() } else { 1.0 };
-                let d = (fx - (left + pad + 3.0 * s)).hypot(fy - (top + ph / 2.0));
-                over(&mut p, accent, cover(d - 3.2 * s) * alpha * pulse);
-                let (tx, ty) = (fx - left - pad - dot, fy - top);
-                if tx >= 0.0 && ty >= 0.0 && (tx as usize) < t.w && (ty as usize) < t.h {
-                    let (mx, my) = (tx as usize, ty as usize);
-                    let cov = t.mask[my * t.w + mx] as f32 / 255.0;
-                    over(&mut p, if mx < t.label_w { accent } else { hex(crate::theme::INK) }, cov * alpha);
-                }
-                put(out, i, p);
-            }
+        mic_glyph(c, m, k, if self.mic { 0xFFFFFF } else { DOT });
+        // Stop: a black circle with a white rounded square, only while Ottoman is busy.
+        if let Some(s) = l.stop {
+            let s = (s.0 * k, s.1 * k);
+            let a = self.open;
+            c.fill_circle(s, r, DOT, a);
+            let q = 5.0 * k;
+            c.fill_round_rect((s.0 - q, s.1 - q, 2.0 * q, 2.0 * q), 2.0 * k, 0xFFFFFF, a);
         }
     }
 }
 
-impl Frame<'_> {
-    /// Dark glass panel under the pill: steps done, current step, and the speed row on a segmented track.
-    fn draw_panel(&self, out: &mut [u8]) {
-        let Some(t) = self.panel else { return };
-        if self.panel_alpha <= 0.01 {
-            return;
-        }
-        let s = self.scale;
-        let alpha = self.panel_alpha;
-        let pad = 16.0 * s;
-        let (pw, ph) = (t.w as f32 + 2.0 * pad, t.h as f32 + 16.0 * s);
-        let top = PANEL_TOP * s + (1.0 - alpha) * -8.0 * s;
-        let left = (self.w as f32 - pw) / 2.0;
-        let accent = hex(crate::theme::TEAL);
-        // The speed row is the last text line; its segmented track sits behind that line.
-        let line_h = PANEL_LINE * s;
-        let track = (left + 8.0 * s, top + 8.0 * s + t.h as f32 - line_h, pw - 16.0 * s, line_h);
-        let seg = track.2 / 3.0;
-        let speed_at = Speed::ALL.iter().position(|x| *x == self.look.speed).unwrap_or(1) as f32;
-        let (y0, y1) = ((top - 8.0 * s).max(0.0) as usize, ((top + ph + 12.0 * s) as usize).min(self.h));
-        let (x0, x1) = ((left - 8.0 * s).max(0.0) as usize, ((left + pw + 8.0 * s) as usize).min(self.w));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let i = (y * self.w + x) * 4;
-                let mut p = get(out, i);
-                glass(&mut p, (fx, fy), (left, top, pw, ph), 16.0 * s, alpha, accent);
-                // Segmented speed track: three segments, the chosen one filled teal.
-                let tsd = rounded_rect((fx, fy), track, track.3 / 2.0);
-                over(&mut p, hex(crate::theme::FIELD), cover(tsd) * 0.9 * alpha);
-                let chosen = (track.0 + seg * speed_at + 2.0 * s, track.1 + 2.0 * s, seg - 4.0 * s, track.3 - 4.0 * s);
-                over(&mut p, accent, cover(rounded_rect((fx, fy), chosen, chosen.3 / 2.0)) * 0.85 * alpha);
-                let (tx, ty) = (fx - left - pad, fy - top - 8.0 * s);
-                if tx >= 0.0 && ty >= 0.0 && (tx as usize) < t.w && (ty as usize) < t.h {
-                    let cov = t.mask[(ty as usize) * t.w + tx as usize] as f32 / 255.0;
-                    over(&mut p, hex(crate::theme::INK), cov * alpha * 0.95);
-                }
-                put(out, i, p);
-            }
-        }
+/// A small microphone: capsule head, cup, stem and base.
+fn mic_glyph(c: &Canvas, at: (f32, f32), k: f32, hex: u32) {
+    let p = |x: f32, y: f32| (at.0 + x * k, at.1 + y * k);
+    let w = 1.6 * k;
+    c.fill_round_rect((at.0 - 3.5 * k, at.1 - 8.0 * k, 7.0 * k, 11.0 * k), 3.5 * k, hex, 1.0);
+    for (a, b) in [
+        ((-6.0, -1.0), (-6.0, 0.5)),
+        ((6.0, -1.0), (6.0, 0.5)),
+        ((-6.0, 0.5), (0.0, 5.0)),
+        ((6.0, 0.5), (0.0, 5.0)),
+        ((0.0, 5.0), (0.0, 8.0)),
+        ((-3.5, 8.0), (3.5, 8.0)),
+    ] {
+        c.line(p(a.0, a.1), p(b.0, b.1), w, hex, 1.0);
     }
-}
-
-fn get(out: &[u8], i: usize) -> [f32; 4] {
-    [out[i + 2] as f32 / 255.0, out[i + 1] as f32 / 255.0, out[i] as f32 / 255.0, out[i + 3] as f32 / 255.0]
-}
-
-fn put(out: &mut [u8], i: usize, p: [f32; 4]) {
-    out[i] = (p[2] * 255.0) as u8;
-    out[i + 1] = (p[1] * 255.0) as u8;
-    out[i + 2] = (p[0] * 255.0) as u8;
-    out[i + 3] = (p[3] * 255.0) as u8;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const W: usize = WIDTH as usize;
-    const H: usize = HEIGHT as usize;
-
-    fn frame(look: &Look, level: f32, ripples: &[f32], text: Option<&TextMask>) -> Vec<u8> {
-        let mut out = vec![0u8; W * H * 4];
-        Frame { w: W, h: H, scale: 1.0, t: 0.3, level, look, ripples, pill: 1.0, text, panel: None, panel_alpha: 1.0 }.draw(&mut out);
-        out
+    fn draw(frame: &Frame) -> Surface {
+        let s = Surface::new(WIN_W as i32, WIN_H as i32).unwrap();
+        s.draw((0, 0, WIN_W as i32, WIN_H as i32), |c| frame.paint(c));
+        s
     }
 
-    fn alpha(f: &[u8], x: usize, y: usize) -> u8 {
-        f[(y * W + x) * 4 + 3]
+    fn pixel(s: &Surface, x: f32, y: f32) -> [u8; 4] {
+        let i = ((y as usize) * WIN_W as usize + x as usize) * 4;
+        s.pixels()[i..i + 4].try_into().unwrap()
     }
 
-    #[test]
-    fn draws_a_round_opaque_orb_with_clear_corners() {
-        let f = frame(&Look::default(), 0.0, &[], None);
-        let (cx, cy) = (W / 2, BASE as usize / 2);
-        assert_eq!(alpha(&f, cx + 12, cy), 255);
-        assert_eq!(alpha(&f, 0, 0), 0);
-        assert_eq!(alpha(&f, cx, H - 2), 0, "no pill without text");
-        // Premultiplied: no channel above alpha.
-        assert!(f.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    fn frame(layout: Layout, text: Option<&(String, String)>) -> Frame<'_> {
+        Frame { k: 1.0, t: 0.3, layout, state: OrbState::Working, mic: false, level: 0.0, open: if text.is_some() { 1.0 } else { 0.0 }, text }
     }
 
     #[test]
-    fn ripples_working_arc_and_pill_show() {
-        let cy = BASE as usize / 2;
-        let row = |f: &[u8]| (0..W).map(|x| alpha(f, x, cy) as u32).sum::<u32>();
-        let quiet = frame(&Look::default(), 0.0, &[], None);
-        let talking = frame(&Look { mic: true, ..Default::default() }, 0.8, &[0.5], None);
-        assert!(row(&talking) > row(&quiet));
-        assert!(frame(&Look { working: true, ..Default::default() }, 0.0, &[], None) != quiet);
-        let mask = TextMask { key: Default::default(), w: 60, h: PILL_H as usize, label_w: 20, mask: vec![255; 60 * PILL_H as usize] };
-        let f = frame(&Look::default(), 0.0, &[], Some(&mask));
-        assert!(alpha(&f, W / 2, BASE as usize + 2 + PILL_H as usize / 2) > 200);
+    fn idle_is_a_round_mic_button_with_clear_surroundings() {
+        let l = Layout::new(MIN_W, false);
+        let s = draw(&frame(l, None));
+        let cy = PILL_TOP + PILL_H / 2.0;
+        assert!(pixel(&s, WIN_W / 2.0 - PILL_H / 2.0 + 4.0, cy)[3] > 200, "paper inside the button");
+        assert_eq!(pixel(&s, 2.0, 2.0)[3], 0, "clear corner");
+        assert_eq!(pixel(&s, WIN_W / 2.0 - 60.0, cy)[3], 0, "nothing beside the closed pill");
+        assert!(s.pixels().chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+        assert_eq!(l.hit(WIN_W / 2.0, cy), Hit::Mic, "the closed pill is the mic button");
+        assert_eq!(l.hit(WIN_W / 2.0, 2.0), Hit::Nothing);
+    }
+
+    #[test]
+    fn open_pill_shows_text_mic_and_stop_and_routes_clicks() {
+        let text = ("Clicking".to_string(), "step 2".to_string());
+        let l = Layout::new(pill_width(Some(120.0), true), true);
+        assert!(l.w > 220.0 && l.stop.is_some());
+        let s = draw(&frame(l, Some(&text)));
+        let stop = l.stop.unwrap();
+        let ring = pixel(&s, stop.0 - 10.0, stop.1);
+        assert!(ring[3] > 240 && ring[..3].iter().all(|c| *c < 40), "black Stop button {ring:?}");
+        assert!(pixel(&s, stop.0, stop.1)[..3].iter().all(|c| *c > 220), "white square inside Stop");
+        let cy = PILL_TOP + PILL_H / 2.0;
+        let dark = (0..20).flat_map(|dy| ((l.x + PAD + 14.0) as usize..(l.x + PAD + 120.0) as usize).map(move |x| (x as f32, cy - 10.0 + dy as f32)));
+        assert!(dark.map(|(x, y)| pixel(&s, x, y)).any(|p| p[0] < 80 && p[3] > 200), "dark step text drawn");
+        assert_eq!(l.hit(l.mic.0, l.mic.1), Hit::Mic);
+        assert_eq!(l.hit(stop.0, stop.1), Hit::Stop);
+        assert_eq!(l.hit(l.x + PAD + 30.0, cy), Hit::Text);
+        assert!(l.text_room() > 60.0);
+    }
+
+    #[test]
+    fn width_follows_text_within_bounds() {
+        assert_eq!(pill_width(None, false), MIN_W);
+        assert_eq!(pill_width(Some(10.0), false), 220.0, "short text still gets a comfortable pill");
+        assert!(pill_width(Some(200.0), true) > pill_width(Some(200.0), false), "Stop takes room");
+        assert_eq!(pill_width(Some(5000.0), true), MAX_W);
+        let cut = fit(&"word ".repeat(100), 15.0, d2d::DWRITE_FONT_WEIGHT_REGULAR, 200.0).unwrap();
+        assert!(cut.w <= 200.0, "ellipsis keeps text inside: {}", cut.w);
     }
 
     #[test]
@@ -1022,20 +764,46 @@ mod tests {
         assert_eq!(OrbState::for_tool("click_element"), Working);
         let mut l = Look { activity: Waiting, ..Default::default() };
         assert_eq!(l.label(false), Some("Waiting"));
-        l.done = vec!["Clicked Save".into()];
+        l.done = vec!["type #26 \"1234567812345678\" text".into()];
         l.current = Some("Checking it worked".into());
-        let lines = l.panel_lines();
-        assert!(lines[0].contains("Clicked Save") && lines[1].contains("Checking"));
-        assert!(lines[2].contains("Deliberate") && lines[2].contains("Balanced") && lines[2].contains("Fast"), "speed row: {}", lines[2]);
-        assert!(l.panel_visible(false));
+        // The current step leads with its real number; finished steps (raw typed text) are never shown.
+        assert_eq!(l.pill_text(false, false), Some(("Checking it worked".into(), "step 2".into())));
+        // A fresh caption replaces the step number.
+        l.caption("Looks right");
+        assert_eq!(l.pill_text(false, true), Some(("Checking it worked".into(), "Looks right".into())));
     }
 
     #[test]
-    fn renders_text_with_gdi() {
-        let t = text_mask("Working", "Clicked \"Send message\"", 1.0, 300).expect("mask");
-        assert!(t.label_w > 10 && t.w > t.label_w && t.w <= 300);
-        assert!(t.mask.iter().any(|&c| c > 200), "text pixels drawn");
-        let long = text_mask("Working", &"word ".repeat(200), 1.0, 300).unwrap();
-        assert!(long.w <= 300, "ellipsis keeps it in the pill");
+    fn pill_never_repeats_or_lingers() {
+        let mut l = Look { working: true, current: Some("Working".into()), ..Default::default() };
+        l.caption("Working — done");
+        assert_eq!(l.pill_text(false, true), Some(("Working".into(), "done".into())));
+        // Idle with a stale caption: the pill closes.
+        let mut idle = Look::default();
+        idle.caption("Opened YouTube");
+        assert_eq!(idle.pill_text(false, false), None);
+        assert_eq!(idle.pill_text(false, true), Some(("Ottoman".into(), "Opened YouTube".into())));
+        // An approval keeps its summary up however old it is.
+        let ok = Look { approval: true, caption: "Pay $5".into(), ..Default::default() };
+        assert_eq!(ok.pill_text(false, false), Some(("Needs your OK".into(), "Pay $5".into())));
+    }
+
+    /// Writes an open, listening pill to the PNG path in OTTOMAN_PILL_PNG, for a look.
+    #[test]
+    #[ignore]
+    fn preview() {
+        let text = ("Clicking".to_string(), "Send \u{2014} step 3".to_string());
+        let l = Layout::new(pill_width(Some(text_width(&text, 1.0)), true), true);
+        let mut f = frame(l, Some(&text));
+        f.mic = true;
+        f.level = 0.5;
+        let s = draw(&f);
+        let rgba: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let img = image::RgbaImage::from_raw(WIN_W as u32, WIN_H as u32, rgba).unwrap();
+        let mut bg = image::RgbaImage::from_pixel(WIN_W as u32, WIN_H as u32, image::Rgba([120, 170, 230, 255]));
+        image::imageops::overlay(&mut bg, &img, 0, 0);
+        image::imageops::resize(&bg, WIN_W as u32 * 2, WIN_H as u32 * 2, image::imageops::FilterType::Triangle)
+            .save(std::env::var("OTTOMAN_PILL_PNG").unwrap())
+            .unwrap();
     }
 }
