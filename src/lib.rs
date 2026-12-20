@@ -28,6 +28,7 @@ pub mod memory;
 pub mod metrics;
 pub mod orb;
 pub mod overlay;
+pub mod perception;
 pub mod pointer;
 pub mod prompt;
 pub mod safety;

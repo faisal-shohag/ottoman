@@ -66,6 +66,10 @@ pub struct Config {
     /// Let Ottoman draw on the screen (circles, arrows, highlights, labels) to show or teach instead of clicking.
     /// The drawings are click-through, expire on their own, and are excluded from Ottoman's own captures.
     pub annotations: bool,
+    /// Push compact perception deltas (page navigated/changed, dialog opened, focus/app switched, screen
+    /// changed) to the Live model while a task runs, so it notices changes without a full observation.
+    /// Never content from password fields, dialogs, or blocked apps.
+    pub perception_updates: bool,
 }
 
 impl Default for Config {
@@ -90,6 +94,7 @@ impl Default for Config {
             ambient: false,
             live_frames: true,
             annotations: true,
+            perception_updates: true,
         }
     }
 }
@@ -163,7 +168,7 @@ mod tests {
         assert!(!c.decider.risk && c.decider.approval);
         assert!(c.remember);
         assert!(!c.ambient);
-        assert!(c.live_frames && c.annotations, "live frames and annotations default on");
+        assert!(c.live_frames && c.annotations && c.perception_updates, "live frames, annotations and perception updates default on");
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }

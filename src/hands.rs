@@ -76,6 +76,8 @@ pub struct Hands {
     /// Capture permission for the live frame streamer: set whenever a password field is focused or a dialog is
     /// open, so streaming never captures what an observation screenshot would refuse.
     frame_gate: FrameGate,
+    /// Perception bus handed to the browser when it connects (navigation/DOM/dialog deltas).
+    perception: Option<crate::perception::Bus>,
 }
 
 fn failed(text: &str) -> bool {
@@ -106,6 +108,7 @@ impl Hands {
             tool_task_id: None,
             workspace: Arc::new(Mutex::new(crate::workspace::WorkspaceContext::new())),
             frame_gate: FrameGate::new(),
+            perception: None,
         }
     }
 
@@ -117,6 +120,12 @@ impl Hands {
 
     pub fn frame_gate(&self) -> FrameGate {
         self.frame_gate.clone()
+    }
+
+    /// Shares the perception bus with the browser source.
+    pub fn with_perception(mut self, bus: crate::perception::Bus) -> Self {
+        self.perception = Some(bus);
+        self
     }
 
     /// Drives the Chrome at this CDP URL (tests, or a dedicated Chrome) instead of the user's.
@@ -209,6 +218,12 @@ impl Hands {
         }
         let w = self.web.as_mut().unwrap();
         w.show_cursor = self.cfg.lock().unwrap().show_cursor;
+        // Only with the setting on: the in-page mutation observer is not installed while it is off.
+        if self.cfg.lock().unwrap().perception_updates
+            && let Some(bus) = &self.perception
+        {
+            w.b.set_perception(bus.clone());
+        }
         Ok(w)
     }
 

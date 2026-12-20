@@ -88,7 +88,36 @@ pub struct DiffGate {
     pub skipped: u64,
 }
 
+/// Bounding box of the thumbnail cells that changed meaningfully, in 0-1000 grid coordinates
+/// (x0, y0, x1, y1), for perception deltas that say where the screen changed. None when nothing did.
+pub fn changed_region(a: &Thumb, b: &Thumb) -> Option<(u32, u32, u32, u32)> {
+    if a.0.len() != THUMB * THUMB || b.0.len() != THUMB * THUMB {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (THUMB, THUMB, 0usize, 0usize);
+    for ty in 0..THUMB {
+        for tx in 0..THUMB {
+            if (a.0[ty * THUMB + tx] as i32 - b.0[ty * THUMB + tx] as i32).abs() >= 24 {
+                x0 = x0.min(tx);
+                y0 = y0.min(ty);
+                x1 = x1.max(tx);
+                y1 = y1.max(ty);
+            }
+        }
+    }
+    if x1 < x0 {
+        return None;
+    }
+    let g = |v: usize| (v as u32 * 1000 / THUMB as u32).min(1000);
+    Some((g(x0), g(y0), g(x1 + 1), g(y1 + 1)))
+}
+
 impl DiffGate {
+    /// The last thumbnail that was sent (or recorded), for change magnitude/region reporting.
+    pub fn last(&self) -> Option<&Thumb> {
+        self.last_sent.as_ref()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -163,6 +192,21 @@ mod tests {
         }
         assert!(gate.should_send(&thumbnail(&dialog)), "a dialog opening is a change worth sending");
         assert!(difference(&thumbnail(&base), &thumbnail(&dialog)) > difference(&thumbnail(&base), &thumbnail(&pointer)));
+    }
+
+    #[test]
+    fn changed_region_bounds_the_change() {
+        let base = solid(1280, 720, 30);
+        assert_eq!(changed_region(&thumbnail(&base), &thumbnail(&base)), None);
+        let mut dialog = base.clone();
+        for y in 180..540 {
+            for x in 320..960 {
+                dialog.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        let (x0, y0, x1, y1) = changed_region(&thumbnail(&base), &thumbnail(&dialog)).unwrap();
+        assert!((200..=300).contains(&x0) && (700..=800).contains(&x1), "x {x0}-{x1}");
+        assert!((200..=300).contains(&y0) && (700..=800).contains(&y1), "y {y0}-{y1}");
     }
 
     #[test]

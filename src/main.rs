@@ -98,8 +98,12 @@ fn main() {
         let workspace = Arc::new(Mutex::new(ottoman::workspace::WorkspaceContext::new()));
         let tasks = Arc::new(Mutex::new(TaskManager::new(Some(memory.clone()), Some(history.clone()))));
         let frame_gate = ottoman::frames::FrameGate::new();
+        let (perception, perception_rx) = ottoman::perception::Bus::new();
         let hands = Arc::new(tokio::sync::Mutex::new(
-            Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone()).with_workspace(workspace.clone()).with_frame_gate(frame_gate.clone()),
+            Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone())
+                .with_workspace(workspace.clone())
+                .with_frame_gate(frame_gate.clone())
+                .with_perception(perception.clone()),
         ));
         gemini::start(gemini::Deps {
             key: key.clone(),
@@ -116,6 +120,8 @@ fn main() {
             workspace: workspace.clone(),
             tasks,
             frame_gate,
+            perception,
+            perception_rx: Some(perception_rx),
             url: None,
         })
     });

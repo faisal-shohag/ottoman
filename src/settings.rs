@@ -160,13 +160,13 @@ const ID_ROW: usize = 100;
 
 // Layout at 96 DPI.
 const W: f32 = 880.0;
-const H: f32 = 700.0; // tall enough for six rows on the Control page
+const H: f32 = 760.0; // tall enough for seven rows on the Control page
 const SIDEBAR: f32 = 224.0;
 const PAD: f32 = 36.0;
 const NAV_TOP: f32 = 112.0;
 const NAV_H: f32 = 40.0;
 const ROWS_TOP: f32 = 116.0;
-const ROW_H: f32 = 76.0;
+const ROW_H: f32 = 72.0;
 const ROW_GAP: f32 = 10.0;
 const CTL_W: f32 = 250.0;
 const FOOT: f32 = 60.0;
@@ -203,6 +203,7 @@ enum Key {
     Ambient,
     LiveFrames,
     Annotations,
+    Perception,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -299,6 +300,13 @@ const ROWS: &[Row] = &[
     },
     Row {
         page: 3,
+        key: Key::Perception,
+        kind: Kind::Switch,
+        title: "Perception updates",
+        desc: "While a task runs, Ottoman tells the voice model when the page, dialog, focus or app changes, so it notices without re-reading the screen. Never over passwords.",
+    },
+    Row {
+        page: 3,
         key: Key::Drive,
         kind: Kind::Switch,
         title: "Real mouse and keyboard",
@@ -378,6 +386,7 @@ fn switch_get(c: &Config, k: Key) -> bool {
         Key::Ambient => c.ambient,
         Key::LiveFrames => c.live_frames,
         Key::Annotations => c.annotations,
+        Key::Perception => c.perception_updates,
         _ => false,
     }
 }
@@ -397,6 +406,7 @@ fn switch_set(c: &mut Config, k: Key, v: bool) {
         Key::Ambient => c.ambient = v,
         Key::LiveFrames => c.live_frames = v,
         Key::Annotations => c.annotations = v,
+        Key::Perception => c.perception_updates = v,
         _ => {}
     }
 }
