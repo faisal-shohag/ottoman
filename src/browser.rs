@@ -100,8 +100,29 @@ const CLICK_INFO: &str = r##"function (risky) { ELEMENT
   const re = new RegExp(risky, 'i');
   const label = (names.find((n) => re.test(n)) || names[0] || '').slice(0, 80);
   const isLink = target.tagName === 'A' && target.hasAttribute('href');
-  return { label, isLink, risky: !isLink && re.test(names.join(' ')), fx: pick[0], fy: pick[1], blocker, overlay };
+  const control = !!el.closest('button,input,[role=button],[role=menuitem]');
+  const short = label.split(/\s+/).filter(Boolean).length <= 6;
+  const composed = () => {
+    for (let n = target.parentElement, i = 0; n && i < 10; n = n.parentElement, i++) {
+      for (const e of n.querySelectorAll('textarea,input[type=text],input:not([type]),[contenteditable=""],[contenteditable=true],[role=textbox]')) {
+        if (e.closest('[role=search]') || /search/i.test(e.getAttribute('aria-label') || e.name || '')) continue;
+        if (String(e.value ?? e.innerText ?? '').trim()) return true;
+      }
+      if (n.matches('form,dialog,[role=dialog],[aria-modal=true]')) break;
+    }
+    return false;
+  };
+  const opener = /^\W*(reply|reply all|reply to all|comment|add a comment|write a comment)\W*$/i.test(label) && !composed();
+  const hit = !isLink && (control || short) && re.test(names.join(' ')) && !opener;
+  return { label, isLink, risky: hit, fx: pick[0], fy: pick[1], blocker, overlay };
 }"##;
+
+/// True while a document that started loading in the last few seconds is still loading.
+const FRESH_LOADING: &str = "document.readyState !== 'complete' && performance.now() < 5000";
+
+/// True when the focused field is multi-line (a textarea or a rich editor marked multi-line), where Enter adds a line.
+const MULTILINE_FOCUSED: &str =
+    "(() => { const a = document.activeElement; return !!a && (a.tagName === 'TEXTAREA' || a.getAttribute('aria-multiline') === 'true'); })()";
 
 const TYPE_PREP: &str = r##"function (text, clear) { ELEMENT
   el.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -663,7 +684,9 @@ impl Web {
         if self.b.dialog().is_some() {
             return;
         }
-        if self.eval("document.readyState").await.ok().and_then(|v| v.as_str().map(String::from)).as_deref() != Some("complete") {
+        // Wait for `load` only when a document is new (this action navigated). Apps like Gmail never reach
+        // "complete"; waiting there cost every action the full 10 s.
+        if self.eval(FRESH_LOADING).await.ok().and_then(|v| v.as_bool()) == Some(true) {
             self.b.wait_load(&mut rx, Duration::from_secs(10)).await;
         }
     }
@@ -862,7 +885,9 @@ impl Web {
     }
 
     pub async fn click(&mut self, gate: &Gate, r: usize, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
+        let t0 = Instant::now();
         let info = self.call(r, CLICK_INFO, vec![json!(safety::RISKY.as_str().trim_start_matches("(?i)"))]).await?;
+        let t_info = t0.elapsed().as_millis();
         let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
         let label = s("label");
         if !s("blocker").is_empty() {
@@ -872,14 +897,25 @@ impl Web {
         let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
         let (x, y) = (b.x + b.w * fx, b.y + b.h * fy);
         let gated = !info["isLink"].as_bool().unwrap_or(false);
-        let risky = (info["risky"].as_bool().unwrap_or(false) || safety::is_risky(&label)) && !opens_share_dialog(&label);
-        if let Some(declined) = self.approach_gated(gate, gated, &format!("Click \"{label}\""), risky, frame, x, y, Some(b)).await? {
+        // The page script applies RISKY with context (real control or short label; Reply/Comment only when
+        // something is composed); a plain "Share" still only opens a sheet.
+        let risky = info["risky"].as_bool().unwrap_or(false) && !opens_share_dialog(&label);
+        // A long label is content that names itself (an email row); its risk check is text-only (~0.5 s, cached)
+        // instead of sending the screenshot (~3-4 s). Short labels ("OK", "Continue") keep the picture: their
+        // meaning depends on the dialog around them.
+        let long = label.split_whitespace().count() > 6;
+        let check_frame = if long { None } else { frame };
+        if let Some(declined) = self.approach_gated(gate, gated, &format!("Click \"{label}\""), risky, check_frame, x, y, Some(b)).await? {
             return Ok(declined);
         }
+        let t_gate = t0.elapsed().as_millis();
         let before_sig = self.signature().await;
+        let t_sig = t0.elapsed().as_millis();
         // Vision checks cost seconds per click (5.4s median in the smoke test). Ref clicks on a known,
         // ordinary label are element-exact, so aim/change vision runs only for risky or unknown targets.
-        let check_vision = gate.vision_on() && (risky || label.trim().is_empty() || is_external(&format!("Click \"{label}\"")));
+        // Send-type words count on short labels only: a long label is content (an email row that says "replying").
+        let short = label.split_whitespace().count() <= 6;
+        let check_vision = gate.vision_on() && (risky || label.trim().is_empty() || (short && is_external(&format!("Click \"{label}\""))));
         let before_frame = if check_vision { self.frame_with_pointer().await.ok() } else { None };
         let aim_note = if check_vision { self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (x, y)).await } else { None };
         if let Some(n) = &aim_note {
@@ -895,7 +931,9 @@ impl Web {
         } else {
             "Clicked"
         };
+        let t_input = t0.elapsed().as_millis();
         let mut out = self.after(format!("{kind} \"{label}\"{via}."), before_sig).await?;
+        tracing::debug!("timing: click info {t_info} gate {t_gate} sig {t_sig} input {t_input} settle {} ms", t0.elapsed().as_millis());
         self.note_result(x, y).await;
         if let Some(before) = before_frame
             && let Ok(after) = self.frame_with_pointer().await
@@ -1094,7 +1132,10 @@ impl Web {
             }
         }
         let mut note = format!("Typed into {r}.");
-        if enter && let Some(missing) = self.incomplete_form().await {
+        let multiline = enter && self.eval(MULTILINE_FOCUSED).await.ok().and_then(|v| v.as_bool()) == Some(true);
+        if multiline {
+            note += " Did not press Enter: in a multi-line box Enter only adds a line (or, in chat apps, sends). To send, click the Send button; if this app sends on Enter, use press_keys Enter.";
+        } else if enter && let Some(missing) = self.incomplete_form().await {
             note += &format!(" Did not press Enter: the form cannot submit yet (still empty or invalid: {missing}). Fill those, then submit once.");
         } else if enter {
             let action = self.risky_enter().await?;

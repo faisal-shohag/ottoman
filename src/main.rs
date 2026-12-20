@@ -94,6 +94,7 @@ fn main() {
     let session = key.as_ref().ok().map(|key| {
         let c = cfg.lock().unwrap().clone();
         let decider = Decider::new(key.clone(), c.decision_model.clone());
+        decider.warm();
         if c.decider.approval {
             *approvals.decider.lock().unwrap() = Some(decider.clone());
         }

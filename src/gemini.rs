@@ -263,6 +263,7 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
             perception_active,
             tool_ended: None,
             nudge_seq: 0,
+            renew_pending: false,
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -363,6 +364,8 @@ struct Session {
     tool_ended: Option<Instant>,
     /// Bumped by anything the model or user says; a nudge fires only if it is unchanged.
     nudge_seq: u64,
+    /// The server sent goAway while tools ran: renew the session as soon as they finish.
+    renew_pending: bool,
 }
 
 /// Consumes perception deltas: coalesces/rate-limits them, re-checks safety per batch (content-bearing
@@ -1270,6 +1273,11 @@ impl Session {
                 }
                 self.flush_responses();
                 self.pump_tools();
+                if self.renew_pending && self.scheduler.is_empty() {
+                    self.renew_pending = false;
+                    self.close_session();
+                    self.connect();
+                }
             }
         }
     }
@@ -1570,9 +1578,15 @@ impl Session {
             self.handle = Some(h);
         }
         if p.go_away {
-            // Server is about to end this session; reconnect now with the latest handle.
-            self.close_session();
-            self.connect();
+            // Server is about to end this session; reconnect with the latest handle. Not while tools run: closing
+            // aborts them mid-action and their results never reach the model (a click "hung" for minutes). Renew
+            // once they finish; if the server closes first, `closed` reconnects and their results are queued.
+            if self.scheduler.is_empty() {
+                self.close_session();
+                self.connect();
+            } else {
+                self.renew_pending = true;
+            }
             return;
         }
         if p.interrupted {
@@ -1756,6 +1770,7 @@ impl Session {
         }
         self.out = None;
         self.connecting = false;
+        self.renew_pending = false;
         let was_setup = self.setup;
         self.setup = false;
         if self.closing {

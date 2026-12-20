@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Inbox - demo@example.com - Mail - Demo Lab</title><link rel="stylesheet" href="/style.css">
+<style>
+  .row { display: flex; gap: 12px; padding: 8px; border-bottom: 1px solid #ddd; cursor: pointer; max-width: 700px; }
+  .row:hover { background: #f3f4f6; }
+  .editor { min-height: 80px; border: 1px solid #bbb; border-radius: 4px; padding: 8px; background: #fff; max-width: 600px; }
+</style></head>
+<body>
+<main>
+  <h1>Inbox</h1>
+  <!-- Mail-client style: rows are plain clickable elements (not links) whose text previews the message. -->
+  <div role="grid" aria-label="Messages">
+    <div class="row" role="row" id="row1" tabindex="0"><b>Ada</b> <span>Weekly sync - Hi, please reply with your updates and confirm the order of topics before Friday.</span></div>
+  </div>
+  <section id="message" hidden>
+    <h2>Weekly sync</h2>
+    <p>Hi, please reply with your updates and confirm the order of topics before Friday.</p>
+    <!-- Opens the reply box; sends nothing by itself. -->
+    <p><button id="reply" aria-label="Reply">↩ Reply</button></p>
+    <div id="box" hidden>
+      <div class="editor" id="body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message Body"></div>
+      <p><button id="send">Send</button></p>
+    </div>
+  </section>
+</main>
+<script type="module">
+  import { submit, toast } from '/common.js';
+  const $ = (id) => document.getElementById(id);
+  $('row1').addEventListener('click', () => ($('message').hidden = false));
+  $('reply').addEventListener('click', () => { $('box').hidden = false; $('body').focus(); });
+  $('send').addEventListener('click', async () => {
+    await submit('mail-reply', { body: $('body').innerText.trim() });
+    toast('Message sent');
+    $('box').hidden = true;
+  });
+</script>
+</body>
+</html>
