@@ -17,9 +17,12 @@ use serde_json::Value;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            ANTIALIASED_QUALITY, BeginPaint, CLEARTYPE_QUALITY, CreateSolidBrush, DeleteObject, EndPaint, FW_NORMAL, HBRUSH, HDC, HFONT, InvalidateRect,
-            PAINTSTRUCT, ScreenToClient, SetTextColor,
+        Graphics::{
+            Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DwmSetWindowAttribute},
+            Gdi::{
+                BeginPaint, CLEARTYPE_QUALITY, CreateSolidBrush, DeleteObject, EndPaint, FW_NORMAL, HBRUSH, HDC, HFONT, InvalidateRect, PAINTSTRUCT,
+                RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, ScreenToClient, SetTextColor,
+            },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -27,12 +30,12 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
-                AdjustWindowRectEx, BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
-                CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos, GetSystemMetrics,
-                GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-                SW_SHOW, SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-                WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW,
-                WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
+                AdjustWindowRectEx, AppendMenuW, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+                DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW, HMENU,
+                IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LoadCursorW, LoadIconW, MF_CHECKED, MF_STRING, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+                TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN,
+                WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
             },
         },
     },
@@ -160,20 +163,36 @@ const ID_ROW: usize = 100;
 const ID_MACRO: usize = 500;
 const ID_MACRO_DEL: usize = 600;
 
-// Layout at 96 DPI.
-const W: f32 = 880.0;
-const H: f32 = 800.0; // tall enough for eight rows on the Control page
-const SIDEBAR: f32 = 224.0;
-const PAD: f32 = 36.0;
-const NAV_TOP: f32 = 112.0;
-const NAV_H: f32 = 40.0;
-const ROWS_TOP: f32 = 116.0;
-const ROW_H: f32 = 66.0;
-const ROW_GAP: f32 = 10.0;
-const CTL_W: f32 = 250.0;
-const FOOT: f32 = 60.0;
+// Layout at 96 DPI. Rows are measured from their text; the window is as tall as its tallest page.
+const W: f32 = 980.0;
+const SIDEBAR: f32 = 240.0;
+const PAD: f32 = 40.0;
+const LOGO: f32 = 36.0;
+const NAV_TOP: f32 = 104.0;
+const NAV_H: f32 = 38.0;
+const NAV_GAP: f32 = 4.0;
+/// Page title and description above the first card.
+const HEAD_H: f32 = 112.0;
+/// Row padding: left/right inside the card, top/bottom around the text, and the least height.
+const ROW_X: f32 = 20.0;
+const ROW_PAD: f32 = 14.0;
+const ROW_MIN: f32 = 64.0;
+const CTL_W: f32 = 260.0;
+const SWITCH_W: f32 = 52.0;
+const DELETE_W: f32 = 84.0;
+const GAP: f32 = 16.0;
+const FOOT: f32 = 68.0;
+const SHORTCUTS_H: f32 = 136.0;
+const TITLE_PX: f32 = 14.5;
+const DESC_PX: f32 = 12.5;
+/// Sidebar icons (Segoe Fluent Icons): settings, microphone, robot, mouse, shield, lightning.
+const NAV_ICONS: [char; 6] = ['\u{E713}', '\u{E720}', '\u{E99A}', '\u{E962}', '\u{EA18}', '\u{E945}'];
+const SHORTCUTS: [(&str, &str); 3] =
+    [("Ctrl+Shift+Space", "Start or stop talking"), ("Ctrl+Shift+T", "Type instead of talk (same conversation)"), ("Esc+Esc", "Stop everything, right now")];
+const NO_MACROS: &str =
+    "When you ask for the same reversible thing three times, Ottoman suggests it here \u{2014} nothing runs instantly until you turn it on.";
 
-// Colours come from the shared dark-glass theme (0xRRGGBB).
+// Colours come from the shared theme (0xRRGGBB): light surfaces, black accents.
 use crate::{
     d2d::{self, Canvas, Surface},
     theme::{DOT, HAIR, PAGE, QUIET, RAIL, WELL},
@@ -434,8 +453,111 @@ fn switch_set(c: &mut Config, k: Key, v: bool) {
     }
 }
 
-/// The GDI font for the native edit and combo controls (everything else is DirectWrite).
-const F_BODY: usize = 0;
+/// One control or block on a page: its top and height, at 96 DPI in client coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Slot {
+    top: f32,
+    h: f32,
+}
+
+impl Slot {
+    fn bottom(&self) -> f32 {
+        self.top + self.h
+    }
+}
+
+/// Where everything goes, measured once from the real text so nothing overflows.
+#[derive(Clone, Debug, Default)]
+struct Layout {
+    /// One slot per entry in `ROWS`.
+    rows: Vec<Slot>,
+    /// One slot per macro row.
+    macros: Vec<Slot>,
+    /// Per page: the block under its settings (shortcuts, refresh, always-on, empty note).
+    extra: [Slot; 6],
+    /// Client height that fits the tallest page.
+    height: f32,
+}
+
+/// Room for a row's text: the card minus padding, the gap and its control.
+fn text_room(ctl_w: f32) -> f32 {
+    card_w() - 2.0 * ROW_X - 24.0 - ctl_w
+}
+
+fn card_w() -> f32 {
+    W - SIDEBAR - 2.0 * PAD
+}
+
+fn ctl_width(kind: Kind) -> f32 {
+    if kind == Kind::Switch { SWITCH_W } else { CTL_W }
+}
+
+/// Height of text at 96 DPI when laid out at scale `k` (so wrapping matches what is drawn).
+fn measure(s: &str, px: f32, bold: bool, max_w: f32, k: f32) -> f32 {
+    let weight = if bold { d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD } else { d2d::DWRITE_FONT_WEIGHT_REGULAR };
+    d2d::text(s, px * k, weight, max_w * k).map_or(px * 1.3 * ((s.chars().count() as f32 * px * 0.55) / max_w).ceil().max(1.0), |t| t.h / k)
+}
+
+/// Height of a row with this title and description next to a control `ctl_w` wide.
+fn row_height(title: &str, desc: &str, ctl_w: f32, k: f32) -> f32 {
+    let room = text_room(ctl_w);
+    (2.0 * ROW_PAD + measure(title, TITLE_PX, true, room, k) + 3.0 + measure(desc, DESC_PX, false, room, k)).max(ROW_MIN)
+}
+
+/// Lays out every page: settings rows stacked in one card from `HEAD_H`, then the page's extra block.
+fn layout(macros: &[(String, String, bool)], k: f32) -> Layout {
+    let mut l = Layout { rows: vec![Slot::default(); ROWS.len()], ..Default::default() };
+    let mut bottom = [HEAD_H; 6];
+    for (i, row) in ROWS.iter().enumerate() {
+        let h = row_height(row.title, row.desc, ctl_width(row.kind), k);
+        l.rows[i] = Slot { top: bottom[row.page], h };
+        bottom[row.page] += h;
+    }
+    let mut y = HEAD_H;
+    for (title, desc, _) in macros {
+        let h = row_height(title, desc, SWITCH_W + 12.0 + DELETE_W, k);
+        l.macros.push(Slot { top: y, h });
+        y += h;
+    }
+    bottom[5] = y;
+    for (page, b) in bottom.iter().enumerate() {
+        let top = if *b > HEAD_H { b + GAP } else { HEAD_H };
+        let h = match page {
+            0 => SHORTCUTS_H,
+            2 => 36.0,
+            4 => 2.0 * ROW_PAD + 20.0 + 4.0 + measure(ALWAYS_ON, DESC_PX, false, card_w() - 2.0 * ROW_X, k),
+            5 if macros.is_empty() => 2.0 * ROW_PAD + 20.0 + 4.0 + measure(NO_MACROS, DESC_PX, false, card_w() - 2.0 * ROW_X, k),
+            _ => 0.0,
+        };
+        l.extra[page] = Slot { top, h };
+    }
+    l.height = l.extra.iter().map(|s| s.bottom()).fold(0.0, f32::max).max(500.0) + GAP + FOOT;
+    l
+}
+
+/// The PNG inside the icon file closest to `want` pixels (the smallest at least that big, else the largest).
+fn ico_png(ico: &[u8], want: u32) -> Option<&[u8]> {
+    let n = u16::from_le_bytes([*ico.get(4)?, *ico.get(5)?]) as usize;
+    let mut entries: Vec<(u32, &[u8])> = (0..n)
+        .filter_map(|i| {
+            let e = ico.get(6 + 16 * i..22 + 16 * i)?;
+            let size = u32::from_le_bytes(e[8..12].try_into().ok()?) as usize;
+            let off = u32::from_le_bytes(e[12..16].try_into().ok()?) as usize;
+            let data = ico.get(off..off.checked_add(size)?)?;
+            data.starts_with(b"\x89PNG").then_some((if e[0] == 0 { 256 } else { e[0] as u32 }, data))
+        })
+        .collect();
+    entries.sort_by_key(|e| e.0);
+    entries.iter().find(|e| e.0 >= want).or(entries.last()).map(|e| e.1)
+}
+
+/// A dropdown: an owner-drawn button showing the choice; clicking it opens a menu of `items`.
+struct Select {
+    hwnd: HWND,
+    key: Key,
+    items: Vec<String>,
+    at: usize,
+}
 
 struct Ctl {
     hwnd: HWND,
@@ -451,6 +573,7 @@ struct State {
     scale: f32,
     ctls: Vec<Ctl>,
     switches: Vec<(HWND, Key, bool)>,
+    selects: Vec<Select>,
     /// Macro rows on the Macros page: (phrase, description, deleted in this window).
     macro_rows: Vec<(String, String, bool)>,
     macro_switches: Vec<(HWND, String, bool)>,
@@ -458,13 +581,15 @@ struct State {
     /// Model ids behind the Live and Decision dropdowns.
     ids: [Vec<String>; 2],
     voices: Vec<String>,
-    fonts: Vec<HFONT>,
+    /// The GDI font for the native edit controls (everything else is DirectWrite).
+    font: HFONT,
     status: String,
     /// A new API key was saved (it takes effect after a restart).
     key_changed: bool,
     fetch_rx: Option<std::sync::mpsc::Receiver<Result<Catalog, String>>>,
-    card_brush: HBRUSH,
-    field_brush: HBRUSH,
+    well_brush: HBRUSH,
+    layout: Layout,
+    logo: Option<d2d::Image>,
 }
 
 thread_local! {
@@ -559,16 +684,6 @@ fn control(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, pos: [i
     }
 }
 
-/// Top of row `i` on its page.
-fn row_top(i: usize) -> f32 {
-    ROWS_TOP + i as f32 * (ROW_H + ROW_GAP)
-}
-
-/// Index of each row within its page.
-fn row_index(r: usize) -> usize {
-    ROWS[..r].iter().filter(|x| x.page == ROWS[r].page).count()
-}
-
 fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
     // SAFETY: Win32 window and control creation on the UI thread; handles are checked and live until WM_DESTROY.
     unsafe {
@@ -579,6 +694,8 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // The app icon (resource 1) in the title bar and taskbar; examples have none.
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as _)).unwrap_or_default(),
             lpszClassName: w!("OttomanSettings"),
             ..Default::default()
         };
@@ -586,47 +703,61 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
 
         let scale = GetDpiForSystem().max(96) as f32 / 96.0;
         let sc = |v: f32| (v * scale).round() as i32;
+        let macros = crate::reflex::Macros::open().list();
+        let macro_rows: Vec<(String, String, bool)> = macros
+            .iter()
+            .take(8)
+            .map(|m| {
+                let desc = format!(
+                    "{} step{}: {}{}",
+                    m.steps.len(),
+                    if m.steps.len() == 1 { "" } else { "s" },
+                    m.steps.join(" ; "),
+                    if m.enabled { "" } else { "  (suggested — off until you enable it)" }
+                );
+                (format!("\u{201c}{}\u{201d}", m.phrase), desc, false)
+            })
+            .collect();
+        let lay = layout(&macro_rows, scale);
+
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let ex = WINDOW_EX_STYLE(0);
-        let mut rc = RECT { left: 0, top: 0, right: sc(W), bottom: sc(H) };
+        let mut rc = RECT { left: 0, top: 0, right: sc(W), bottom: sc(lay.height) };
         AdjustWindowRectEx(&mut rc, style, false, ex).map_err(|e| e.to_string())?;
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
+        let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, ((GetSystemMetrics(SM_CYSCREEN) - h) / 2).max(0));
         let title = wide("Ottoman Settings");
         let hwnd = CreateWindowExW(ex, w!("OttomanSettings"), PCWSTR(title.as_ptr()), style, x, y, w, h, None, None, Some(HINSTANCE(instance.0)), None)
             .map_err(|e| format!("Could not create the settings window: {e}"))?;
+        // A light title bar that matches the page (Windows 11; ignored elsewhere).
+        let caption = cref(RAIL);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as _, size_of_val(&caption) as u32);
+        let border = cref(HAIR);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, size_of_val(&border) as u32);
 
-        let font = |px: f32, weight: i32| {
-            let q = if px >= 20.0 { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
-            crate::fonts::ui(sc(px), weight, q)
-        };
-        let normal = FW_NORMAL.0 as i32;
-        let fonts = vec![font(14.5, normal)];
-        let set_font = |h: HWND, f: HFONT| {
-            SendMessageW(h, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
-        };
-
+        let font = crate::fonts::ui(sc(14.0), FW_NORMAL.0 as i32, CLEARTYPE_QUALITY);
         let c = cfg.lock().unwrap().clone();
         let builtin = default_catalog();
         let x0 = SIDEBAR + PAD;
-        let card_w = W - x0 - PAD;
-        let ctl_x = x0 + card_w - 20.0 - CTL_W;
+        let ctl_x = x0 + card_w() - ROW_X - CTL_W;
+        let button_style = WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32);
         let mut ctls = vec![];
         let mut switches = vec![];
+        let mut selects = vec![];
         let mut ids: [Vec<String>; 2] = Default::default();
         let mut voices = vec![];
         for (r, row) in ROWS.iter().enumerate() {
-            let top = row_top(row_index(r));
+            let slot = lay.rows[r];
+            let mid = slot.top + slot.h / 2.0;
             let id = ID_ROW + r;
             let hwnd_c = match row.kind {
                 Kind::Switch => {
-                    let (sw, sh) = (56.0, 32.0);
                     let h = control(
                         hwnd,
                         w!("BUTTON"),
                         row.title,
-                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
-                        [sc(x0 + card_w - 20.0 - sw), sc(top + (ROW_H - sh) / 2.0), sc(sw), sc(sh)],
+                        button_style,
+                        [sc(x0 + card_w() - ROW_X - SWITCH_W), sc(mid - 16.0), sc(SWITCH_W), sc(32.0)],
                         id,
                     );
                     switches.push((h, row.key, switch_get(&c, row.key)));
@@ -640,13 +771,13 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                         w!("EDIT"),
                         if secret { "" } else { &c.user_name },
                         WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | if secret { ES_PASSWORD as u32 } else { 0 }),
-                        [sc(ctl_x + 12.0), sc(top + (ROW_H - 22.0) / 2.0), sc(CTL_W - 24.0), sc(22.0)],
+                        [sc(ctl_x + 12.0), sc(mid - 10.0), sc(CTL_W - 24.0), sc(20.0)],
                         id,
                     );
-                    set_font(h, fonts[F_BODY]);
+                    SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
                     let cue = wide(match (secret, crate::config::saved_key().is_some(), std::env::var("GEMINI_API_KEY").is_ok_and(|k| !k.trim().is_empty())) {
                         (false, _, _) => "Optional",
-                        (true, true, _) => "Saved — paste a new one to replace",
+                        (true, true, _) => "Saved \u{2014} paste a new one to replace",
                         (true, false, true) => "Using GEMINI_API_KEY",
                         (true, false, false) => "Paste your key",
                     });
@@ -654,89 +785,65 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                     h
                 }
                 Kind::Combo => {
-                    let h = control(
-                        hwnd,
-                        w!("COMBOBOX"),
-                        "",
-                        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32),
-                        [sc(ctl_x), sc(top + (ROW_H - 32.0) / 2.0), sc(CTL_W), sc(320.0)],
-                        id,
-                    );
-                    set_font(h, fonts[F_BODY]);
-                    match row.key {
-                        Key::Talk => {
-                            fill_combo(h, &["Press to start and stop".into(), "Hold while talking".into()], usize::from(c.hold_to_talk));
-                        }
+                    let h = control(hwnd, w!("BUTTON"), row.title, button_style, [sc(ctl_x), sc(mid - 18.0), sc(CTL_W), sc(36.0)], id);
+                    let (items, at) = match row.key {
+                        Key::Talk => (vec!["Press to start and stop".to_string(), "Hold while talking".to_string()], usize::from(c.hold_to_talk)),
                         Key::Voice => {
                             voices = VOICES.iter().map(|v| v.to_string()).collect();
                             if !voices.contains(&c.voice) {
                                 voices.insert(0, c.voice.clone());
                             }
                             let at = voices.iter().position(|v| *v == c.voice).unwrap_or(0);
-                            fill_combo(h, &voices, at);
+                            (voices.clone(), at)
                         }
-                        Key::Speed => {
-                            fill_combo(
-                                h,
-                                &crate::motion::Speed::ALL.iter().map(|s| s.label().to_string()).collect::<Vec<_>>(),
-                                crate::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1),
-                            );
-                        }
-                        Key::Live => ids[0] = fill_models(h, &builtin.live, &c.model),
-                        Key::Decision => ids[1] = fill_models(h, &builtin.decision, &c.decision_model),
-                        _ => {}
-                    }
+                        Key::Speed => (
+                            crate::motion::Speed::ALL.iter().map(|s| s.label().to_string()).collect(),
+                            crate::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1),
+                        ),
+                        Key::Live => model_items(&builtin.live, &c.model, &mut ids[0]),
+                        Key::Decision => model_items(&builtin.decision, &c.decision_model, &mut ids[1]),
+                        _ => (vec![], 0),
+                    };
+                    selects.push(Select { hwnd: h, key: row.key, items, at });
                     h
                 }
             };
             ctls.push(Ctl { hwnd: hwnd_c, page: Some(row.page), key: Some(row.key) });
         }
-        // Macros page: one switch + Delete per suggested/enabled macro (first eight; the store caps at 24).
-        let macros = crate::reflex::Macros::open().list();
-        let mut macro_rows = vec![];
+        // Macros page: a switch and Delete per suggested/enabled macro (first eight; the store caps at 24).
         let mut macro_switches = vec![];
         let mut macro_deletes = vec![];
         for (i, m) in macros.iter().take(8).enumerate() {
-            let top = row_top(i);
-            let desc = format!(
-                "{} step{}: {}{}",
-                m.steps.len(),
-                if m.steps.len() == 1 { "" } else { "s" },
-                m.steps.join(" ; "),
-                if m.enabled { "" } else { "  (suggested — off until you enable it)" }
-            );
-            macro_rows.push((format!("\"{}\"", m.phrase), desc, false));
-            let (sw, sh) = (56.0, 32.0);
-            let h = control(
+            let mid = lay.macros[i].top + lay.macros[i].h / 2.0;
+            let sw = control(
                 hwnd,
                 w!("BUTTON"),
                 &m.phrase,
-                WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
-                [sc(x0 + card_w - 20.0 - sw), sc(top + (ROW_H - sh) / 2.0), sc(sw), sc(sh)],
+                button_style,
+                [sc(x0 + card_w() - ROW_X - SWITCH_W), sc(mid - 16.0), sc(SWITCH_W), sc(32.0)],
                 ID_MACRO + i,
             );
-            macro_switches.push((h, m.phrase.clone(), m.enabled));
-            ctls.push(Ctl { hwnd: h, page: Some(5), key: None });
+            macro_switches.push((sw, m.phrase.clone(), m.enabled));
+            ctls.push(Ctl { hwnd: sw, page: Some(5), key: None });
             let del = control(
                 hwnd,
                 w!("BUTTON"),
                 "Delete",
-                WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
-                [sc(x0 + card_w - 20.0 - sw - 12.0 - 84.0), sc(top + (ROW_H - 36.0) / 2.0), sc(84.0), sc(36.0)],
+                button_style,
+                [sc(x0 + card_w() - ROW_X - SWITCH_W - 12.0 - DELETE_W), sc(mid - 17.0), sc(DELETE_W), sc(34.0)],
                 ID_MACRO_DEL + i,
             );
             macro_deletes.push((del, m.phrase.clone()));
             ctls.push(Ctl { hwnd: del, page: Some(5), key: None });
         }
-        let button = |text: &str, x: f32, y: f32, w: f32, id: usize| -> HWND {
-            control(hwnd, w!("BUTTON"), text, WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32), [sc(x), sc(y), sc(w), sc(36.0)], id)
-        };
-        let refresh_y = row_top(3) + 4.0;
-        ctls.push(Ctl { hwnd: button("Refresh from Google", x0 + card_w - 190.0, refresh_y, 190.0, ID_REFRESH), page: Some(2), key: None });
-        let foot_y = H - FOOT + (FOOT - 36.0) / 2.0 - 4.0;
-        ctls.push(Ctl { hwnd: button("Cancel", W - PAD - 112.0 - 12.0 - 100.0, foot_y, 100.0, ID_CANCEL), page: None, key: None });
+        let button =
+            |text: &str, x: f32, y: f32, w: f32, id: usize| -> HWND { control(hwnd, w!("BUTTON"), text, button_style, [sc(x), sc(y), sc(w), sc(36.0)], id) };
+        ctls.push(Ctl { hwnd: button("Refresh from Google", x0 + card_w() - 196.0, lay.extra[2].top, 196.0, ID_REFRESH), page: Some(2), key: None });
+        let foot_y = lay.height - FOOT / 2.0 - 18.0;
+        ctls.push(Ctl { hwnd: button("Cancel", W - PAD - 112.0 - 10.0 - 104.0, foot_y, 104.0, ID_CANCEL), page: None, key: None });
         ctls.push(Ctl { hwnd: button("Save", W - PAD - 112.0, foot_y, 112.0, ID_SAVE), page: None, key: None });
 
+        let logo = ico_png(include_bytes!("../assets/icon.ico"), sc(LOGO) as u32).and_then(d2d::Image::from_png);
         let st = State {
             hwnd,
             cfg,
@@ -744,17 +851,19 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             scale,
             ctls,
             switches,
+            selects,
             macro_rows,
             macro_switches,
             macro_deletes,
             ids,
             voices,
-            fonts,
+            font,
             status: String::new(),
             key_changed: false,
             fetch_rx: None,
-            card_brush: CreateSolidBrush(cref(0xFFFFFF)),
-            field_brush: CreateSolidBrush(cref(WELL)),
+            well_brush: CreateSolidBrush(cref(WELL)),
+            layout: lay,
+            logo,
         };
         STATE.with(|s| *s.borrow_mut() = Some(st));
         with(|st| {
@@ -771,9 +880,9 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
 }
 
 fn repaint(hwnd: HWND) {
-    // SAFETY: invalidates our own window.
+    // SAFETY: invalidates our own window and its children.
     unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
@@ -789,34 +898,24 @@ fn show_page(st: &mut State, page: usize) {
     repaint(st.hwnd);
 }
 
-fn fill_combo(cb: HWND, items: &[String], selected: usize) {
-    // SAFETY: messages to our own combo box; each string lives through its synchronous message.
-    unsafe {
-        SendMessageW(cb, CB_RESETCONTENT, None, None);
-        for it in items {
-            let w = wide(it);
-            SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
-        }
-        SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(selected)), None);
-    }
-}
-
-/// Fills a model dropdown with display names and returns the ids behind them; `current` is kept (added on top if
-/// the catalog lacks it) and selected.
-fn fill_models(cb: HWND, items: &[ModelInfo], current: &str) -> Vec<String> {
+/// Display names for a model dropdown and the ids behind them (written to `ids`); `current` is kept (added on
+/// top if the catalog lacks it) and selected.
+fn model_items(items: &[ModelInfo], current: &str, ids: &mut Vec<String>) -> (Vec<String>, usize) {
     let mut list: Vec<(String, String)> = items.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     if !current.is_empty() && !list.iter().any(|(id, _)| id == current) {
         list.insert(0, (current.to_string(), current.to_string()));
     }
     let at = list.iter().position(|(id, _)| id == current).unwrap_or(0);
-    fill_combo(cb, &list.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), at);
-    list.into_iter().map(|(id, _)| id).collect()
+    *ids = list.iter().map(|(id, _)| id.clone()).collect();
+    (list.into_iter().map(|(_, n)| n).collect(), at)
 }
 
-fn combo_index(cb: HWND) -> Option<usize> {
-    // SAFETY: plain combo-box query.
-    let i = unsafe { SendMessageW(cb, CB_GETCURSEL, None, None) }.0;
-    (i >= 0).then_some(i as usize)
+fn select(st: &State, key: Key) -> Option<&Select> {
+    st.selects.iter().find(|s| s.key == key)
+}
+
+fn combo_index(st: &State, key: Key) -> Option<usize> {
+    select(st, key).map(|s| s.at)
 }
 
 fn ctl(st: &State, key: Key) -> HWND {
@@ -826,9 +925,12 @@ fn ctl(st: &State, key: Key) -> HWND {
 /// Repopulates the model dropdowns from `cat`, keeping whatever is selected.
 fn refill(st: &mut State, cat: &Catalog) {
     for (i, (key, list)) in [(Key::Live, &cat.live), (Key::Decision, &cat.decision)].into_iter().enumerate() {
-        let cb = ctl(st, key);
-        let pick = combo_index(cb).and_then(|j| st.ids[i].get(j).cloned()).unwrap_or_default();
-        st.ids[i] = fill_models(cb, list, &pick);
+        let pick = combo_index(st, key).and_then(|j| st.ids[i].get(j).cloned()).unwrap_or_default();
+        let (items, at) = model_items(list, &pick, &mut st.ids[i]);
+        if let Some(s) = st.selects.iter_mut().find(|s| s.key == key) {
+            s.items = items;
+            s.at = at;
+        }
     }
 }
 
@@ -836,7 +938,7 @@ fn start_fetch(st: &mut State) {
     let key = match api_key() {
         Ok(k) => k,
         Err(_) => {
-            st.status = "No GEMINI_API_KEY set. Showing the built-in free models.".into();
+            st.status = "No Gemini API key yet. Showing the built-in free models.".into();
             return;
         }
     };
@@ -844,7 +946,7 @@ fn start_fetch(st: &mut State) {
         Ok(handle) => {
             let (tx, rx) = std::sync::mpsc::channel();
             st.fetch_rx = Some(rx);
-            st.status = "Checking Google for every Gemini model your key can use…".into();
+            st.status = "Checking Google for every Gemini model your key can use\u{2026}".into();
             handle.spawn(async move {
                 let _ = tx.send(fetch_catalog(&key).await);
             });
@@ -867,19 +969,18 @@ fn save(st: &mut State) -> Result<(), String> {
         st.key_changed = true;
     }
     let mut c = st.cfg.lock().unwrap();
-    let mut buf = [0u16; 256];
     // SAFETY: reads our own edit control into a local buffer.
     let n = unsafe { GetWindowTextW(ctl(st, Key::Name), &mut buf) };
     c.user_name = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
-    c.hold_to_talk = combo_index(ctl(st, Key::Talk)) == Some(1);
-    if let Some(i) = combo_index(ctl(st, Key::Speed)) {
+    c.hold_to_talk = combo_index(st, Key::Talk) == Some(1);
+    if let Some(i) = combo_index(st, Key::Speed) {
         c.speed = crate::motion::Speed::ALL[i.min(2)];
     }
-    if let Some(v) = combo_index(ctl(st, Key::Voice)).and_then(|i| st.voices.get(i)) {
+    if let Some(v) = combo_index(st, Key::Voice).and_then(|i| st.voices.get(i)) {
         c.voice = v.clone();
     }
     for (i, key) in [Key::Live, Key::Decision].into_iter().enumerate() {
-        if let Some(id) = combo_index(ctl(st, key)).and_then(|j| st.ids[i].get(j)).cloned() {
+        if let Some(id) = combo_index(st, key).and_then(|j| st.ids[i].get(j)).cloned() {
             match key {
                 Key::Live => c.model = id,
                 _ => c.decision_model = id,
@@ -903,6 +1004,37 @@ fn save(st: &mut State) -> Result<(), String> {
     crate::pointer::set_speed(c.speed);
     crate::desktop::set_background(c.background_input);
     c.save()
+}
+
+/// Opens a dropdown's menu under it and keeps the choice. The menu runs its own message loop, so no state is
+/// borrowed while it is open.
+fn open_select(hwnd: HWND, button: HWND) {
+    let Some((items, at)) = with(|st| st.selects.iter().find(|s| s.hwnd == button).map(|s| (s.items.clone(), s.at))).flatten() else { return };
+    // SAFETY: a popup menu owned by our window, destroyed before returning.
+    let picked = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, item) in items.iter().enumerate() {
+            let text = wide(item);
+            let flags = if i == at { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(text.as_ptr()));
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(button, &mut r);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + 4, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+    if picked > 0 {
+        with(|st| {
+            if let Some(s) = st.selects.iter_mut().find(|s| s.hwnd == button) {
+                s.at = picked - 1;
+            }
+        });
+        // SAFETY: redraws our own control.
+        unsafe {
+            let _ = InvalidateRect(Some(button), None, false);
+        }
+    }
 }
 
 fn command(hwnd: HWND, id: usize) {
@@ -956,7 +1088,7 @@ fn command(hwnd: HWND, id: usize) {
                 let i = id - ID_MACRO_DEL;
                 if let Some(row) = st.macro_rows.get_mut(i) {
                     row.2 = true;
-                    row.1 = "Deleted — press Save to confirm.".into();
+                    row.1 = "Deleted \u{2014} press Save to confirm.".into();
                 }
                 for h in [st.macro_switches.get(i).map(|s| s.0), st.macro_deletes.get(i).map(|s| s.0)].into_iter().flatten() {
                     // SAFETY: hides our own controls.
@@ -968,8 +1100,13 @@ fn command(hwnd: HWND, id: usize) {
             });
         }
         _ => {
+            let child = ctl_by_id(hwnd, id);
+            if with(|st| st.selects.iter().any(|s| s.hwnd == child)).unwrap_or(false) {
+                open_select(hwnd, child);
+                return;
+            }
             with(|st| {
-                if let Some(sw) = st.switches.iter_mut().find(|s| s.0 == ctl_by_id(st.hwnd, id)) {
+                if let Some(sw) = st.switches.iter_mut().find(|s| s.0 == child) {
                     sw.2 = !sw.2;
                     // SAFETY: redraws our own switch.
                     unsafe {
@@ -997,23 +1134,38 @@ fn label(c: &Canvas, s: &str, px: f32, bold: bool, hex: u32, at: (f32, f32), max
     })
 }
 
-/// One line of text vertically centred on `cy`.
+/// One line of text vertically centred on `cy`, cut with "…" if it is too long.
 #[allow(clippy::too_many_arguments)]
 fn label_mid(c: &Canvas, s: &str, px: f32, bold: bool, hex: u32, x: f32, cy: f32, max_w: f32) {
     let weight = if bold { d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD } else { d2d::DWRITE_FONT_WEIGHT_REGULAR };
-    if let Some(t) = d2d::text(s, px, weight, max_w) {
+    if let Some(t) = d2d::line(s, px, weight, max_w) {
         c.text(&t, (x, cy - t.h / 2.0), t.units(), hex, 1.0);
+    }
+}
+
+/// An icon glyph centred on `at`.
+fn glyph(c: &Canvas, g: char, px: f32, hex: u32, at: (f32, f32)) {
+    if let Some(t) = d2d::icon(g, px) {
+        c.text(&t, (at.0 - t.w / 2.0, at.1 - t.h / 2.0), t.units(), hex, 1.0);
     }
 }
 
 /// A white card with a hairline and a soft shadow; `dark` for the always-on safety card.
 fn card(c: &Canvas, rect: (f32, f32, f32, f32), s: f32, dark: bool) {
-    let r = 14.0 * s;
-    c.fill_round_rect((rect.0, rect.1 + 1.5 * s, rect.2, rect.3), r, 0x000000, 0.05);
+    let r = 12.0 * s;
+    c.fill_round_rect((rect.0, rect.1 + 1.0 * s, rect.2, rect.3 + 1.0 * s), r, 0x000000, 0.035);
     c.fill_round_rect(rect, r, if dark { DOT } else { 0xFFFFFF }, 1.0);
     if !dark {
         c.stroke_round_rect((rect.0 + 0.5, rect.1 + 0.5, rect.2 - 1.0, rect.3 - 1.0), r, 1.0, HAIR, 1.0);
     }
+}
+
+/// A row's title and description, top-aligned in its slot.
+fn row_text(c: &Canvas, title: &str, desc: &str, slot: Slot, ctl_w: f32, s: f32) {
+    let x = (SIDEBAR + PAD + ROW_X) * s;
+    let room = text_room(ctl_w) * s;
+    let h = label(c, title, TITLE_PX * s, true, DOT, (x, (slot.top + ROW_PAD) * s), room);
+    label(c, desc, DESC_PX * s, false, QUIET, (x, (slot.top + ROW_PAD) * s + h + 3.0 * s), room);
 }
 
 fn paint(st: &State, dc: HDC) {
@@ -1026,97 +1178,110 @@ fn paint(st: &State, dc: HDC) {
     let s = st.scale;
     let p = |v: f32| v * s;
     let (w, h) = (rc.right as f32, rc.bottom as f32);
+    let l = &st.layout;
     let x0 = SIDEBAR + PAD;
-    let card_w = W - x0 - PAD;
-    let rows: Vec<(usize, &Row)> = ROWS.iter().filter(|r| r.page == st.page).enumerate().collect();
+    let cw = card_w();
     surface.draw((0, 0, rc.right, rc.bottom), |c| {
         c.fill_round_rect((0.0, 0.0, w, h), 0.0, PAGE, 1.0);
-        // Side rail: brand (Ottoman's own dot), then the pages; the open one sits on a white pill.
+        // Side rail: logo and name, then the pages with icons; the open one sits on a white pill.
         c.fill_round_rect((0.0, 0.0, p(SIDEBAR), h), 0.0, RAIL, 1.0);
-        c.fill_round_rect((p(SIDEBAR - 1.0), 0.0, p(1.0), h), 0.0, HAIR, 1.0);
-        c.fill_circle((p(38.0), p(48.0)), p(11.0), 0xFFFFFF, 1.0);
-        c.fill_circle((p(38.0), p(48.0)), p(8.5), DOT, 1.0);
-        label_mid(c, "Ottoman", p(19.0), true, DOT, p(60.0), p(40.0), p(150.0));
-        label_mid(c, "Settings", p(13.0), false, QUIET, p(60.0), p(60.0), p(150.0));
+        c.fill_round_rect((p(SIDEBAR) - 1.0, 0.0, 1.0, h), 0.0, HAIR, 1.0);
+        if let Some(img) = &st.logo {
+            c.image(img, (p(24.0), p(26.0), p(LOGO), p(LOGO)));
+        }
+        label_mid(c, "Ottoman", p(18.0), true, DOT, p(24.0 + LOGO + 12.0), p(26.0 + LOGO / 2.0 - 9.0), p(140.0));
+        label_mid(c, "Settings", p(12.5), false, QUIET, p(24.0 + LOGO + 12.0), p(26.0 + LOGO / 2.0 + 10.0), p(140.0));
         for (i, (name, _)) in PAGES.iter().enumerate() {
-            let y = NAV_TOP + i as f32 * (NAV_H + 4.0);
+            let y = NAV_TOP + i as f32 * (NAV_H + NAV_GAP);
             let on = i == st.page;
             if on {
-                card(c, (p(14.0), p(y), p(SIDEBAR - 28.0), p(NAV_H)), s * 0.8, false);
+                card(c, (p(14.0), p(y), p(SIDEBAR - 28.0), p(NAV_H)), s * 0.75, false);
             }
-            label_mid(c, name, p(14.5), on, if on { DOT } else { QUIET }, p(30.0), p(y + NAV_H / 2.0), p(SIDEBAR - 44.0));
+            let ink = if on { DOT } else { QUIET };
+            glyph(c, NAV_ICONS[i], p(15.0), ink, (p(36.0), p(y + NAV_H / 2.0)));
+            label_mid(c, name, p(14.0), on, ink, p(56.0), p(y + NAV_H / 2.0), p(SIDEBAR - 72.0));
         }
-        label_mid(c, concat!("Version ", env!("CARGO_PKG_VERSION")), p(12.5), false, QUIET, p(30.0), p(H - 30.0), p(SIDEBAR - 40.0));
+        label_mid(c, concat!("Version ", env!("CARGO_PKG_VERSION")), p(12.0), false, QUIET, p(24.0), h - p(30.0), p(SIDEBAR - 40.0));
 
         let (name, desc) = PAGES[st.page];
-        label_mid(c, name, p(25.0), true, DOT, p(x0), p(48.0), p(card_w));
-        label(c, desc, p(14.0), false, QUIET, (p(x0), p(70.0)), p(card_w));
+        label(c, name, p(24.0), true, DOT, (p(x0), p(34.0)), p(cw));
+        label(c, desc, p(13.5), false, QUIET, (p(x0), p(70.0)), p(cw));
 
+        // One card holds the page's settings, rows divided by hairlines.
+        let rows: Vec<(usize, &Row)> = ROWS.iter().enumerate().filter(|(_, r)| r.page == st.page).collect();
+        let group = |c: &Canvas, slots: &[Slot]| {
+            if let (Some(first), Some(last)) = (slots.first(), slots.last()) {
+                card(c, (p(x0), p(first.top), p(cw), p(last.bottom() - first.top)), s, false);
+                for sl in &slots[1..] {
+                    c.fill_round_rect((p(x0 + ROW_X), p(sl.top), p(cw - 2.0 * ROW_X), 1.0), 0.0, HAIR, 1.0);
+                }
+            }
+        };
+        group(c, &rows.iter().map(|(i, _)| l.rows[*i]).collect::<Vec<_>>());
         for (i, row) in &rows {
-            let top = row_top(*i);
-            card(c, (p(x0), p(top), p(card_w), p(ROW_H)), s, false);
-            let right = card_w - 40.0 - if row.kind == Kind::Switch { 56.0 } else { CTL_W } - 20.0;
-            label(c, row.title, p(15.0), true, DOT, (p(x0 + 20.0), p(top + 13.0)), p(right));
-            label(c, row.desc, p(12.5), false, QUIET, (p(x0 + 20.0), p(top + 34.0)), p(right));
+            let slot = l.rows[*i];
+            row_text(c, row.title, row.desc, slot, ctl_width(row.kind), s);
             if row.kind == Kind::Edit {
                 // The text box sits in a rounded well; the native edit inside it is borderless.
-                let well = (p(x0 + card_w - 20.0 - CTL_W), p(top + (ROW_H - 36.0) / 2.0), p(CTL_W), p(36.0));
-                c.fill_round_rect(well, p(10.0), WELL, 1.0);
-                c.stroke_round_rect((well.0 + 0.5, well.1 + 0.5, well.2 - 1.0, well.3 - 1.0), p(10.0), 1.0, HAIR, 1.0);
+                well(c, (p(x0 + cw - ROW_X - CTL_W), p(slot.top + slot.h / 2.0 - 18.0), p(CTL_W), p(36.0)), s);
             }
         }
-        if st.page == 5 {
-            if st.macro_rows.is_empty() {
-                label(
-                    c,
-                    "No macros yet. When you ask for the same reversible thing three times, Ottoman suggests it here — nothing runs instantly until you turn it on.",
-                    p(14.0),
-                    false,
-                    QUIET,
-                    (p(x0), p(ROWS_TOP)),
-                    p(card_w),
-                );
-            }
-            for (i, (title, desc, _)) in st.macro_rows.iter().enumerate() {
-                let top = row_top(i);
-                card(c, (p(x0), p(top), p(card_w), p(ROW_H)), s, false);
-                let right = card_w - 40.0 - 56.0 - 12.0 - 84.0 - 20.0;
-                label(c, title, p(15.0), true, DOT, (p(x0 + 20.0), p(top + 13.0)), p(right));
-                label(c, desc, p(12.5), false, QUIET, (p(x0 + 20.0), p(top + 34.0)), p(right));
-            }
-        }
-        if st.page == 4 {
-            let top = row_top(rows.len());
-            card(c, (p(x0), p(top), p(card_w), p(96.0)), s, true);
-            label(c, "Always on", p(15.0), true, 0xFFFFFF, (p(x0 + 20.0), p(top + 14.0)), p(card_w - 40.0));
-            label(c, ALWAYS_ON, p(12.5), false, 0xD1D5DB, (p(x0 + 20.0), p(top + 38.0)), p(card_w - 40.0));
-        }
-        if st.page == 0 {
-            // Shortcuts: the keys that run Ottoman, as key chips.
-            let top = row_top(5);
-            card(c, (p(x0), p(top), p(card_w), p(118.0)), s, false);
-            label(c, "Shortcuts", p(15.0), true, DOT, (p(x0 + 20.0), p(top + 13.0)), p(card_w - 40.0));
-            for (i, (keys, what)) in
-                [("Ctrl+Shift+Space", "Start or stop talking"), ("Ctrl+Shift+T", "Type instead of talk (same conversation)"), ("Esc  Esc", "Stop everything, right now")]
-                    .iter()
-                    .enumerate()
-            {
-                let cy = top + 53.0 + i as f32 * 24.0;
-                if let Some(t) = d2d::text(keys, p(12.0), d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, p(170.0)) {
-                    c.fill_round_rect((p(x0 + 20.0), p(cy - 10.0), t.w + p(14.0), p(20.0)), p(6.0), WELL, 1.0);
-                    c.stroke_round_rect((p(x0 + 20.0) + 0.5, p(cy - 10.0) + 0.5, t.w + p(14.0) - 1.0, p(20.0) - 1.0), p(6.0), 1.0, HAIR, 1.0);
-                    c.text(&t, (p(x0 + 27.0), p(cy) - t.h / 2.0), t.units(), DOT, 1.0);
+        let extra = l.extra[st.page];
+        match st.page {
+            0 => {
+                // Shortcuts: the keys that run Ottoman, as key chips.
+                card(c, (p(x0), p(extra.top), p(cw), p(extra.h)), s, false);
+                label(c, "Shortcuts", p(TITLE_PX), true, DOT, (p(x0 + ROW_X), p(extra.top + ROW_PAD)), p(cw));
+                for (i, (keys, what)) in SHORTCUTS.iter().enumerate() {
+                    let cy = extra.top + 56.0 + i as f32 * 26.0;
+                    let mut x = x0 + ROW_X;
+                    for key in keys.split('+') {
+                        if let Some(t) = d2d::text(key, p(12.0), d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, p(120.0)) {
+                            let chip = (p(x), p(cy - 11.0), t.w + p(14.0), p(22.0));
+                            c.fill_round_rect(chip, p(6.0), WELL, 1.0);
+                            c.stroke_round_rect((chip.0 + 0.5, chip.1 + 0.5, chip.2 - 1.0, chip.3 - 1.0), p(6.0), 1.0, HAIR, 1.0);
+                            c.text(&t, (p(x + 7.0), p(cy) - t.h / 2.0), t.units(), DOT, 1.0);
+                            x += (t.w / s) + 14.0 + 6.0;
+                        }
+                    }
+                    label_mid(c, what, p(DESC_PX + 0.5), false, QUIET, p(x0 + 230.0), p(cy), p(cw - 250.0));
                 }
-                label_mid(c, what, p(12.5), false, QUIET, p(x0 + 196.0), p(cy), p(card_w - 216.0));
             }
+            4 => {
+                card(c, (p(x0), p(extra.top), p(cw), p(extra.h)), s, true);
+                glyph(c, '\u{EA18}', p(15.0), 0xFFFFFF, (p(x0 + ROW_X + 8.0), p(extra.top + ROW_PAD + 10.0)));
+                label(c, "Always on", p(TITLE_PX), true, 0xFFFFFF, (p(x0 + ROW_X + 24.0), p(extra.top + ROW_PAD)), p(cw));
+                label(c, ALWAYS_ON, p(DESC_PX), false, 0xD1D5DB, (p(x0 + ROW_X), p(extra.top + ROW_PAD + 24.0)), p(cw - 2.0 * ROW_X));
+            }
+            5 => {
+                if st.macro_rows.is_empty() {
+                    card(c, (p(x0), p(extra.top), p(cw), p(extra.h)), s, false);
+                    glyph(c, '\u{E945}', p(15.0), DOT, (p(x0 + ROW_X + 8.0), p(extra.top + ROW_PAD + 10.0)));
+                    label(c, "No macros yet", p(TITLE_PX), true, DOT, (p(x0 + ROW_X + 24.0), p(extra.top + ROW_PAD)), p(cw));
+                    label(c, NO_MACROS, p(DESC_PX), false, QUIET, (p(x0 + ROW_X), p(extra.top + ROW_PAD + 24.0)), p(cw - 2.0 * ROW_X));
+                }
+                group(c, &l.macros);
+                for (i, (title, desc, _)) in st.macro_rows.iter().enumerate() {
+                    row_text(c, title, desc, l.macros[i], SWITCH_W + 12.0 + DELETE_W, s);
+                }
+            }
+            _ => {}
         }
-        c.fill_round_rect((p(x0), p(H - FOOT), p(card_w), p(1.0)), 0.0, HAIR, 1.0);
-        label_mid(c, &st.status, p(12.5), false, QUIET, p(x0), p(H - FOOT / 2.0 - 4.0), p(card_w - 250.0));
+        // Footer: hairline, status, and the Cancel/Save buttons (child controls).
+        let foot = l.height - FOOT;
+        c.fill_round_rect((p(x0), p(foot), p(cw), 1.0), 0.0, HAIR, 1.0);
+        label_mid(c, &st.status, p(12.5), false, QUIET, p(x0), p(foot + FOOT / 2.0), p(cw - 260.0));
     });
     surface.blit(dc, (0, 0));
 }
 
-/// Owner-drawn switches and buttons.
+/// A rounded input well (text boxes and dropdowns).
+fn well(c: &Canvas, rect: (f32, f32, f32, f32), s: f32) {
+    c.fill_round_rect(rect, 9.0 * s, WELL, 1.0);
+    c.stroke_round_rect((rect.0 + 0.5, rect.1 + 0.5, rect.2 - 1.0, rect.3 - 1.0), 9.0 * s, 1.0, HAIR, 1.0);
+}
+
+/// Owner-drawn switches, dropdowns and buttons.
 fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
     let r = di.rcItem;
     let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -1127,40 +1292,50 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
     let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
     let id = di.CtlID as usize;
     let switch_on = st.switches.iter().find(|x| x.0 == di.hwndItem).map(|x| x.2).or_else(|| st.macro_switches.iter().find(|x| x.0 == di.hwndItem).map(|x| x.2));
+    let select = st.selects.iter().find(|x| x.hwnd == di.hwndItem);
     let danger = (ID_MACRO_DEL..ID_MACRO_DEL + 8).contains(&id);
-    // Switches and Delete sit on white cards; footer/refresh buttons on the page.
-    let bg = if switch_on.is_some() || danger { 0xFFFFFF } else { PAGE };
+    // Everything on a card sits on white; footer/refresh buttons sit on the page.
+    let on_card = switch_on.is_some() || select.is_some() || danger;
     surface.draw((0, 0, w, h), |c| {
-        c.fill_round_rect((0.0, 0.0, wf, hf), 0.0, bg, 1.0);
-        if let Some(on) = switch_on {
-            let (tw, th) = (44.0 * s, 24.0 * s);
-            let (tx, ty) = ((wf - tw) / 2.0, (hf - th) / 2.0);
+        c.fill_round_rect((0.0, 0.0, wf, hf), 0.0, if on_card { 0xFFFFFF } else { PAGE }, 1.0);
+        let ring = |c: &Canvas, rect: (f32, f32, f32, f32), r: f32| {
             if focus {
-                c.stroke_round_rect((tx - 2.5 * s, ty - 2.5 * s, tw + 5.0 * s, th + 5.0 * s), th / 2.0 + 2.5 * s, 1.5 * s, DOT, 0.35);
+                c.stroke_round_rect(rect, r, 1.5 * s, DOT, 0.5);
             }
-            c.fill_round_rect((tx, ty, tw, th), th / 2.0, if on { DOT } else { 0xD1D5DB }, 1.0);
+        };
+        if let Some(on) = switch_on {
+            let (tw, th) = (40.0 * s, 22.0 * s);
+            let (tx, ty) = ((wf - tw) / 2.0, (hf - th) / 2.0);
+            ring(c, (tx - 2.5 * s, ty - 2.5 * s, tw + 5.0 * s, th + 5.0 * s), th / 2.0 + 2.5 * s);
+            c.fill_round_rect((tx, ty, tw, th), th / 2.0, if on { DOT } else { 0xD4D4DA }, 1.0);
             let kx = if on { tx + tw - th / 2.0 } else { tx + th / 2.0 };
-            c.fill_circle((kx, ty + th / 2.0 + 0.8 * s), 9.5 * s, 0x000000, 0.12);
-            c.fill_circle((kx, ty + th / 2.0), 9.0 * s, 0xFFFFFF, 1.0);
+            c.fill_circle((kx, ty + th / 2.0 + 0.6 * s), 8.5 * s, 0x000000, 0.12);
+            c.fill_circle((kx, ty + th / 2.0), 8.0 * s, 0xFFFFFF, 1.0);
             return;
         }
-        let primary = id == ID_SAVE;
-        let (label, fill, ink) = match id {
-            ID_SAVE => ("Save", if pressed { 0x333333 } else { DOT }, 0xFFFFFF),
-            _ if danger => ("Delete", if pressed { 0xFECACA } else { 0xFEE2E2 }, 0xB91C1C),
-            ID_CANCEL => ("Cancel", if pressed { 0xD1D5DB } else { 0xE5E7EB }, DOT),
-            _ => ("Refresh from Google", if pressed { 0xD1D5DB } else { 0xE5E7EB }, DOT),
+        if let Some(sel) = select {
+            let rect = (1.0, 1.0, wf - 2.0, hf - 2.0);
+            well(c, rect, s);
+            ring(c, rect, 9.0 * s);
+            let text = sel.items.get(sel.at).map_or("", |t| t.as_str());
+            label_mid(c, text, 13.5 * s, false, DOT, 12.0 * s, hf / 2.0, wf - 44.0 * s);
+            glyph(c, '\u{E70D}', 10.0 * s, QUIET, (wf - 18.0 * s, hf / 2.0));
+            return;
+        }
+        let (text, fill, ink, line) = match id {
+            ID_SAVE => ("Save", if pressed { 0x333333 } else { DOT }, 0xFFFFFF, None),
+            _ if danger => ("Delete", if pressed { 0xFEE2E2 } else { 0xFFFFFF }, 0xB91C1C, Some(0xF3C4C4)),
+            ID_CANCEL => ("Cancel", if pressed { WELL } else { 0xFFFFFF }, DOT, Some(HAIR)),
+            _ => ("Refresh from Google", if pressed { WELL } else { 0xFFFFFF }, DOT, Some(HAIR)),
         };
-        let inset = 2.0 * s;
-        let (bw, bh) = (wf - 2.0 * inset, hf - 2.0 * inset);
-        if focus {
-            c.stroke_round_rect((1.0, 1.0, wf - 2.0, hf - 2.0), hf / 2.0, 1.5 * s, DOT, 0.35);
+        let rect = (1.0, 1.0, wf - 2.0, hf - 2.0);
+        let r = 9.0 * s;
+        c.fill_round_rect(rect, r, fill, 1.0);
+        if let Some(line) = line {
+            c.stroke_round_rect((rect.0 + 0.5, rect.1 + 0.5, rect.2 - 1.0, rect.3 - 1.0), r, 1.0, line, 1.0);
         }
-        if primary {
-            c.fill_round_rect((inset, inset + 1.5 * s, bw, bh), bh / 2.0, 0x000000, 0.12);
-        }
-        c.fill_round_rect((inset, inset, bw, bh), bh / 2.0, fill, 1.0);
-        if let Some(t) = d2d::text(label, 14.5 * s, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, wf) {
+        ring(c, (rect.0 + 0.75, rect.1 + 0.75, rect.2 - 1.5, rect.3 - 1.5), r);
+        if let Some(t) = d2d::text(text, 13.5 * s, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, wf) {
             c.text(&t, ((wf - t.w) / 2.0, (hf - t.h) / 2.0), t.units(), ink, 1.0);
         }
     });
@@ -1173,8 +1348,8 @@ fn nav_hit(st: &State, x: i32, y: i32) -> Option<usize> {
     if !(14.0..SIDEBAR - 14.0).contains(&x) || y < NAV_TOP {
         return None;
     }
-    let i = ((y - NAV_TOP) / (NAV_H + 4.0)) as usize;
-    (i < PAGES.len() && (y - NAV_TOP) - i as f32 * (NAV_H + 4.0) <= NAV_H).then_some(i)
+    let i = ((y - NAV_TOP) / (NAV_H + NAV_GAP)) as usize;
+    (i < PAGES.len() && (y - NAV_TOP) - i as f32 * (NAV_H + NAV_GAP) <= NAV_H).then_some(i)
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1234,15 +1409,14 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             // SAFETY: default handling.
             unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as *mut _);
-            let edit = msg == WM_CTLCOLOREDIT;
-            // SAFETY: colours an edit or list in our own window.
+            // SAFETY: colours an edit in our own window.
             unsafe {
                 SetTextColor(dc, cref(DOT));
-                windows::Win32::Graphics::Gdi::SetBkColor(dc, cref(if edit { WELL } else { 0xFFFFFF }));
+                windows::Win32::Graphics::Gdi::SetBkColor(dc, cref(WELL));
             }
-            LRESULT(with(|st| if edit { st.field_brush.0 as isize } else { st.card_brush.0 as isize }).unwrap_or(0))
+            LRESULT(with(|st| st.well_brush.0 as isize).unwrap_or(0))
         }
         WM_CLOSE => {
             // SAFETY: closes our own window.
@@ -1256,13 +1430,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if let Ok(mut b) = s.try_borrow_mut()
                     && let Some(st) = b.take()
                 {
-                    // SAFETY: frees the fonts and brush created in `build`.
+                    // SAFETY: frees the font and brush created in `build`.
                     unsafe {
-                        for f in st.fonts {
-                            let _ = DeleteObject(f.into());
-                        }
-                        let _ = DeleteObject(st.card_brush.into());
-                        let _ = DeleteObject(st.field_brush.into());
+                        let _ = DeleteObject(st.font.into());
+                        let _ = DeleteObject(st.well_brush.into());
                     }
                 }
             });
@@ -1309,5 +1480,39 @@ mod tests {
         assert_eq!(c.decision.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-decision-2"]);
         assert!(parse_catalog(&json!({ "models": [] })).is_empty());
         assert!(parse_catalog(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn rows_are_tall_enough_for_their_text_and_the_window_fits_every_page() {
+        let l = layout(&[("\u{201c}scroll down twice\u{201d}".into(), "2 steps: scroll down ; scroll down".into(), false)], 1.0);
+        for (i, row) in ROWS.iter().enumerate() {
+            let room = text_room(ctl_width(row.kind));
+            let need = 2.0 * ROW_PAD + measure(row.title, TITLE_PX, true, room, 1.0) + 3.0 + measure(row.desc, DESC_PX, false, room, 1.0);
+            assert!(l.rows[i].h + 0.5 >= need, "{} needs {need}, has {}", row.title, l.rows[i].h);
+            assert!(l.rows[i].h >= ROW_MIN);
+            // Rows on a page stack without gaps or overlaps, under the header.
+            match ROWS[..i].iter().rposition(|r| r.page == row.page) {
+                Some(j) => assert_eq!(l.rows[i].top, l.rows[j].bottom(), "{}", row.title),
+                None => assert_eq!(l.rows[i].top, HEAD_H),
+            }
+        }
+        let gemini = ROWS.iter().position(|r| r.key == Key::Gemini).unwrap();
+        assert!(l.rows[gemini].h > ROW_MIN, "the API key's two-line note gets room");
+        for (page, extra) in l.extra.iter().enumerate() {
+            let rows_end = ROWS.iter().zip(&l.rows).filter(|(r, _)| r.page == page).map(|(_, s)| s.bottom()).fold(0.0, f32::max);
+            assert!(extra.top >= rows_end, "page {page}: extra block below the rows");
+            assert!(extra.bottom() + FOOT <= l.height, "page {page} fits above the footer");
+        }
+        assert_eq!(l.macros.len(), 1);
+    }
+
+    #[test]
+    fn picks_the_logo_size_nearest_the_need() {
+        let ico = include_bytes!("../assets/icon.ico");
+        let size = |want| d2d::Image::from_png(ico_png(ico, want).unwrap()).map(|i| i.w);
+        assert_eq!(size(36), Some(48));
+        assert_eq!(size(48), Some(48));
+        assert_eq!(size(1000), Some(256), "largest when none is big enough");
+        assert!(ico_png(b"not an icon", 32).is_none());
     }
 }

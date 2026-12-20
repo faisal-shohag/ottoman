@@ -95,17 +95,89 @@ pub fn text(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Opti
     DWRITE.with(|dw| {
         let (dw, fonts) = dw.as_ref()?;
         let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
+        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false)
+    })
+}
+
+/// Like [`text`] but on one line, cut with "…" when wider than `max_w`.
+pub fn line(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
+    DWRITE.with(|dw| {
+        let (dw, fonts) = dw.as_ref()?;
+        let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
+        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, true)
+    })
+}
+
+/// One glyph from the system icon font (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
+pub fn icon(glyph: char, px: f32) -> Option<Text> {
+    DWRITE.with(|dw| {
+        let (dw, _) = dw.as_ref()?;
+        let mut system = None;
+        // SAFETY: DirectWrite queries on our own factory.
+        let fluent = unsafe {
+            dw.GetSystemFontCollection(&mut system, false).ok()?;
+            let (mut index, mut exists) = (0, windows::core::BOOL::default());
+            system?.FindFamilyName(w!("Segoe Fluent Icons"), &mut index, &mut exists).ok()?;
+            exists.as_bool()
+        };
+        let family = if fluent { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+        layout(dw, &glyph.to_string(), family, None, px, DWRITE_FONT_WEIGHT_REGULAR, px * 2.0, true)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout(
+    dw: &IDWriteFactory,
+    text: &str,
+    family: windows::core::PCWSTR,
+    fonts: Option<&IDWriteFontCollection>,
+    px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    max_w: f32,
+    one_line: bool,
+) -> Option<Text> {
+    {
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: DirectWrite calls on our own factory and layout.
         unsafe {
-            let format = dw.CreateTextFormat(family, fonts.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us")).ok()?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            let format = dw.CreateTextFormat(family, fonts, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us")).ok()?;
+            if one_line {
+                use windows::Win32::Graphics::DirectWrite::{DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP};
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+                let sign = dw.CreateEllipsisTrimmingSign(&format).ok()?;
+                format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &sign).ok()?;
+            } else {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            }
             let layout = dw.CreateTextLayout(&wide, &format, max_w.max(1.0), 10_000.0).ok()?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m).ok()?;
             Some(Text { layout, w: m.widthIncludingTrailingWhitespace.min(max_w).ceil(), h: m.height.ceil(), len: wide.len() as u32 })
         }
-    })
+    }
+}
+
+/// A decoded picture, premultiplied BGRA, ready to draw with [`Canvas::image`].
+pub struct Image {
+    bgra: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Image {
+    pub fn from_png(bytes: &[u8]) -> Option<Image> {
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let bgra = img
+            .pixels()
+            .flat_map(|p| {
+                let a = p[3] as u32;
+                let m = |c: u8| (c as u32 * a / 255) as u8;
+                [m(p[2]), m(p[1]), m(p[0]), p[3]]
+            })
+            .collect();
+        Some(Image { bgra, w, h })
+    }
 }
 
 impl Text {
@@ -308,6 +380,28 @@ impl Canvas<'_> {
         if let Some(br) = self.brush(hex, alpha) {
             // SAFETY: as above.
             unsafe { self.target().DrawLine(v(a), v(b), &br, width, self.round) };
+        }
+    }
+
+    /// Draws `img` scaled into `rect` (left, top, width, height).
+    pub fn image(&self, img: &Image, rect: (f32, f32, f32, f32)) {
+        let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        // SAFETY: the bitmap copies our pixels; drawing between BeginDraw/EndDraw.
+        unsafe {
+            let Ok(bitmap) = self.target().CreateBitmap(
+                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: img.w, height: img.h },
+                Some(img.bgra.as_ptr().cast()),
+                img.w * 4,
+                &props,
+            ) else {
+                return;
+            };
+            let dest = D2D_RECT_F { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 };
+            self.target().DrawBitmap(&bitmap, Some(&dest), 1.0, windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
     }
 
