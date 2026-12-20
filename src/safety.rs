@@ -36,6 +36,55 @@ pub fn is_risky(label: &str) -> bool {
     RISKY.is_match(label)
 }
 
+/// How an action *feels* to the user, for presentation only — tiers never change whether a gate asks.
+/// Reversible work is silent with light narration (and undo where the app offers it); consequential but
+/// recoverable work acts and shows a result note; irreversible work gets a brief anchored review card at
+/// the target. Hard blocks (passwords, terminals, admin windows) sit outside tiers entirely.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tier {
+    Reversible,
+    Consequential,
+    #[default]
+    Irreversible,
+}
+
+impl Tier {
+    pub fn of_category(c: RiskCategory) -> Tier {
+        match c {
+            RiskCategory::Automatic => Tier::Reversible,
+            RiskCategory::ContextDependent => Tier::Consequential,
+            RiskCategory::ExplicitApproval => Tier::Irreversible,
+        }
+    }
+
+    /// Tier for a gated action described in words: external/permanent words are irreversible, the rest
+    /// consequential. Presentation only; the ask itself already happened by gate rules.
+    pub fn of_action(action: &str) -> Tier {
+        let ctx = ActionContext { action: action.into(), editor: false, sensitive: false, permanent: false, external: false, target_clear: true };
+        match classify(&ctx) {
+            RiskCategory::ExplicitApproval => Tier::Irreversible,
+            _ => Tier::Consequential,
+        }
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Tier::Irreversible => "Needs your OK",
+            Tier::Consequential => "Check before I continue",
+            Tier::Reversible => "Done",
+        }
+    }
+}
+
+/// One approval prompt as the UI shows it: summary, tier, and where on screen the action will land
+/// (the anchored card sits there; None falls back to the pointer's target).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalPrompt {
+    pub summary: String,
+    pub tier: Tier,
+    pub anchor: Option<(i32, i32)>,
+}
+
 pub fn is_risky_in_app(label: &str) -> bool {
     is_risky(label) || APP_RISKY.is_match(label)
 }
@@ -204,11 +253,12 @@ impl Approvals {
 
     /// Asks the user; true only on an explicit yes. A newer request declines an older one.
     pub async fn request(&self, summary: &str) -> bool {
-        self.ask(summary, None).await
+        self.ask(summary, None, Tier::of_action(summary), None).await
     }
 
-    /// Asks the user and records a direct yes under `fp` for the brief `confirm_action` retry reuse.
-    async fn ask(&self, summary: &str, fp: Option<Fingerprint>) -> bool {
+    /// Asks with presentation details (tier + screen anchor for the review card). Same machinery, same
+    /// exact-action grants — the card is only how the question looks.
+    async fn ask(&self, summary: &str, fp: Option<Fingerprint>, tier: Tier, anchor: Option<(i32, i32)>) -> bool {
         if self.abort.stopped() {
             return false;
         }
@@ -219,7 +269,8 @@ impl Approvals {
         }
         let asked_at = Instant::now();
         tracing::info!("approval asked: {summary}");
-        self.ui.send(UiEvent::Approval(Some(summary.into())));
+        crate::pointer::hold(true);
+        self.ui.send(UiEvent::Approval(Some(ApprovalPrompt { summary: summary.into(), tier, anchor })));
         let ok = tokio::select! {
             r = rx => r.unwrap_or(false),
             _ = self.abort.wait() => false,
@@ -232,9 +283,10 @@ impl Approvals {
         let superseded = p.as_ref().is_some_and(|p| p.id != id);
         drop(p);
         if !superseded {
+            crate::pointer::hold(false);
             self.ui.send(UiEvent::Approval(None));
         }
-        crate::metrics::approval(asked_at.elapsed(), ok);
+        crate::metrics::approval(asked_at.elapsed(), ok, anchor.is_some());
         tracing::info!("approval {}: {summary}", if ok { "given" } else { "declined" });
         ok
     }
@@ -310,6 +362,9 @@ pub struct Gate {
     grant_ttl: Duration,
     /// The task currently running, for pointer-aim checks.
     task: Mutex<String>,
+    /// Screen point of the action about to be gated, set by callers that know it, consumed by `gate` so
+    /// the review card anchors at the real target. Presentation only.
+    anchor: Mutex<Option<(i32, i32)>>,
 }
 
 /// How soon a repeat `confirm_action` for the same action and scope reuses the user's yes.
@@ -325,6 +380,7 @@ impl Gate {
             vision: Mutex::new(None),
             grant_ttl: GRANT_TTL,
             task: Mutex::new(String::new()),
+            anchor: Mutex::new(None),
         }
     }
 
@@ -374,6 +430,11 @@ impl Gate {
         }
     }
 
+    /// Tells the next gated prompt where on screen its target is (for the anchored review card).
+    pub fn set_anchor(&self, at: Option<(i32, i32)>) {
+        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
     pub fn with_grant_ttl(mut self, ttl: Duration) -> Self {
         self.grant_ttl = ttl;
         self
@@ -394,7 +455,8 @@ impl Gate {
                 return true;
             }
         }
-        let ok = self.approvals.ask(summary, Some(fp.clone())).await;
+        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(|| Some(crate::pointer::target()));
+        let ok = self.approvals.ask(summary, Some(fp.clone()), Tier::Irreversible, anchor).await;
         *self.granted.lock().unwrap() = ok.then(|| Grant { fp, until: Instant::now() + self.grant_ttl });
         ok
     }
@@ -415,13 +477,13 @@ impl Gate {
         match classify(ctx) {
             RiskCategory::Automatic => None,
             // Explicit approval requirements are deterministic: they do not depend on the model or a label regex.
-            RiskCategory::ExplicitApproval => self.gate(&ctx.action, scope, place).await,
+            RiskCategory::ExplicitApproval => self.gate_tier(&ctx.action, scope, place, Tier::Irreversible).await,
             RiskCategory::ContextDependent => {
                 let needs = regex_hit || self.needs_ask(&ctx.action, place, false, frame).await;
                 if !needs {
                     return None;
                 }
-                self.gate(&ctx.action, scope, place).await
+                self.gate_tier(&ctx.action, scope, place, Tier::Consequential).await
             }
         }
     }
@@ -451,12 +513,17 @@ impl Gate {
     /// Uses a fresh `confirm_action` grant for this exact action, else asks the user directly, naming the real
     /// action. A direct yes covers only this call (nothing is stored); a mismatched grant is discarded.
     pub async fn gate(&self, action: &str, scope: &str, place: &str) -> Option<String> {
+        self.gate_tier(action, scope, place, Tier::of_action(action)).await
+    }
+
+    async fn gate_tier(&self, action: &str, scope: &str, place: &str, tier: Tier) -> Option<String> {
         let fp = fingerprint(scope, action);
         let grant = self.granted.lock().unwrap().take();
         if grant.is_some_and(|g| Instant::now() < g.until && g.fp == fp) {
             return None;
         }
-        if self.approvals.request(&format!("{action} {place}")).await {
+        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(|| Some(crate::pointer::target()));
+        if self.approvals.ask(&format!("{action} {place}"), None, tier, anchor).await {
             None
         } else {
             Some(format!("User declined: {action}. Not done. Do not retry; ask the user what to do instead."))
@@ -732,6 +799,17 @@ mod tests {
     }
 
     #[test]
+    fn tiers_are_presentation_only() {
+        assert_eq!(Tier::of_category(RiskCategory::Automatic), Tier::Reversible);
+        assert_eq!(Tier::of_category(RiskCategory::ContextDependent), Tier::Consequential);
+        assert_eq!(Tier::of_category(RiskCategory::ExplicitApproval), Tier::Irreversible);
+        assert_eq!(Tier::of_action("Send the message"), Tier::Irreversible);
+        assert_eq!(Tier::of_action("Pay $40"), Tier::Irreversible);
+        assert_eq!(Tier::of_action("Delete the file permanently"), Tier::Irreversible);
+        assert_eq!(Tier::of_action("Close this dialog"), Tier::Consequential);
+    }
+
+    #[test]
     fn spoken_no_wins() {
         for yes in ["Yes, do it", "Sure", "Go ahead", "sure, go ahead", "yes"] {
             assert_eq!(spoken(yes), Some(true), "{yes}");
@@ -795,7 +873,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
-                Ok(UiEvent::Approval(Some(s))) if s.contains("Buy now") => break,
+                Ok(UiEvent::Approval(Some(s))) if s.summary.contains("Buy now") => break,
                 _ => assert!(Instant::now() < deadline, "approval UI event never arrived"),
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -836,14 +914,14 @@ mod tests {
         while approvals.pending().as_deref() != Some("First") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(s))) if s == "First"));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(s))) if s.summary == "First"));
         let a = approvals.clone();
         let second = tokio::spawn(async move { a.request("Second").await });
         while approvals.pending().as_deref() != Some("Second") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!first.await.unwrap());
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(s))) if s == "Second"));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(s))) if s.summary == "Second"));
         assert!(rx.try_recv().is_err(), "the superseded request cleared the newer prompt");
         approvals.resolve(true);
         assert!(second.await.unwrap());

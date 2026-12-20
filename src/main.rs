@@ -18,7 +18,7 @@ use ottoman::{
     files,
     gemini::{self, Command},
     hands::Hands,
-    hooks, orb,
+    hooks, orb, panel,
     safety::{Abort, Approvals, Gate, Takeover},
     settings,
     task::TaskManager,
@@ -147,6 +147,11 @@ fn main() {
     if let Err(e) = hotkeys.as_ref().map_err(|e| e.to_string()).and_then(|m| m.register(talk).map_err(|e| e.to_string())) {
         tray::toast(&format!("Ctrl+Shift+Space is taken by another app ({e}); use the tray menu to talk."));
     }
+    let type_key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyT);
+    if let Err(e) = hotkeys.as_ref().map_err(|e| e.to_string()).and_then(|m| m.register(type_key).map_err(|e| e.to_string())) {
+        tracing::warn!("Ctrl+Shift+T is taken by another app ({e}); double-click the orb to type.");
+    }
+    let (panel_tx, panel_rx) = std::sync::mpsc::channel::<panel::PanelEvent>();
 
     let send = {
         let s = session.clone();
@@ -170,11 +175,13 @@ fn main() {
     let (orb_tx, orb_rx) = std::sync::mpsc::channel();
     let (show_orb, orb_at) = {
         let c = cfg.lock().unwrap();
+        ottoman::pointer::set_speed(c.speed);
         ottoman::pointer::start(c.pointer);
         ottoman::overlay::start();
         ottoman::desktop::set_background(c.background_input);
         (c.orb, c.orb_x.zip(c.orb_y))
     };
+    orb::set(|l| l.speed = cfg.lock().unwrap().speed);
     if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
         tracing::warn!("{e}");
     }
@@ -191,7 +198,15 @@ fn main() {
             }
         }
         settings::pump();
+        // Paused-by-you: the user is holding mouse/keyboard while Ottoman wants to act.
+        orb::set(|l| l.paused = !takeover.wait_needed().is_zero());
         while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
+            if e.id == type_key.id() {
+                if e.state == HotKeyState::Pressed {
+                    panel::show_input(&panel_tx);
+                }
+                continue;
+            }
             if e.id != talk.id() {
                 continue;
             }
@@ -259,6 +274,24 @@ fn main() {
                     (c.orb_x, c.orb_y) = (Some(x), Some(y));
                     let _ = c.save();
                 }
+                orb::OrbEvent::TextInput => panel::show_input(&panel_tx),
+                orb::OrbEvent::CycleSpeed => {
+                    let mut c = cfg.lock().unwrap();
+                    let i = ottoman::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1);
+                    c.speed = ottoman::motion::Speed::ALL[(i + 1) % 3];
+                    let speed = c.speed;
+                    let _ = c.save();
+                    drop(c);
+                    ottoman::pointer::set_speed(speed);
+                    orb::set(|l| l.speed = speed);
+                    tray.status(&format!("Speed: {}", speed.label()));
+                }
+            }
+        }
+        while let Ok(e) = panel_rx.try_recv() {
+            match e {
+                panel::PanelEvent::Text(t) => send(Command::Text(t)),
+                panel::PanelEvent::Answer(ok) => approvals.resolve(ok),
             }
         }
         while let Ok(e) = ui_rx.try_recv() {
@@ -270,17 +303,31 @@ fn main() {
                     orb::set(|l| l.mic = on);
                 }
                 UiEvent::Working(on) => orb::set(|l| l.working = on),
+                UiEvent::State(state) => orb::set(|l| {
+                    if state == orb::OrbState::Error {
+                        l.error_until = Some(std::time::Instant::now() + Duration::from_secs(5));
+                    } else {
+                        l.activity = state;
+                    }
+                }),
+                UiEvent::Progress { done, current } => orb::set(|l| {
+                    l.done = done;
+                    l.current = current;
+                }),
                 UiEvent::Caption(s) => orb::set(|l| l.caption(&s)),
-                UiEvent::Approval(Some(s)) => {
+                UiEvent::Approval(Some(prompt)) => {
                     tray.approval(true);
                     orb::set(|l| {
                         l.approval = true;
-                        l.caption(&s);
+                        l.caption(&prompt.summary);
                     });
+                    // Anchored review card at the target; orb/tray/voice remain as fallbacks.
+                    panel::show_card(&prompt, &panel_tx);
                 }
                 UiEvent::Approval(None) => {
                     tray.approval(false);
                     orb::set(|l| l.approval = false);
+                    panel::hide_card();
                 }
             }
         }

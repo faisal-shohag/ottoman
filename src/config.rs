@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::motion::Speed;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Decider {
@@ -35,7 +37,8 @@ pub struct Config {
     pub decision_model: String,
     pub voice: String,
     pub user_name: String,
-    /// Draw Ottoman's cursor and "working" glow in web pages.
+    /// Highlight the target and show a "working" glow in web pages. (Ottoman has one pointer everywhere now —
+    /// the desktop pointer; this only controls the in-page highlight/glow/pill.)
     pub show_cursor: bool,
     /// The user allowed real mouse and keyboard input (asked once).
     pub drive_consent: bool,
@@ -49,8 +52,11 @@ pub struct Config {
     pub hold_to_talk: bool,
     /// Echo cancellation on the mic, so the user can talk over Ottoman; off falls back to muting the mic while it speaks.
     pub echo_cancel: bool,
-    /// Ottoman's own pointer: glides to each control it acts on in desktop apps.
+    /// Ottoman's own pointer: one teal arrow that glides to each control it acts on, in desktop apps and
+    /// over Chrome alike. It fades away when idle and reappears on the next action.
     pub pointer: bool,
+    /// How brisk Ottoman's hands feel: glide time, hover dwell, typing cadence and action pacing.
+    pub speed: Speed,
     /// Click and press keys in apps with window messages (the user's mouse stays put) before asking for real input.
     pub background_input: bool,
     /// Save facts the user asks Ottoman to remember, and learn from past successful tasks (history, precedent,
@@ -89,6 +95,7 @@ impl Default for Config {
             hold_to_talk: false,
             echo_cancel: true,
             pointer: true,
+            speed: Speed::Balanced,
             background_input: true,
             remember: true,
             ambient: false,

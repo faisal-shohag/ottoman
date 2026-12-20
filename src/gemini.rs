@@ -889,6 +889,10 @@ impl Session {
         }
         if self.scheduler.is_empty() {
             self.d.ui.send(UiEvent::Working(false));
+            // Tools done: the model is thinking about what to do/say next (or the turn is over).
+            self.d.ui.send(UiEvent::State(if self.turn_begun { crate::orb::OrbState::Thinking } else { crate::orb::OrbState::Idle }));
+            let (done, current) = self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).progress_snapshot();
+            self.d.ui.send(UiEvent::Progress { done, current });
         }
         self.refresh_active();
     }
@@ -910,6 +914,11 @@ impl Session {
         let args = call.args;
         let class = call.class;
         self.d.ui.send(UiEvent::Working(true));
+        self.d.ui.send(UiEvent::State(crate::orb::OrbState::for_tool(&name)));
+        {
+            let (done, _) = self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).progress_snapshot();
+            self.d.ui.send(UiEvent::Progress { done, current: Some(crate::orb::step_label(&name).into()) });
+        }
         self.d.ui.status(format!("Working: {name}"));
         let hands = self.d.hands.clone();
         let tasks = self.d.tasks.clone();
@@ -1041,6 +1050,7 @@ impl Session {
                 if epoch == self.epoch {
                     self.connecting = false;
                     self.d.ui.status(format!("Gemini error: {err}"));
+                    self.d.ui.send(UiEvent::State(crate::orb::OrbState::Error));
                     self.d.ui.toast(format!("Cannot reach Gemini: {err}"));
                 }
             }
@@ -1098,6 +1108,12 @@ impl Session {
                     return; // the model cancelled it; its slot already resolved silently
                 }
                 tracing::info!("tool {name} -> {response}");
+                // Light narration for reversible work: the caption says what just happened; after an edit it
+                // names the undo, so tight safety never feels like silence.
+                if response["success"] == true {
+                    let undo = matches!(name.as_str(), "edit_document" | "type_text" | "app_type");
+                    self.d.ui.send(UiEvent::Caption(format!("{} — done{}", crate::orb::step_label(&name), if undo { ". Say \"undo\" to revert" } else { "" })));
+                }
                 let seq = self.batches.iter().find(|b| b.slots.iter().any(|s| s.id == id)).map(|b| b.seq);
                 if let Some(seq) = seq {
                     let args = Value::Null;
@@ -1172,16 +1188,34 @@ impl Session {
                 self.d.ui.status("Fresh start. What can I do for you?");
             }
             Command::Text(t) => {
+                // Typed text is a user turn in the same Live session, interchangeable with voice: it can
+                // interrupt/redirect mid-task exactly like speech. It is never logged (transcript only,
+                // like spoken words).
+                let t = t.trim().to_string();
+                if t.is_empty() {
+                    return;
+                }
+                // A short typed yes/no answers a pending approval instead of starting a new task — the same
+                // rule as speech, so "no" typed at the card can never become an instruction.
+                if self.d.approvals.pending().is_some() && t.split_whitespace().count() <= 3 && crate::safety::spoken(&t).is_some() {
+                    self.d.approvals.hear(&t);
+                    return;
+                }
                 self.muted = false;
+                if !self.scheduler.is_empty() {
+                    crate::metrics::interruption();
+                    self.d.abort.abort();
+                    self.stop_active_tools("Superseded by a newer user request; ignore the previous task.");
+                }
                 self.d.abort.reset();
                 self.answer_heard = None;
                 self.transcript.user(&t);
                 self.turn_begun = true;
+                self.d.ui.send(UiEvent::State(crate::orb::OrbState::Thinking));
                 let remember = self.d.cfg.lock().unwrap().remember;
                 crate::metrics::begin(&t);
                 self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).begin(&t, remember);
-                tracing::info!("user (typed): {t}");
-                self.send(json!({ "realtimeInput": { "text": t } }));
+                self.send(json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true } }));
             }
         }
         self.refresh_perception();
@@ -1257,6 +1291,8 @@ impl Session {
                 self.answer_heard = None;
                 if !self.turn_begun {
                     self.turn_begun = true;
+                    self.d.ui.send(UiEvent::State(crate::orb::OrbState::Thinking));
+                    self.d.ui.send(UiEvent::State(crate::orb::OrbState::Thinking));
                     if !self.scheduler.is_empty() {
                         crate::metrics::interruption();
                         self.d.abort.abort();
@@ -1425,6 +1461,7 @@ impl Session {
             // Refused during setup otherwise means the model or voice is not usable; retrying would fail the same way.
             let msg = format!("Gemini refused the session: {code} {why}");
             self.d.ui.status(&msg);
+            self.d.ui.send(UiEvent::State(crate::orb::OrbState::Error));
             self.d.ui.toast(format!("{msg}. Check the model and voice in config.toml."));
             return;
         }

@@ -1,8 +1,11 @@
 //! The floating orb: a small always-on-top bubble at the top of the screen that shows what Ottoman is doing.
-//! Drag it anywhere; click it to start or stop talking; right-click it to stop everything.
+//! Drag it anywhere; click it to start or stop talking; double-click it (or click the pill/panel, or press
+//! Ctrl+Shift+T) to type instead of talk; right-click it to stop everything.
 //!
-//! Under it, a pill says what Ottoman is doing ("Listening", "Working", "Needs your OK") with a one-line caption:
-//! its spoken words, the step it just did, or the approval it is waiting for.
+//! Under it, a pill says what Ottoman is doing (Listening, Thinking, Working, Waiting, Verifying,
+//! Paused by you, Needs your OK, Error) with a one-line caption, and while a task runs a small panel lists
+//! the steps done so far, the current step, and the speed preset (click it to cycle). States come from real
+//! session/tool state, never decoration; progress shows real steps, never a fake percentage.
 //!
 //! It is a layered window drawn in software (per-pixel alpha; text is drawn by GDI into a mask), never takes focus,
 //! and is excluded from screen captures so the model's screenshots never show it. Transparent pixels let clicks
@@ -28,28 +31,135 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
             WindowsAndMessaging::{
-                CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, IDC_HAND, LoadCursorW,
-                MA_NOACTIVATE, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
-                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, IDC_HAND,
+                LoadCursorW, MA_NOACTIVATE, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
+                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
     core::w,
 };
 
-use crate::audio::Audio;
+use crate::{audio::Audio, motion::Speed};
 
 /// What the user did with the orb.
 #[derive(Debug, PartialEq)]
 pub enum OrbEvent {
-    /// Click: start or stop talking.
+    /// Click the orb: start or stop talking.
     Click,
     /// Right-click: stop everything.
     Stop,
     /// Dropped after a drag, at this top-left corner (screen pixels).
     Moved(i32, i32),
+    /// Double-click, or click the pill/panel: open the text input.
+    TextInput,
+    /// Click the speed row on the panel: cycle Deliberate -> Balanced -> Fast.
+    CycleSpeed,
+}
+
+/// What Ottoman is actually doing, for the pill's word, colour and motion. Driven by session/tool state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrbState {
+    #[default]
+    Idle,
+    Listening,
+    Thinking,
+    Working,
+    /// Waiting on a page or app (load, settle, wait_for).
+    Waiting,
+    Verifying,
+    /// The user grabbed mouse/keyboard; Ottoman is hands-off until they let go.
+    PausedByYou,
+    NeedsOk,
+    Error,
+    Speaking,
+}
+
+impl OrbState {
+    pub fn label(self) -> Option<&'static str> {
+        Some(match self {
+            OrbState::Idle => return None,
+            OrbState::Listening => "Listening",
+            OrbState::Thinking => "Thinking",
+            OrbState::Working => "Working",
+            OrbState::Waiting => "Waiting",
+            OrbState::Verifying => "Verifying",
+            OrbState::PausedByYou => "Paused by you",
+            OrbState::NeedsOk => "Needs your OK",
+            OrbState::Error => "Something went wrong",
+            OrbState::Speaking => "Speaking",
+        })
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            OrbState::NeedsOk => 0xF59E0B,
+            OrbState::Error => 0xEF4444,
+            OrbState::PausedByYou => 0x94A3B8,
+            OrbState::Thinking => 0x38BDF8,
+            OrbState::Waiting => 0x818CF8,
+            OrbState::Verifying => 0x2DD4BF,
+            OrbState::Idle => 0x0F766E,
+            _ => 0x14B8A6,
+        }
+    }
+
+    /// The state a running tool puts the orb in.
+    pub fn for_tool(name: &str) -> OrbState {
+        match name {
+            "wait_for" | "navigate" | "open_app" | "new_tab" => OrbState::Waiting,
+            "verify_action" => OrbState::Verifying,
+            "confirm_action" => OrbState::NeedsOk,
+            _ => OrbState::Working,
+        }
+    }
+
+    pub fn busy(self) -> bool {
+        matches!(self, OrbState::Thinking | OrbState::Working | OrbState::Waiting | OrbState::Verifying | OrbState::PausedByYou | OrbState::NeedsOk)
+    }
+
+    /// Priority: an approval or error always wins; paused-by-you beats the work it interrupted; speaking
+    /// beats listening but not real work.
+    pub fn derive(approval: bool, error: bool, paused: bool, activity: OrbState, speaking: bool, mic: bool) -> OrbState {
+        if approval {
+            OrbState::NeedsOk
+        } else if error {
+            OrbState::Error
+        } else if paused && activity.busy() {
+            OrbState::PausedByYou
+        } else if activity.busy() || activity == OrbState::Thinking {
+            activity
+        } else if speaking {
+            OrbState::Speaking
+        } else if mic {
+            OrbState::Listening
+        } else {
+            OrbState::Idle
+        }
+    }
+}
+
+/// Friendly current-step words for the panel, from the tool that just started.
+pub fn step_label(tool: &str) -> &'static str {
+    match tool {
+        "observe_workspace" => "Looking at the screen",
+        "click_element" | "app_click" | "click_at" => "Clicking",
+        "type_text" | "app_type" => "Typing",
+        "navigate" | "new_tab" | "go_back" => "Opening the page",
+        "open_app" => "Opening the app",
+        "verify_action" => "Checking it worked",
+        "wait_for" => "Waiting for the page",
+        "confirm_action" => "Waiting for your OK",
+        "annotate" => "Showing you",
+        "scroll" => "Scrolling",
+        "press_key" | "app_press" => "Pressing keys",
+        "read_page" | "inspect_element" | "search_workspace" => "Reading",
+        "remember" => "Remembering that",
+        "calculate" => "Working it out",
+        _ => "Working",
+    }
 }
 
 /// What the orb shows, besides the live loudness.
@@ -58,6 +168,16 @@ pub struct Look {
     pub mic: bool,
     pub working: bool,
     pub approval: bool,
+    /// Session/tool activity (Thinking/Working/Waiting/Verifying/…), from UiEvent::State.
+    pub activity: OrbState,
+    /// The user is holding mouse/keyboard right now (takeover), polled by the UI thread.
+    pub paused: bool,
+    /// An error happened recently; the pill says so briefly, then falls back.
+    pub error_until: Option<Instant>,
+    /// Panel progress: recent finished steps and the current one.
+    pub done: Vec<String>,
+    pub current: Option<String>,
+    pub speed: Speed,
     /// Latest caption (spoken words, last step, approval summary) and when it changed.
     pub caption: String,
     pub caption_at: Option<Instant>,
@@ -72,19 +192,30 @@ impl Look {
         }
     }
 
+    pub fn state(&self, speaking: bool) -> OrbState {
+        let error = self.error_until.is_some_and(|t| Instant::now() < t);
+        let activity = if self.working && !self.activity.busy() { OrbState::Working } else { self.activity };
+        OrbState::derive(self.approval, error, self.paused, activity, speaking, self.mic)
+    }
+
     /// The pill's state word, or None when Ottoman is idle (no pill).
     fn label(&self, speaking: bool) -> Option<&'static str> {
-        if self.approval {
-            Some("Needs your OK")
-        } else if speaking {
-            Some("Speaking")
-        } else if self.working {
-            Some("Working")
-        } else if self.mic {
-            Some("Listening")
-        } else {
-            None
+        self.state(speaking).label()
+    }
+
+    /// Panel lines: finished steps, the current step, and the speed row (selected in brackets).
+    fn panel_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.done.iter().map(|d| format!("\u{2713} {d}")).collect();
+        if let Some(c) = &self.current {
+            lines.push(format!("\u{25b8} {c}"));
         }
+        let speeds: Vec<String> = Speed::ALL.iter().map(|s| if *s == self.speed { format!("[{}]", s.label()) } else { s.label().into() }).collect();
+        lines.push(format!("Speed: {}", speeds.join(" \u{b7} ")));
+        lines
+    }
+
+    fn panel_visible(&self, speaking: bool) -> bool {
+        self.state(speaking).busy() || self.current.is_some() || !self.done.is_empty()
     }
 }
 
@@ -93,7 +224,11 @@ const BASE: f32 = 104.0;
 /// The whole window at 96 DPI: wide enough for the caption pill under the orb.
 const WIDTH: f32 = 380.0;
 const PILL_H: f32 = 30.0;
-const HEIGHT: f32 = BASE + PILL_H + 6.0;
+const PANEL_TOP: f32 = BASE + PILL_H + 10.0;
+const PANEL_LINE: f32 = 21.0;
+const PANEL_MAX_LINES: usize = 5;
+/// Tall enough for orb + pill + panel; transparent pixels let clicks through, so the extra height is free.
+const HEIGHT: f32 = PANEL_TOP + PANEL_LINE * PANEL_MAX_LINES as f32 + 22.0;
 /// A caption fades out after this long without news, unless Ottoman is busy.
 const CAPTION_SECS: f32 = 8.0;
 const TICK_MS: u32 = 16;
@@ -115,6 +250,7 @@ struct State {
     press: Option<Press>,
     canvas: Option<Canvas>,
     text: Option<TextMask>,
+    panel: Option<TextMask>,
     /// Pill opacity 0..1, eased in and out.
     pill: f32,
     /// Last shown pill text, kept while it fades out.
@@ -135,6 +271,8 @@ struct Press {
     cursor: POINT,
     window: POINT,
     dragging: bool,
+    /// Press height within the window at 96 DPI, to tell orb / pill / panel / speed-row clicks apart.
+    rel_y: f32,
 }
 
 /// A 32-bit top-down DIB selected into its own memory DC.
@@ -230,6 +368,37 @@ fn text_mask(label: &str, detail: &str, scale: f32, max_w: i32) -> Option<TextMa
     Some(TextMask { key: Default::default(), w: used, h: hh, label_w, mask })
 }
 
+/// Multi-line coverage mask for the panel (one line per row, ellipsised to `max_w`).
+fn lines_mask(lines: &[String], scale: f32, max_w: i32) -> Option<TextMask> {
+    let line_h = (PANEL_LINE * scale).round() as i32;
+    let h = line_h * lines.len().max(1) as i32;
+    let mut c = unsafe { Canvas::new(max_w, h)? };
+    let px = (12.5 * scale).round() as i32;
+    // SAFETY: GDI text drawing into our own memory DC; the font is deleted before returning.
+    unsafe {
+        let font = crate::fonts::ui(px, FW_NORMAL.0 as i32, ANTIALIASED_QUALITY);
+        SelectObject(c.dc, font.into());
+        SetBkMode(c.dc, TRANSPARENT);
+        SetTextColor(c.dc, COLORREF(0x00FF_FFFF));
+        for (i, line) in lines.iter().enumerate() {
+            let mut wide: Vec<u16> = line.encode_utf16().collect();
+            let mut r = RECT { left: 0, top: i as i32 * line_h, right: max_w, bottom: (i as i32 + 1) * line_h };
+            DrawTextW(c.dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
+        }
+        let _ = DeleteObject(font.into());
+    }
+    let (w, hh) = (c.w as usize, h as usize);
+    let pixels = c.pixels();
+    let mut mask = vec![0u8; w * hh];
+    for y in 0..hh {
+        for x in 0..w {
+            mask[y * w + x] = pixels[(y * w + x) * 4 + 1];
+        }
+    }
+    c.free();
+    Some(TextMask { key: Default::default(), w, h: hh, label_w: 0, mask })
+}
+
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
@@ -244,7 +413,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
             lpszClassName: w!("OttomanOrb"),
@@ -291,6 +460,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
                 press: None,
                 canvas: None,
                 text: None,
+                panel: None,
                 pill: 0.0,
                 shown: Default::default(),
             })
@@ -338,7 +508,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = GetWindowRect(hwnd, &mut r);
                 SetCapture(hwnd);
             }
-            with(|s| s.press = Some(Press { cursor, window: POINT { x: r.left, y: r.top }, dragging: false }));
+            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            let rel_y = (cursor.y - r.top) as f32 / scale;
+            with(|s| s.press = Some(Press { cursor, window: POINT { x: r.left, y: r.top }, dragging: false, rel_y }));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -369,7 +541,14 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             with(|s| {
                 let Some(p) = s.press.take() else { return };
-                let event = if p.dragging {
+                let event = if !p.dragging
+                    && p.rel_y >= PANEL_TOP + PANEL_LINE * (s.look.panel_lines().len().saturating_sub(1)) as f32
+                    && s.look.panel_visible(false)
+                {
+                    OrbEvent::CycleSpeed
+                } else if !p.dragging && p.rel_y >= BASE {
+                    OrbEvent::TextInput
+                } else if p.dragging {
                     let mut r = RECT::default();
                     // SAFETY: plain query.
                     unsafe {
@@ -381,6 +560,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 };
                 let _ = s.events.send(event);
             });
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            with(|s| drop(s.events.send(OrbEvent::TextInput)));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -456,6 +639,11 @@ fn render() {
         if s.pill > 0.01 && s.text.as_ref().is_none_or(|t| t.key != key) {
             s.text = text_mask(&s.shown.0, &s.shown.1, scale, max_text).map(|t| TextMask { key, ..t });
         }
+        let panel_lines = if s.look.panel_visible(speaking) { s.look.panel_lines() } else { Vec::new() };
+        let panel_key = (panel_lines.join("\n"), String::new(), w);
+        if !panel_lines.is_empty() && s.panel.as_ref().is_none_or(|t| t.key != panel_key) {
+            s.panel = lines_mask(&panel_lines, scale, max_text).map(|t| TextMask { key: panel_key, ..t });
+        }
         let Some(c) = s.canvas.as_mut() else { return };
         let frame = Frame {
             w: w as usize,
@@ -467,6 +655,7 @@ fn render() {
             ripples: &s.ripples,
             pill: s.pill,
             text: if s.pill > 0.01 { s.text.as_ref() } else { None },
+            panel: if panel_lines.is_empty() { None } else { s.panel.as_ref() },
         };
         frame.draw(c.pixels());
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
@@ -503,6 +692,7 @@ struct Frame<'a> {
     ripples: &'a [f32],
     pill: f32,
     text: Option<&'a TextMask>,
+    panel: Option<&'a TextMask>,
 }
 
 type Rgb = [f32; 3];
@@ -541,13 +731,8 @@ fn capsule(p: (f32, f32), a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
 
 impl Frame<'_> {
     fn base(&self) -> Rgb {
-        if self.look.approval {
-            hex(0xF59E0B) // amber: waiting for your OK
-        } else if self.look.mic || self.look.working || self.level > 0.02 {
-            hex(0x14B8A6) // brand teal
-        } else {
-            hex(0x0F766E) // resting
-        }
+        let state = self.look.state(self.level > 0.02);
+        if state == OrbState::Idle && self.level > 0.02 { hex(0x14B8A6) } else { hex(state.color()) }
     }
 
     fn draw(&self, out: &mut [u8]) {
@@ -555,13 +740,20 @@ impl Frame<'_> {
         let s = self.scale;
         let box_ = BASE * s;
         let (cx, cy) = (self.w as f32 / 2.0, box_ / 2.0);
-        let breath = if self.look.approval { 0.5 + 0.5 * (self.t * TAU / 1.2).sin() } else { 0.5 + 0.5 * (self.t * TAU / 4.0).sin() };
+        let state = self.look.state(false);
+        let breath_period = match state {
+            OrbState::NeedsOk | OrbState::Error => 1.2,
+            OrbState::Waiting | OrbState::Thinking => 2.4,
+            OrbState::PausedByYou => 6.0,
+            _ => 4.0,
+        };
+        let breath = 0.5 + 0.5 * (self.t * TAU / breath_period).sin();
         let r = 21.0 * s * (1.0 + 0.16 * self.level + 0.025 * breath);
         let max_r = box_ / 2.0 - 2.0 * s;
         let base = self.base();
         let light = mix(base, [1.0; 3], 0.55);
         let dark = mix(base, [0.0; 3], 0.35);
-        let spin = self.t * TAU / 1.1;
+        let spin = self.t * TAU / if matches!(self.look.state(false), OrbState::Thinking | OrbState::Waiting) { 2.2 } else { 1.1 };
         let mic_on = self.look.mic;
         // Only the orb's square needs the orb pass.
         let (x0, x1) = ((cx - box_ / 2.0).max(0.0) as usize, ((cx + box_ / 2.0) as usize).min(self.w));
@@ -587,8 +779,8 @@ impl Frame<'_> {
                     let glow = ((d - r) / (10.0 * s)).clamp(0.0, 1.0);
                     over(&mut p, base, (1.0 - glow) * (0.18 + 0.35 * self.level));
                 }
-                // Working: a bright arc chasing around the orb.
-                if self.look.working && !self.look.approval {
+                // Busy: a bright arc chasing around the orb (slower while thinking/waiting, still when paused).
+                if state.busy() && state != OrbState::NeedsOk && state != OrbState::PausedByYou {
                     let ring = cover((d - (r + 5.5 * s)).abs() - 1.6 * s);
                     if ring > 0.0 {
                         let ang = (py.atan2(px) - spin).rem_euclid(TAU);
@@ -621,6 +813,7 @@ impl Frame<'_> {
             }
         }
         self.draw_pill(out);
+        self.draw_panel(out);
     }
 
     /// Dark rounded pill under the orb: state word in the accent colour, then the caption in white.
@@ -663,6 +856,44 @@ impl Frame<'_> {
     }
 }
 
+impl Frame<'_> {
+    /// Dark rounded panel under the pill: steps done, current step, speed row.
+    fn draw_panel(&self, out: &mut [u8]) {
+        let Some(t) = self.panel else { return };
+        let s = self.scale;
+        let pad = 14.0 * s;
+        let (pw, ph) = (t.w as f32 + 2.0 * pad, t.h as f32 + 12.0 * s);
+        let top = PANEL_TOP * s;
+        let left = (self.w as f32 - pw) / 2.0;
+        let rad = 12.0 * s;
+        let bg = hex(0x0B1220);
+        let (y0, y1) = ((top - 1.0).max(0.0) as usize, ((top + ph + 1.0) as usize).min(self.h));
+        let (x0, x1) = ((left - 1.0).max(0.0) as usize, ((left + pw + 1.0) as usize).min(self.w));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                // Rounded rect SDF.
+                let qx = (fx - (left + pw / 2.0)).abs() - (pw / 2.0 - rad);
+                let qy = (fy - (top + ph / 2.0)).abs() - (ph / 2.0 - rad);
+                let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+                let a = cover(sd);
+                if a <= 0.0 {
+                    continue;
+                }
+                let i = (y * self.w + x) * 4;
+                let mut p = get(out, i);
+                over(&mut p, bg, 0.86 * a);
+                let (tx, ty) = (fx - left - pad, fy - top - 6.0 * s);
+                if tx >= 0.0 && ty >= 0.0 && (tx as usize) < t.w && (ty as usize) < t.h {
+                    let cov = t.mask[(ty as usize) * t.w + tx as usize] as f32 / 255.0;
+                    over(&mut p, [1.0; 3], cov * a * 0.92);
+                }
+                put(out, i, p);
+            }
+        }
+    }
+}
+
 fn get(out: &[u8], i: usize) -> [f32; 4] {
     [out[i + 2] as f32 / 255.0, out[i + 1] as f32 / 255.0, out[i] as f32 / 255.0, out[i + 3] as f32 / 255.0]
 }
@@ -683,7 +914,7 @@ mod tests {
 
     fn frame(look: &Look, level: f32, ripples: &[f32], text: Option<&TextMask>) -> Vec<u8> {
         let mut out = vec![0u8; W * H * 4];
-        Frame { w: W, h: H, scale: 1.0, t: 0.3, level, look, ripples, pill: 1.0, text }.draw(&mut out);
+        Frame { w: W, h: H, scale: 1.0, t: 0.3, level, look, ripples, pill: 1.0, text, panel: None }.draw(&mut out);
         out
     }
 
@@ -727,6 +958,29 @@ mod tests {
         assert_eq!(Look::default().label(false), None);
         l.caption("  Clicked\n \"Send\" ");
         assert_eq!(l.caption, "Clicked \"Send\"");
+    }
+
+    #[test]
+    fn states_derive_by_priority_and_tools_map() {
+        use OrbState::*;
+        assert_eq!(OrbState::derive(true, true, true, Working, true, true), NeedsOk);
+        assert_eq!(OrbState::derive(false, true, true, Working, false, true), Error);
+        assert_eq!(OrbState::derive(false, false, true, Working, false, true), PausedByYou);
+        assert_eq!(OrbState::derive(false, false, true, Idle, false, true), Listening);
+        assert_eq!(OrbState::derive(false, false, false, Thinking, true, true), Thinking);
+        assert_eq!(OrbState::derive(false, false, false, Idle, true, true), Speaking);
+        assert_eq!(OrbState::derive(false, false, false, Idle, false, false), Idle);
+        assert_eq!(OrbState::for_tool("wait_for"), Waiting);
+        assert_eq!(OrbState::for_tool("verify_action"), Verifying);
+        assert_eq!(OrbState::for_tool("click_element"), Working);
+        let mut l = Look { activity: Waiting, ..Default::default() };
+        assert_eq!(l.label(false), Some("Waiting"));
+        l.done = vec!["Clicked Save".into()];
+        l.current = Some("Checking it worked".into());
+        let lines = l.panel_lines();
+        assert!(lines[0].contains("Clicked Save") && lines[1].contains("Checking"));
+        assert!(lines[2].contains("[Balanced]"), "speed row: {}", lines[2]);
+        assert!(l.panel_visible(false));
     }
 
     #[test]
