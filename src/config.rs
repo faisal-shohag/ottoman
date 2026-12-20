@@ -57,6 +57,9 @@ pub struct Config {
     pub pointer: bool,
     /// How brisk Ottoman's hands feel: glide time, hover dwell, typing cadence and action pacing.
     pub speed: Speed,
+    /// Thinking level for extended-thinking Live models: "LOW" (snappy voice replies, default) or
+    /// "MEDIUM" (more deliberation, slower). Ignored by non-thinking models.
+    pub thinking: String,
     /// Click and press keys in apps with window messages (the user's mouse stays put) before asking for real input.
     pub background_input: bool,
     /// Save facts the user asks Ottoman to remember, and learn from past successful tasks (history, precedent,
@@ -99,7 +102,8 @@ impl Default for Config {
             hold_to_talk: false,
             echo_cancel: true,
             pointer: true,
-            speed: Speed::Balanced,
+            speed: Speed::Fast,
+            thinking: "LOW".into(),
             background_input: true,
             remember: true,
             ambient: false,

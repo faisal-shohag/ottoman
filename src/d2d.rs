@@ -29,7 +29,7 @@ use windows::{
             },
         },
         UI::{
-            HiDpi::GetDpiForSystem,
+            HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
         },
     },
@@ -39,10 +39,34 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD};
 
-/// Screen pixels per 96-DPI pixel, so overlay sizes follow the display scale.
+/// Screen pixels per 96-DPI pixel on the primary display. The process is per-monitor DPI aware V2
+/// (set in `main`), so every window and anchor shares physical pixels; prefer [`scale_for`] /
+/// [`scale_at`] when the window or point is known, so secondary monitors scale correctly too.
 pub fn scale() -> f32 {
     // SAFETY: plain metric query.
     unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0
+}
+
+/// Display scale of the monitor `hwnd` sits on.
+pub fn scale_for(hwnd: HWND) -> f32 {
+    // SAFETY: metric query on our own window.
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+/// Display scale of the monitor containing physical point `(x, y)`.
+pub fn scale_at(x: i32, y: i32) -> f32 {
+    // SAFETY: metric queries; nearest monitor when the point is off-screen.
+    unsafe {
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x, y }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        dx.max(96) as f32 / 96.0
+    }
+}
+
+/// Pure scale conversion, unit-tested: 96-DPI units to physical pixels.
+pub fn scaled(v: f32, k: f32) -> f32 {
+    v * k.max(0.5)
 }
 
 /// 0xRRGGBB at `alpha` as a Direct2D colour.
@@ -84,6 +108,7 @@ thread_local! {
 }
 
 /// Laid-out text: its size in pixels and the layout to draw.
+#[derive(Clone)]
 pub struct Text {
     layout: IDWriteTextLayout,
     pub w: f32,
@@ -91,12 +116,39 @@ pub struct Text {
     len: u32,
 }
 
+type LayoutCache = std::collections::HashMap<(u8, String, u32, i32, u32), Text>;
+
+thread_local! {
+    /// Laid-out text by (kind, text, size, weight, width): the pill and bubbles re-measure the same
+    /// strings every frame, and DirectWrite layout is the expensive part. Bounded; cleared when full.
+    static LAYOUTS: std::cell::RefCell<LayoutCache> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cached(kind: u8, text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32, make: impl FnOnce() -> Option<Text>) -> Option<Text> {
+    let key = (kind, text.to_string(), px.to_bits(), weight.0, max_w.to_bits());
+    if let Some(t) = LAYOUTS.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(t);
+    }
+    let made = make()?;
+    LAYOUTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(key, made.clone());
+    });
+    Some(made)
+}
+
 /// Lays `text` out in Inter (or Segoe UI Variable) at `px` pixels and `weight`, wrapping at `max_w`. None if DirectWrite fails.
 pub fn text(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
-    DWRITE.with(|dw| {
-        let (dw, fonts) = dw.as_ref()?;
-        let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
-        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false, TEXT_OPSZ)
+    cached(0, text, px, weight, max_w, || {
+        DWRITE.with(|dw| {
+            let (dw, fonts) = dw.as_ref()?;
+            let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
+            layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false, TEXT_OPSZ)
+        })
     })
 }
 
@@ -498,5 +550,12 @@ mod tests {
         let t = text("Hidden", 20.0, DWRITE_FONT_WEIGHT_REGULAR, 200.0).unwrap();
         s.draw((0, 0, 120, 40), |c| c.text(&t, (4.0, 4.0), 0, 0xFFFFFF, 1.0));
         assert!(s.pixels().chunks(4).all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn scaled_converts_96dpi_units() {
+        assert_eq!(scaled(18.0, 1.0), 18.0);
+        assert_eq!(scaled(18.0, 1.5), 27.0);
+        assert_eq!(scaled(18.0, 0.0), 9.0, "scale is floored, never zero");
     }
 }

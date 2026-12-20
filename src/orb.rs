@@ -19,7 +19,7 @@ use windows::{
         Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext},
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
             WindowsAndMessaging::{
                 CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_HAND, LoadCursorW,
@@ -183,7 +183,7 @@ pub struct Look {
 
 impl Look {
     pub fn caption(&mut self, text: &str) {
-        let t: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let t: String = crate::overlay::clean_reply(text).split_whitespace().collect::<Vec<_>>().join(" ");
         if t != self.caption {
             self.caption = t;
             self.caption_at = Some(Instant::now());
@@ -337,6 +337,40 @@ struct State {
     layout: Layout,
     /// Last shown pill text, kept while the pill closes.
     shown: Option<(String, String)>,
+    /// Signature of the last presented frame; identical frames are not redrawn or presented,
+    /// so an idle pill costs no 60 fps wakeups.
+    presented: Option<FrameKey>,
+}
+
+/// Everything that can change the pill's pixels, quantised so sub-pixel animation steps that
+/// would draw identically do not count as changes.
+#[derive(PartialEq)]
+struct FrameKey {
+    state: OrbState,
+    mic: bool,
+    level: u8,
+    width: i32,
+    open: u8,
+    pulse: u8,
+    text: Option<(String, String)>,
+    pos: (i32, i32),
+    k: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_key(state: OrbState, mic: bool, level: f32, width: f32, open: f32, t: f32, text: Option<&(String, String)>, pos: (i32, i32), k: f32) -> FrameKey {
+    let pulsing = open > 0.0 && matches!(state, OrbState::Thinking | OrbState::Listening);
+    FrameKey {
+        state,
+        mic,
+        level: if mic { (level.clamp(0.0, 1.0) * 24.0) as u8 } else { 0 },
+        width: width.round() as i32,
+        open: (open.clamp(0.0, 1.0) * 32.0) as u8,
+        pulse: if pulsing { ((t * 4.0).sin().abs() * 16.0) as u8 } else { 0 },
+        text: text.cloned(),
+        pos,
+        k: k.to_bits(),
+    }
 }
 
 struct Press {
@@ -361,9 +395,6 @@ fn scale_of(hwnd: HWND) -> f32 {
 pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>) -> Result<(), String> {
     // SAFETY: Win32 window creation on this thread; every handle is checked and the window lives for the process.
     unsafe {
-        // Per-monitor DPI for this window only, so the pill is crisp without changing how the rest of Ottoman
-        // measures the screen.
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("OttomanOrb"), ..Default::default() };
         RegisterClassW(&class);
@@ -406,6 +437,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
                 width: MIN_W,
                 layout: Layout::new(MIN_W, false),
                 shown: None,
+                presented: None,
             })
         });
         render();
@@ -568,8 +600,23 @@ fn render() {
         if s.surface.as_ref().is_none_or(|c| c.w != w || c.h != h) {
             s.surface = Surface::new(w, h).map_err(|e| tracing::warn!("pill surface: {e}")).ok();
         }
-        let Some(surface) = s.surface.as_ref() else { return };
         let open = ((s.width - MIN_W) / 60.0).clamp(0.0, 1.0);
+        let key = frame_key(
+            state,
+            s.look.mic,
+            s.level,
+            s.width,
+            open,
+            now.duration_since(s.start).as_secs_f32(),
+            s.shown.as_ref().filter(|_| open > 0.0),
+            (r.left, r.top),
+            k,
+        );
+        if s.presented.as_ref() == Some(&key) {
+            return;
+        }
+        s.presented = Some(key);
+        let Some(surface) = s.surface.as_ref() else { return };
         let frame = Frame {
             k,
             t: now.duration_since(s.start).as_secs_f32(),
@@ -805,5 +852,14 @@ mod tests {
         image::imageops::resize(&bg, WIN_W as u32 * 2, WIN_H as u32 * 2, image::imageops::FilterType::Triangle)
             .save(std::env::var("OTTOMAN_PILL_PNG").unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn idle_pill_frame_key_is_stable() {
+        let a = frame_key(OrbState::Idle, false, 0.0, MIN_W, 0.0, 1.0, None, (100, 0), 1.25);
+        let b = frame_key(OrbState::Idle, false, 0.9, MIN_W, 0.0, 9.0, None, (100, 0), 1.25);
+        assert!(a == b, "mic level and time do not dirty an idle closed pill");
+        let c = frame_key(OrbState::Listening, true, 0.5, 300.0, 1.0, 1.0, Some(&("Listening".into(), String::new())), (100, 0), 1.25);
+        assert!(a != c);
     }
 }

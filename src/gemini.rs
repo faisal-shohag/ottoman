@@ -77,6 +77,11 @@ pub fn declarations() -> Value {
 
 /// The setup message for a session.
 pub fn setup(model: &str, voice: &str, system: &str, handle: Option<&str>) -> Value {
+    setup_thinking(model, voice, system, handle, "LOW")
+}
+
+/// [`setup`] with the user's thinking level ("LOW" snappy / "MEDIUM" deliberate).
+pub fn setup_thinking(model: &str, voice: &str, system: &str, handle: Option<&str>, thinking: &str) -> Value {
     let mut gen_cfg = json!({
         "responseModalities": ["AUDIO"],
         // Pages are read by tools (refs and text); MEDIUM keeps screenshots readable at about half the context of
@@ -84,9 +89,9 @@ pub fn setup(model: &str, voice: &str, system: &str, handle: Option<&str>) -> Va
         "mediaResolution": "MEDIA_RESOLUTION_MEDIUM",
         "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } },
     });
-    // Extended-thinking Live models refuse to start without a thinking level; MEDIUM keeps voice replies snappy.
+    // Extended-thinking Live models refuse to start without a thinking level; LOW keeps voice replies snappy.
     if model.to_lowercase().contains("thinking") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "MEDIUM" });
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": if thinking.eq_ignore_ascii_case("MEDIUM") { "MEDIUM" } else { "LOW" } });
     }
     let mut resumption = json!({});
     if let Some(h) = handle {
@@ -200,7 +205,7 @@ enum Event {
 }
 
 /// Live frames keep flowing this long after a tool ends, so the model sees the result land (pages load late).
-const FRAME_GRACE: Duration = Duration::from_millis(3500);
+const FRAME_GRACE: Duration = Duration::from_millis(1500);
 /// Silence after a tool result, during a task, before the model is nudged once to continue or wrap up.
 const NUDGE_AFTER: Duration = Duration::from_secs(8);
 
@@ -684,7 +689,7 @@ impl Session {
             system.push_str("\n\n");
             system.push_str(&block);
         }
-        let setup_msg = setup(&cfg.model, &cfg.voice, &system, self.handle.as_deref());
+        let setup_msg = setup_thinking(&cfg.model, &cfg.voice, &system, self.handle.as_deref(), &cfg.thinking);
         let ev = self.ev.clone();
         tokio::spawn(async move {
             // Gemini refuses to resume while the old connection with that handle is still open; give it a moment.
@@ -1827,7 +1832,7 @@ mod tests {
     fn setup_has_tools_voice_and_resumption() {
         let s = setup("gemini-3.8-live-extended-thinking", "Puck", "sys", Some("h1"));
         assert_eq!(s["setup"]["model"], "models/gemini-3.8-live-extended-thinking");
-        assert_eq!(s["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+        assert_eq!(s["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW");
         assert_eq!(s["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
         assert_eq!(s["setup"]["sessionResumption"]["handle"], "h1");
         assert_eq!(s["setup"]["tools"][0]["functionDeclarations"][0]["name"], "observe_workspace");

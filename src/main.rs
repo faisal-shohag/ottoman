@@ -28,7 +28,10 @@ use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::CreateMutexW,
-        UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage},
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage},
+        },
     },
     core::w,
 };
@@ -49,6 +52,11 @@ fn open(path: &std::path::Path) {
 }
 
 fn main() {
+    // One coordinate space for the whole process: per-monitor DPI V2 before any window exists, so pill,
+    // overlay, approval bubble, panel and screenshots all measure physical pixels. Mixed awareness made
+    // bubbles land offset by the display scale factor.
+    // SAFETY: process-wide setting, called once at startup before windows are created.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // Looks in the working directory and its parents, so `.env` at the project root works for `cargo run`.
     let _ = dotenvy::dotenv();
     let _guard = logs();

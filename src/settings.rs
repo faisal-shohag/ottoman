@@ -27,7 +27,6 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED},
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
                 AdjustWindowRectEx, AppendMenuW, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
@@ -224,6 +223,7 @@ enum Key {
     Annotations,
     Perception,
     Speed,
+    Thinking,
     Reflexes,
 }
 
@@ -305,6 +305,13 @@ const ROWS: &[Row] = &[
     },
     Row { page: 2, key: Key::Live, kind: Kind::Combo, title: "Voice model (Live)", desc: "Talks and listens to you." },
     Row { page: 2, key: Key::Decision, kind: Kind::Combo, title: "Safety model", desc: "Answers quick yes-or-no safety questions." },
+    Row {
+        page: 2,
+        key: Key::Thinking,
+        kind: Kind::Combo,
+        title: "Thinking",
+        desc: "Snappy answers sooner; Balanced deliberates more before acting. Applies to the next conversation.",
+    },
     Row {
         page: 3,
         key: Key::Pointer,
@@ -692,7 +699,6 @@ fn control(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, pos: [i
 fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
     // SAFETY: Win32 window and control creation on the UI thread; handles are checked and live until WM_DESTROY.
     unsafe {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -704,7 +710,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
         };
         RegisterClassW(&class);
 
-        let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+        let scale = crate::d2d::scale();
         let sc = |v: f32| (v * scale).round() as i32;
         let macros = crate::reflex::Macros::open().list();
         let macro_rows: Vec<(String, String, bool)> = macros
@@ -803,6 +809,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                             crate::motion::Speed::ALL.iter().map(|s| s.label().to_string()).collect(),
                             crate::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1),
                         ),
+                        Key::Thinking => (vec!["Snappy".to_string(), "Balanced".to_string()], usize::from(c.thinking.eq_ignore_ascii_case("MEDIUM"))),
                         Key::Live => model_items(&builtin.live, &c.model, &mut ids[0]),
                         Key::Decision => model_items(&builtin.decision, &c.decision_model, &mut ids[1]),
                         _ => (vec![], 0),
@@ -988,6 +995,9 @@ fn save(st: &mut State) -> Result<(), String> {
     c.hold_to_talk = combo_index(st, Key::Talk) == Some(1);
     if let Some(i) = combo_index(st, Key::Speed) {
         c.speed = crate::motion::Speed::ALL[i.min(2)];
+    }
+    if let Some(i) = combo_index(st, Key::Thinking) {
+        c.thinking = if i == 1 { "MEDIUM".into() } else { "LOW".into() };
     }
     if let Some(v) = combo_index(st, Key::Voice).and_then(|i| st.voices.get(i)) {
         c.voice = v.clone();
