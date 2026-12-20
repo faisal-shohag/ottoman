@@ -323,6 +323,20 @@ impl TaskManager {
         if recent.is_empty() { "(none yet)".into() } else { recent.join("\n") }
     }
 
+    /// Honest progress for the orb panel: the last few finished steps (shortened) and the current note/tool.
+    /// No percentages — only what actually happened. Step summaries can carry typed text, so they are clipped
+    /// hard and the panel is capture-excluded; the full text never leaves this machine's screen.
+    pub fn progress_snapshot(&self) -> (Vec<String>, Option<String>) {
+        let Some(s) = &self.session else { return (Vec::new(), None) };
+        if s.status.terminal() {
+            return (Vec::new(), None);
+        }
+        let done: Vec<String> =
+            s.completed_steps.iter().rev().take(3).rev().map(|step| clip_chars(step.split(" -> ").next().unwrap_or(step).trim(), 64)).collect();
+        let current = if !s.progress_note.is_empty() { Some(clip_chars(&s.progress_note, 80)) } else { s.active_tool.clone() };
+        (done, current)
+    }
+
     pub fn note_observation(&mut self, workspace_key: &str, summary: &str) {
         if let Some(s) = &mut self.session {
             if s.status.terminal() {

@@ -19,7 +19,7 @@
 
 ## ✨ What it does
 
-- **Talk from anywhere.** Press **Ctrl+Shift+Space** to start or stop talking. Ottoman lives in the tray, with no window to manage.
+- **Talk or type from anywhere.** Press **Ctrl+Shift+Space** to start or stop talking, or **Ctrl+Shift+T** (or double-click the orb) to type instead — same conversation, and typing can redirect a running task just like speech. The orb shows what Ottoman is doing (Thinking, Working, Waiting, Verifying, Paused by you), the steps done and the current step, and a speed switch (Deliberate/Balanced/Fast). Ottoman lives in the tray, with no window to manage.
 - **Works in your own Chrome.** Ottoman drives the Chrome you already use, with your logins, over the Chrome DevTools Protocol. It opens its own tabs and leaves yours alone unless you ask.
 - **Beyond the browser.** Ottoman opens Start menu apps and reads their controls through UI Automation, so it can click, type and use shortcuts in Calculator, Notepad, Settings, Office and most other apps. It uses your real mouse and keyboard only after you say yes once, and it pauses whenever you touch them.
 - **Asks before anything irreversible.** Paying, ordering, posting, sending, deleting and subscribing all wait for your OK. Say "yes", or click **Approve** on the notification or in the tray menu.
@@ -55,7 +55,8 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` seeds it on the first run only) |
 | `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
 | `voice`, `user_name` | Voice and the name Ottoman calls you |
-| `show_cursor` | Draw Ottoman's pointer on pages it works on |
+| `show_cursor` | Highlight the target and glow on pages Ottoman works on |
+| `speed` | `deliberate` / `balanced` / `fast`: glide, hover, typing and pacing |
 | `live_frames` | Stream the screen to the voice model while a task runs (default on) |
 | `annotations` | Let Ottoman draw circles, arrows and labels on screen to show/teach (default on) |
 | `perception_updates` | Tell the voice model when the page, dialog, focus or app changes during a task (default on) |

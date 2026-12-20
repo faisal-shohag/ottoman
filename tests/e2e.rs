@@ -40,8 +40,8 @@ fn hands(cdp: Option<String>, answer: fn(&str) -> bool) -> (Hands, Arc<Mutex<Vec
     std::thread::spawn(move || {
         for e in rx {
             if let UiEvent::Approval(Some(s)) = e {
-                let ok = answer(&s);
-                log.lock().unwrap().push(s);
+                let ok = answer(&s.summary);
+                log.lock().unwrap().push(s.summary);
                 a.resolve(ok);
             }
         }
@@ -242,7 +242,7 @@ async fn has_flag(h: &mut Hands, role: &str, name: &str, flag: &str) -> bool {
     re.find(&view).unwrap_or_else(|| panic!("no {role} \"{name}\" in:\n{view}")).as_str().contains(flag)
 }
 
-/// Ottoman's pointer window is on screen, topmost and click-through: it stays visible at rest, not only while moving.
+/// Ottoman's pointer window is on screen, topmost and click-through once it has acted (it fades out when idle).
 fn assert_pointer_visible() {
     use windows::{
         Win32::UI::WindowsAndMessaging::{FindWindowW, GWL_EXSTYLE, GetWindowLongW, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT},
@@ -312,6 +312,7 @@ async fn e2e_paint() {
     }
     ottoman::pointer::start(true);
     h.begin();
+    ottoman::pointer::glide(400, 300);
     assert_pointer_visible();
 
     // Open Paint and wait for its window to be readable.

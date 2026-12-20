@@ -796,6 +796,7 @@ impl Hands {
                 let pt = d.point(r).await.ok();
                 if let Some((px, py)) = pt {
                     pointer::glide(px, py);
+                    self.gate.set_anchor(Some((px, py)));
                 }
                 let label = self.app.as_ref().and_then(|a| a.labels.get(&r).cloned()).unwrap_or_default();
                 let window_text = self.app.as_ref().map(|a| a.text.clone()).unwrap_or_default();
