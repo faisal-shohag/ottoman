@@ -197,6 +197,12 @@ pub fn target() -> (i32, i32) {
     (g.path.to.0.round() as i32, g.path.to.1.round() as i32)
 }
 
+/// Where Ottoman last acted, if the pointer glided or clicked within `within` (anchors reply bubbles).
+pub fn recent(within: Duration) -> Option<(i32, i32)> {
+    let g = GLIDE.lock().unwrap();
+    (ENABLED.load(Ordering::SeqCst) && g.active.elapsed() < within).then(|| (g.path.to.0.round() as i32, g.path.to.1.round() as i32))
+}
+
 /// Keeps the pointer visible (approval waiting, aim-check capture) or lets it fade again.
 pub fn hold(on: bool) {
     let mut g = GLIDE.lock().unwrap();

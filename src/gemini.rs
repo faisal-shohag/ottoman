@@ -302,7 +302,7 @@ struct Batch {
 
 struct Session {
     d: Deps,
-    /// Ottoman's words in the current turn, for the orb caption.
+    /// Ottoman's words in the current turn, for the reply bubble.
     spoken: String,
     ev: mpsc::UnboundedSender<Event>,
     out: Option<mpsc::UnboundedSender<Message>>,
@@ -1557,7 +1557,8 @@ impl Session {
                 tracing::info!("ottoman: {t}");
                 self.transcript.model(t);
                 self.spoken.push_str(t);
-                self.d.ui.send(UiEvent::Caption(tail(&self.spoken, 90)));
+                // Skydive-style: the words appear as a bubble where Ottoman is working, not in the orb.
+                crate::overlay::say(&self.spoken);
             }
             for a in &p.audio {
                 self.d.audio.play(a);
@@ -1725,27 +1726,9 @@ impl Session {
     }
 }
 
-/// The last `n` characters of `s`, cut at a word, with "…" in front when shortened: the latest words of a reply.
-fn tail(s: &str, n: usize) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = s.chars().count();
-    if count <= n {
-        return s;
-    }
-    let cut: String = s.chars().skip(count - n).collect();
-    let cut = cut.split_once(' ').map(|(_, rest)| rest).unwrap_or(&cut);
-    format!("…{cut}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn caption_keeps_the_latest_words() {
-        assert_eq!(tail("Hi there", 90), "Hi there");
-        assert_eq!(tail("one two three four five", 10), "…four five");
-    }
 
     #[test]
     fn declares_memory_tools_and_no_legacy_act() {

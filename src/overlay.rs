@@ -93,9 +93,17 @@ struct Annotation {
     color: Color,
     born: Instant,
     expires: Instant,
+    /// Typing restarts from here when a reply grows: (when, units already shown then).
+    reveal: (Instant, u32),
+    /// Ottoman's live reply, updated in place as its words stream in (see [`say`]).
+    reply: bool,
 }
 
 impl Annotation {
+    fn new(shape: Shape, color: Color, born: Instant, expires: Instant) -> Annotation {
+        Annotation { shape, color, born, expires, reveal: (born, 0), reply: false }
+    }
+
     /// Opacity now: quick fade in, fade out over the last half second, 0 once expired.
     fn alpha(&self, now: Instant) -> f32 {
         if now >= self.expires {
@@ -120,11 +128,23 @@ impl Annotation {
         }
     }
 
-    /// How many UTF-16 units of a bubble's text are showing: it types on at 22 ms a character, never taking
-    /// more than 0.9 s for the whole text.
+    /// Seconds per character: 22 ms, but a label never takes more than 0.9 s; a reply types at the steady
+    /// 22 ms as it grows.
+    fn per(&self, len: u32) -> f32 {
+        if self.reply { 0.022 } else { (0.9 / len.saturating_sub(self.reveal.1).max(1) as f32).min(0.022) }
+    }
+
+    /// How many UTF-16 units of a bubble's text are showing.
     fn shown(&self, len: u32, now: Instant) -> u32 {
-        let per = (0.9 / len.max(1) as f32).min(0.022);
-        ((now.duration_since(self.born).as_secs_f32() / per) as u32).min(len)
+        let (t0, from) = self.reveal;
+        (from + (now.saturating_duration_since(t0).as_secs_f32() / self.per(len)) as u32).min(len)
+    }
+
+    /// Whether the typing dot shows: while text is still coming in, and half a second after.
+    fn dot(&self, len: u32, now: Instant) -> bool {
+        let (t0, from) = self.reveal;
+        let done = t0 + Duration::from_secs_f32(len.saturating_sub(from) as f32 * self.per(len));
+        now < done + Duration::from_millis(500)
     }
 }
 
@@ -169,10 +189,76 @@ pub fn annotate(shape: Shape, color: Color, seconds: f32) {
     let now = Instant::now();
     let mut list = ANNOTATIONS.lock().unwrap();
     list.retain(|a| a.expires > now);
-    list.push(Annotation { shape, color, born: now, expires: now + Duration::from_secs_f32(seconds.clamp(1.0, 30.0)) });
+    list.push(Annotation::new(shape, color, now, now + Duration::from_secs_f32(seconds.clamp(1.0, 30.0))));
     if list.len() > MAX_ANNOTATIONS {
         let drop = list.len() - MAX_ANNOTATIONS;
         list.drain(..drop);
+    }
+}
+
+/// How long a reply stays after its last words: long enough to read, then it fades.
+fn reply_life(text: &str) -> Duration {
+    Duration::from_secs_f32((4.0 + 0.25 * text.split_whitespace().count() as f32).min(30.0))
+}
+
+/// The turn's words seen so far and where the current bubble's page starts in them (a byte index).
+static SPOKEN: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
+/// A reply bubble holds about this many characters; past that it turns the page to the words not yet shown.
+const PAGE: usize = 240;
+
+/// Shows Ottoman's words as one live reply bubble, Skydive-style: near where it last acted (the pointer's
+/// target), or at the top centre when it has not been acting. Called with all the turn's words so far: words
+/// that continue the reply grow the bubble in place (only the new ones type on), a long reply turns the page
+/// to a fresh bubble of the words not yet shown, and anything else starts a new reply.
+pub fn say(spoken: &str) {
+    let page = {
+        let mut seen = SPOKEN.lock().unwrap();
+        if seen.0.is_empty() || !spoken.starts_with(seen.0.as_str()) {
+            seen.1 = 0;
+        } else if spoken[seen.1..].chars().count() > PAGE {
+            seen.1 = seen.0.len();
+        }
+        seen.0 = spoken.to_string();
+        // A new page never opens on the previous sentence's stray punctuation.
+        spoken[seen.1..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':')).to_string()
+    };
+    show_reply(&page);
+}
+
+fn show_reply(text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut list = ANNOTATIONS.lock().unwrap();
+    list.retain(|a| a.expires > now);
+    if let Some(a) = list.iter_mut().find(|a| a.reply)
+        && let Shape::Label { text: old, .. } = &a.shape
+        && text.starts_with(old.as_str())
+    {
+        if text != old.as_str() {
+            a.reveal = (now, a.shown(old.encode_utf16().count() as u32, now));
+            a.shape = Shape::Label { at: label_at(&a.shape), text: text.to_string() };
+        }
+        a.expires = now + reply_life(text);
+        return;
+    }
+    list.retain(|a| !a.reply);
+    let at = crate::pointer::recent(Duration::from_secs(6)).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
+        // SAFETY: plain metric query.
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+        (w / 2.0, 0.0)
+    });
+    let mut a = Annotation::new(Shape::Label { at, text: text.to_string() }, Color::White, now, now + reply_life(text));
+    a.reply = true;
+    list.push(a);
+}
+
+fn label_at(shape: &Shape) -> (f32, f32) {
+    match shape {
+        Shape::Label { at, .. } => *at,
+        _ => (0.0, 0.0),
     }
 }
 
@@ -353,8 +439,7 @@ fn paint(c: &Canvas, a: &Annotation, now: Instant, screen: (f32, f32)) {
             let origin = (r.0 + pad.0, r.1 + pad.1);
             c.text(&t, origin, shown, ink, alpha);
             // The dot leads the text as it streams in and lingers a moment at the end.
-            let typed_at = age - shown as f32 * (0.9 / t.units().max(1) as f32).min(0.022);
-            if shown < t.units() || typed_at < 0.5 {
+            if a.dot(t.units(), now) {
                 let (x, y) = t.caret(shown);
                 c.fill_circle((origin.0 + x + px * 0.42, origin.1 + y), px * 0.32, ink, alpha);
             }
@@ -374,7 +459,7 @@ mod tests {
     use super::*;
 
     fn ann(shape: Shape, born: Instant, secs: f32) -> Annotation {
-        Annotation { shape, color: Color::Teal, born, expires: born + Duration::from_secs_f32(secs) }
+        Annotation::new(shape, Color::Teal, born, born + Duration::from_secs_f32(secs))
     }
 
     #[test]
@@ -454,12 +539,7 @@ mod tests {
         let (w, h) = (400usize, 300usize);
         let live = vec![
             ann(Shape::Circle { centre: (100.0, 200.0), radius: (40.0, 40.0) }, t0, 10.0),
-            Annotation {
-                shape: Shape::Label { at: (280.0, 200.0), text: "Click here".into() },
-                color: Color::White,
-                born: t0,
-                expires: t0 + Duration::from_secs(10),
-            },
+            Annotation::new(Shape::Label { at: (280.0, 200.0), text: "Click here".into() }, Color::White, t0, t0 + Duration::from_secs(10)),
         ];
         let s = Surface::new(w as i32, h as i32).unwrap();
         s.draw((0, 0, w as i32, h as i32), |c| render(c, &live, Instant::now(), (w as f32, h as f32)));
@@ -485,7 +565,7 @@ mod tests {
     fn preview() {
         let t0 = Instant::now() - Duration::from_secs(2);
         let (w, h) = (900usize, 360usize);
-        let mk = |shape, color| Annotation { shape, color, born: t0, expires: t0 + Duration::from_secs(20) };
+        let mk = |shape, color| Annotation::new(shape, color, t0, t0 + Duration::from_secs(20));
         let live = vec![
             mk(Shape::Circle { centre: (120.0, 250.0), radius: (46.0, 30.0) }, Color::White),
             mk(Shape::Arrow { from: (260.0, 180.0), to: (150.0, 235.0) }, Color::White),
@@ -508,7 +588,56 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_grows_in_place_and_types_only_the_new_words() {
+        let now = Instant::now();
+        let mut a = ann(Shape::Label { at: (0.0, 0.0), text: String::new() }, now - Duration::from_secs(2), 10.0);
+        a.reply = true;
+        assert_eq!(a.shown(20, now), 20, "earlier words fully typed");
+        a.reveal = (now, 20);
+        assert_eq!(a.shown(60, now), 20, "new words start typing from where it was");
+        assert_eq!(a.shown(60, now + Duration::from_millis(440)), 40, "at a steady 22 ms a character");
+        assert!(a.dot(60, now + Duration::from_millis(500)) && !a.dot(60, now + Duration::from_secs(2)), "dot while typing, then gone");
+        assert!(reply_life("one two three") < reply_life(&"word ".repeat(40)), "longer replies stay longer");
+    }
+
+    /// Tests that touch the shared annotation list take this so they never interleave.
+    static SHARED: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn say_keeps_one_reply_and_grows_it() {
+        let _one = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let reply_text = || {
+            ANNOTATIONS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| a.reply)
+                .map(|a| match &a.shape {
+                    Shape::Label { text, .. } => text.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+        };
+        say("Opening");
+        say("Opening your inbox now.");
+        assert_eq!(reply_text(), "Opening your inbox now.");
+        say("Something else entirely");
+        assert_eq!(reply_text(), "Something else entirely", "a new turn replaces the old reply");
+        let long = format!("Something else entirely. {}", "more words here ".repeat(20));
+        say(&long);
+        let page = reply_text();
+        assert!(
+            page.chars().count() < long.chars().count() && long.trim_end().ends_with(page.as_str()) && page.starts_with("more"),
+            "a long reply turns the page: {page:?}"
+        );
+        assert_eq!(ANNOTATIONS.lock().unwrap().iter().filter(|a| a.reply).count(), 1, "one reply bubble at a time");
+        clear();
+    }
+
+    #[test]
     fn annotate_caps_and_clear_empties() {
+        let _one = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         clear();
         for i in 0..(MAX_ANNOTATIONS + 5) {
             annotate(Shape::Circle { centre: (i as f32, 0.0), radius: (10.0, 10.0) }, Color::Teal, 5.0);
