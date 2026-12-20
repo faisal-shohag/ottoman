@@ -4,7 +4,7 @@
 //! with the mic on the right and, while Ottoman is busy, a black Stop button beside it.
 //!
 //! Click the mic to start or stop talking, the text to type instead (or double-click, or Ctrl+Shift+T),
-//! Stop (or right-click) to stop everything. Ottoman's pointer dot is born at the pill's bottom edge
+//! Stop (or right-click) to stop everything. Ottoman's pointer is born at the pill's bottom edge
 //! ([`crate::pointer::set_home`]) and idle replies hang just below it. States come from real session/tool state,
 //! never decoration; progress is a real step count, never a fake percentage.
 //!
@@ -593,7 +593,7 @@ fn render() {
             s.width = want;
         }
         s.layout = Layout::new(s.width, busy);
-        // Ottoman's pointer dot is born at the pill's bottom edge.
+        // Ottoman's pointer is born at the pill's bottom edge.
         crate::pointer::set_home(r.left + ((s.layout.x + s.layout.w / 2.0) * k) as i32, r.top + ((PILL_TOP + PILL_H) * k) as i32);
 
         let (w, h) = ((WIN_W * k).round() as i32, (WIN_H * k).round() as i32);

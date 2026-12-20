@@ -107,11 +107,12 @@ impl Layout {
     }
 }
 
-/// The window's top-left for a bubble of `size` (bubble pixels) about `anchor`: centred below the target so
-/// the dot and the reply bubble above it stay visible, flipped above near the bottom, kept on the screen.
+/// The window's top-left for a bubble of `size` (bubble pixels) about `anchor`: centred below the target, past
+/// the pointer's arrow, so the arrow and the reply bubble above it stay visible; flipped above near the bottom,
+/// kept on the screen.
 fn place(anchor: (i32, i32), size: (f32, f32), margin: f32, screen: (i32, i32)) -> (i32, i32) {
     let (sw, sh) = (screen.0 as f32, screen.1 as f32);
-    let gap = 26.0 * d2d::scale();
+    let gap = crate::pointer::REACH * d2d::scale();
     let mut top = anchor.1 as f32 + gap;
     if top + size.1 > sh - 8.0 {
         top = anchor.1 as f32 - gap - size.1;
@@ -422,7 +423,7 @@ mod tests {
         let screen = (1920, 1080);
         let size = (360.0, 150.0);
         let (x, y) = place((960, 400), size, 16.0, screen);
-        assert!(y + 16 > 400, "below the target");
+        assert!(y + 16 >= 400 + crate::pointer::REACH as i32, "below the target, clear of the arrow");
         assert_eq!(x + 16 + 180, 960, "centred");
         let (_, y) = place((960, 1000), size, 16.0, screen);
         assert!(y + 16 + 150 < 1000, "flipped above near the bottom");

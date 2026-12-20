@@ -166,14 +166,14 @@ fn label_size(text: &str) -> (f32, f32) {
     (w + 2.0 * pad.0 + px * 0.6, h + 2.0 * pad.1)
 }
 
-/// Where a bubble of `size` goes for a target point: centred above it, flipped below near the top of the screen,
-/// clamped inside the screen. Returns (left, top, width, height).
+/// Where a bubble of `size` goes for a target point: centred above it, flipped below (past the pointer's arrow,
+/// which hangs below its tip) near the top of the screen, clamped inside the screen. Returns (left, top, width, height).
 fn label_rect(at: (f32, f32), size: (f32, f32), screen: (f32, f32)) -> (f32, f32, f32, f32) {
     let (bw, bh) = size;
     let gap = 18.0 * d2d::scale();
     let mut top = at.1 - gap - bh;
     if top < 8.0 {
-        top = at.1 + gap;
+        top = at.1 + crate::pointer::REACH * d2d::scale();
     }
     let left = (at.0 - bw / 2.0).clamp(8.0, (screen.0 - bw - 8.0).max(8.0));
     let top = top.clamp(8.0, (screen.1 - bh - 8.0).max(8.0));
@@ -606,7 +606,7 @@ mod tests {
         let above = label_rect((960.0, 500.0), size, screen);
         assert!(above.1 + above.3 < 500.0, "bubble above the target: {above:?}");
         let below = label_rect((960.0, 30.0), size, screen);
-        assert!(below.1 > 30.0, "near the top edge the bubble flips below: {below:?}");
+        assert!(below.1 >= 30.0 + crate::pointer::REACH, "near the top edge the bubble flips below, clear of the arrow: {below:?}");
         let long = label_size("A much longer label that has to wrap onto a second line because it is wide");
         assert!(long.1 > size.1, "long text wraps taller: {long:?}");
         let left = label_rect((10.0, 500.0), long, screen);

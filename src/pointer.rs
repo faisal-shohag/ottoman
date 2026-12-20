@@ -1,7 +1,7 @@
-//! Ottoman's own pointer: ONE solid dark dot with a white rim, everywhere — desktop apps and over Chrome alike
-//! (no second in-page cursor, and a dot never looks like the user's own arrow). It glides along a curved,
-//! hand-like path to each control Ottoman acts on and ripples when it clicks; the dot's centre is where the
-//! action lands. Over a dark background it flips to a white dot with a dark rim, so it never vanishes. The user's own mouse is not moved by it. Drawn with Direct2D (`d2d.rs`).
+//! Ottoman's own pointer: ONE black arrow with a thin white rim and a soft shadow (Skydive-style), everywhere —
+//! desktop apps and over Chrome alike (no second in-page cursor). It glides along a curved, hand-like path to
+//! each control Ottoman acts on and ripples when it clicks; the arrow's tip is where the action lands. Over a
+//! dark background it flips to a white arrow with a dark rim, so it never vanishes. The user's own mouse is not moved by it. Drawn with Direct2D (`d2d.rs`).
 //!
 //! It is a small layered window on its own thread: click-through (WS_EX_TRANSPARENT, so `WindowFromPoint` sees
 //! the app under it), never activated and visible in screen captures (aim checks look for it). It fades away
@@ -39,11 +39,11 @@ use crate::{
 
 pub use crate::motion::Speed;
 
-/// Window size and where the dot's centre sits in it (room around it for the click ripple), at 96 DPI.
+/// Window size and where the arrow's tip sits in it (room around it for the click ripple), at 96 DPI.
 const SIZE_PX: i32 = 72;
 const TIP: f32 = 36.0;
 
-/// The window's side and the dot's offset in it, in screen pixels at the display scale.
+/// The window's side and the tip's offset in it, in screen pixels at the display scale.
 fn dims() -> (i32, f32) {
     let k = crate::d2d::scale();
     ((SIZE_PX as f32 * k).round() as i32, TIP * k)
@@ -55,19 +55,19 @@ const FADE: Duration = Duration::from_millis(800);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SPEED: AtomicU8 = AtomicU8::new(1); // index into Speed::ALL; Balanced until config loads
 static SEED: AtomicU64 = AtomicU64::new(1);
-/// Where the dot is born when it appears: the pill's bottom edge (i32::MIN: not set, start where it last was).
+/// Where the pointer is born when it appears: the pill's bottom edge (i32::MIN: not set, start where it last was).
 static HOME: (AtomicI32, AtomicI32) = (AtomicI32::new(i32::MIN), AtomicI32::new(i32::MIN));
-/// Whether the screen around the dot is dark (the dot then draws white with a dark rim).
+/// Whether the screen around the tip is dark (the arrow then draws white with a dark rim).
 static DARK_BG: AtomicBool = AtomicBool::new(false);
 /// Sample the background every this many frames (~150 ms): screen reads are not free.
 const SAMPLE_EVERY: u32 = 10;
 
-/// Dark-background decision with hysteresis, so a mid-grey page does not make the dot flicker.
+/// Dark-background decision with hysteresis, so a mid-grey page does not make the arrow flicker.
 fn pick_dark(was_dark: bool, luminance: f32) -> bool {
     if was_dark { luminance < 0.45 } else { luminance < 0.3 }
 }
 
-/// Mean relative luminance of four screen points around (x, y), `r` pixels out (outside the dot and its shadow).
+/// Mean relative luminance of four screen points around (x, y), `r` pixels out (clear of the arrow and its shadow).
 fn background(x: f32, y: f32, r: f32) -> Option<f32> {
     // SAFETY: reading pixels through the screen DC, released before returning.
     unsafe {
@@ -199,13 +199,13 @@ pub fn target() -> (i32, i32) {
     (g.path.to.0.round() as i32, g.path.to.1.round() as i32)
 }
 
-/// Sets where the dot is born when it appears (the pill's bottom centre, screen pixels).
+/// Sets where the pointer is born when it appears (the pill's bottom centre, screen pixels).
 pub fn set_home(x: i32, y: i32) {
     HOME.0.store(x, Ordering::Relaxed);
     HOME.1.store(y, Ordering::Relaxed);
 }
 
-/// The dot's birthplace, if the pill has set one.
+/// The pointer's birthplace, if the pill has set one.
 pub fn home() -> Option<(i32, i32)> {
     let (x, y) = (HOME.0.load(Ordering::Relaxed), HOME.1.load(Ordering::Relaxed));
     (x != i32::MIN).then_some((x, y))
@@ -246,7 +246,7 @@ pub fn glide_gentle(x: i32, y: i32, gentle: bool) -> Duration {
     let now = Instant::now();
     let mut g = GLIDE.lock().unwrap();
     let to = (x as f32, y as f32);
-    // A hidden dot does not jump from where it faded: it is born at the pill and flies out to the target.
+    // A hidden pointer does not jump from where it faded: it is born at the pill and flies out to the target.
     let from = match home() {
         Some(h) if g.alpha(now) <= 0.0 => (h.0 as f32, h.1 as f32),
         _ => g.at(now),
@@ -377,9 +377,17 @@ fn tick() {
     });
 }
 
-/// One frame: a soft shadow, a white rim, the dark dot and, after a click, a ripple ring (white under dark so it
-/// reads on light and dark pages alike). `k` is the display scale; `dark` (a dark background) swaps the dot to
-/// white with a dark rim.
+/// How far below (and right of) the tip the arrow and its shadow reach, at 96 DPI: bubbles placed under the
+/// tip start past it so they never cover the arrow.
+pub const REACH: f32 = 32.0;
+
+/// The arrow's outline (tip, right wing, notch, bottom wing) relative to the tip, at 96 DPI. The tip vertex sits
+/// 1.5 px in, so the rounded rim's outer edge lands on the click point.
+const ARROW: [(f32, f32); 4] = [(1.5, 1.5), (21.0, 8.8), (12.6, 12.6), (8.8, 21.0)];
+
+/// One frame: a soft shadow, a white rim, the black arrow and, after a click, a ripple ring at the tip (white
+/// under dark so it reads on light and dark pages alike). `at` is the tip; `k` is the display scale; `dark` (a
+/// dark background) swaps the arrow to white with a dark rim.
 fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32, dark: bool) {
     let (rim, body) = if dark { (crate::theme::DOT, 0xFFFFFF) } else { (0xFFFFFF, crate::theme::DOT) };
     if let Some(age) = ripple {
@@ -388,11 +396,17 @@ fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32, da
         c.stroke_ellipse(at, (r, r), 4.0 * k, 0xFFFFFF, 0.55 * fade);
         c.stroke_ellipse(at, (r, r), 2.0 * k, crate::theme::DOT, 0.85 * fade);
     }
+    let arrow = |dx: f32, dy: f32| ARROW.map(|(x, y)| (at.0 + (x + dx) * k, at.1 + (y + dy) * k));
+    // Soft shadow: widening strokes of a shape nudged down and right.
+    let shadow = arrow(0.8, 2.0);
     for i in 0..4 {
-        c.fill_circle((at.0, at.1 + 1.5 * k), (10.0 + i as f32 * 1.2) * k, 0x000000, 0.07 * alpha);
+        c.stroke_polygon(&shadow, (6.0 + 2.5 * i as f32) * k, 0x000000, 0.06 * alpha);
     }
-    c.fill_circle(at, 9.5 * k, rim, alpha);
-    c.fill_circle(at, 7.5 * k, body, alpha);
+    let shape = arrow(0.0, 0.0);
+    c.stroke_polygon(&shape, 6.0 * k, rim, alpha);
+    c.fill_polygon(&shape, body, alpha);
+    // Rounds the body's corners (round joins) the way the rim rounds its own.
+    c.stroke_polygon(&shape, 2.4 * k, body, alpha);
 }
 
 #[cfg(test)]
@@ -409,30 +423,40 @@ mod tests {
         rendered_on(ripple, false)
     }
 
+    /// BGRA of the pixel at (dx, dy) from the tip.
+    fn px_at(s: &Surface, dx: f32, dy: f32) -> [u8; 4] {
+        let i = (((TIP + dy) as usize) * SIZE_PX as usize + (TIP + dx) as usize) * 4;
+        s.pixels()[i..i + 4].try_into().unwrap()
+    }
+
+    /// Inside the body; on the rim outside the top edge.
+    const BODY: (f32, f32) = (8.0, 8.0);
+    const RIM: (f32, f32) = (12.0, 3.0);
+
     #[test]
-    fn flips_to_a_white_dot_on_dark_backgrounds_with_hysteresis() {
+    fn flips_to_a_white_arrow_on_dark_backgrounds_with_hysteresis() {
         let s = rendered_on(None, true);
-        let i = ((TIP as usize) * SIZE_PX as usize + TIP as usize) * 4;
-        assert!(s.pixels()[i..i + 4].iter().all(|c| *c > 240), "white centre on dark");
-        let j = ((TIP as usize) * SIZE_PX as usize + (TIP + 8.6) as usize) * 4;
-        assert!(s.pixels()[j..j + 3].iter().all(|c| *c < 40), "dark rim on dark");
+        assert!(px_at(&s, BODY.0, BODY.1).iter().all(|c| *c > 240), "white body on dark");
+        assert!(px_at(&s, RIM.0, RIM.1)[..3].iter().all(|c| *c < 40), "dark rim on dark");
         assert!(pick_dark(false, 0.1) && !pick_dark(false, 0.35), "light until clearly dark");
         assert!(pick_dark(true, 0.4) && !pick_dark(true, 0.5), "stays dark through mid-grey");
     }
 
     #[test]
-    fn draws_a_dark_dot_with_a_white_rim_and_clear_corners() {
+    fn draws_a_black_arrow_with_a_white_rim_tip_on_the_click_point() {
         let s = rendered(None);
         let px = s.pixels();
-        let at = |x: f32, y: f32| {
-            let i = ((y as usize) * SIZE_PX as usize + x as usize) * 4;
-            [px[i], px[i + 1], px[i + 2], px[i + 3]]
-        };
-        let body = at(TIP, TIP);
+        let body = px_at(&s, BODY.0, BODY.1);
         assert_eq!(body[3], 255);
-        assert!(body[..3].iter().all(|c| *c < 40), "dark centre {body:?}");
-        assert!(at(TIP + 8.6, TIP)[..3].iter().all(|c| *c > 220), "white rim {:?}", at(TIP + 8.6, TIP));
-        assert_eq!(at(1.0, 1.0)[3], 0, "clear corner");
+        assert!(body[..3].iter().all(|c| *c < 40), "black body {body:?}");
+        assert!(px_at(&s, RIM.0, RIM.1).iter().all(|c| *c > 220), "white rim {:?}", px_at(&s, RIM.0, RIM.1));
+        // The tip is the arrow's extreme point: the click point is covered, nothing reaches up-left of it.
+        assert!(px_at(&s, 0.0, 0.0)[3] > 200, "tip on the click point {:?}", px_at(&s, 0.0, 0.0));
+        assert!(px_at(&s, -3.0, -3.0)[3] < 10, "nothing past the tip {:?}", px_at(&s, -3.0, -3.0));
+        // The arrow points up-left: down-left and up-right of the tip stay clear.
+        assert_eq!(px_at(&s, -12.0, 20.0)[3], 0, "clear beside the arrow");
+        assert_eq!(px_at(&s, 20.0, -10.0)[3], 0, "clear above the wing");
+        assert_eq!(px[3], 0, "clear corner");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
         let with_ripple = rendered(Some(0.4));
         assert!(with_ripple.pixels().chunks(4).filter(|p| p[3] > 0).count() > px.chunks(4).filter(|p| p[3] > 0).count(), "ripple adds a ring");
@@ -447,6 +471,67 @@ mod tests {
         let rgba: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         let img = image::RgbaImage::from_raw(n, n, rgba).unwrap();
         image::imageops::resize(&img, n * 4, n * 4, image::imageops::FilterType::Nearest).save(std::env::var("OTTOMAN_POINTER_PNG").unwrap()).unwrap();
+    }
+
+    /// A small app scene (a heading, a "Save" and a "Delete" button) on a light or dark page with the pointer at
+    /// `at`, as JPEG (what aim checks send). Buttons: Save centred at (240, 230), Delete at (560, 230).
+    fn scene(dark: bool, at: (f32, f32)) -> Vec<u8> {
+        use crate::d2d::{DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, text};
+        let (w, h) = (800, 420);
+        let (page, ink, button) = if dark { (0x1E1F22, 0xE8E8E8, 0x3A3D42) } else { (0xF7F7F8, 0x1A1A1A, 0xE4E6EA) };
+        let s = Surface::new(w, h).unwrap();
+        s.draw((0, 0, w, h), |c| {
+            c.fill_round_rect((0.0, 0.0, w as f32, h as f32), 0.0, page, 1.0);
+            let title = text("Unsaved changes in report.docx", 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 700.0).unwrap();
+            c.text(&title, (80.0, 90.0), title.units(), ink, 1.0);
+            for (cx, label, fill) in [(240.0, "Save", 0x2563EB), (560.0, "Delete", button)] {
+                c.fill_round_rect((cx - 90.0, 200.0, 180.0, 60.0), 10.0, fill, 1.0);
+                let t = text(label, 22.0, DWRITE_FONT_WEIGHT_REGULAR, 160.0).unwrap();
+                c.text(&t, (cx - t.w / 2.0, 230.0 - t.h / 2.0), t.units(), if fill == 0x2563EB { 0xFFFFFF } else { ink }, 1.0);
+            }
+            paint(c, at, 1.0, None, 1.0, dark);
+        });
+        let rgb: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let img = image::RgbImage::from_raw(w as u32, h as u32, rgb).unwrap();
+        if let Ok(dir) = std::env::var("OTTOMAN_POINTER_DIR") {
+            let _ = img.save(format!("{dir}/scene-{}-{}-{}.png", if dark { "dark" } else { "light" }, at.0, at.1));
+        }
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img).unwrap();
+        out
+    }
+
+    /// Aim checks still find the pointer: the real decision model judges the pointer on "Save" (yes), on "Delete"
+    /// and on blank page (no), on light and dark pages, three runs each. Prints every probability.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "calls Gemini (needs GEMINI_API_KEY or the stored key); run with --ignored"]
+    async fn aim_check_finds_the_pointer() {
+        let _ = dotenvy::dotenv();
+        let d = crate::decider::Decider::new(crate::config::api_key().expect("Gemini key"), crate::config::Config::default().decision_model);
+        // Save spans x 150-330, y 200-260. The last two judge the tip, not the body: the tip just outside Save
+        // with the arrow's body over its corner (no), and the tip inside Save's corner with the body off it (yes).
+        let cases = [
+            ((240.0, 230.0), true, "on Save"),
+            ((560.0, 230.0), false, "on Delete"),
+            ((400.0, 340.0), false, "on blank page"),
+            ((138.0, 186.0), false, "tip outside Save, body over it"),
+            ((322.0, 252.0), true, "tip in Save's corner, body off it"),
+        ];
+        let mut wrong = Vec::new();
+        for dark in [false, true] {
+            for &(at, want, name) in &cases {
+                let frame = scene(dark, at);
+                for run in 0..3 {
+                    // No coordinates: the model has to find the pointer in the picture.
+                    let p = d.aimed("Save the report", "Click \"Save\"", "wherever the pointer is drawn on the screenshot", Some(&frame)).await.unwrap_or(-1.0);
+                    println!("aim {} {name} run {run}: p={p:.2}", if dark { "dark" } else { "light" });
+                    if (p >= 0.5) != want {
+                        wrong.push(format!("{} {name} run {run}: {p:.2}", if dark { "dark" } else { "light" }));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "wrong aim verdicts: {wrong:?}");
     }
 
     fn glide_at(from: (f32, f32), to: (f32, f32), start: Instant, dur: Duration) -> Glide {
