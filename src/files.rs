@@ -98,6 +98,17 @@ pub fn png_bytes(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
+/// Like [`squared_jpeg`], but first shrinks the image so its longest side is at most `max_side` pixels. Live
+/// frames stream once a second, so they are capped; observation screenshots stay full-size.
+pub fn squared_jpeg_capped(img: &image::DynamicImage, max_side: u32) -> Result<Vec<u8>, String> {
+    let side = img.width().max(img.height());
+    if side <= max_side || max_side == 0 {
+        return squared_jpeg(img);
+    }
+    let scaled = img.resize(max_side, max_side, image::imageops::FilterType::Triangle);
+    squared_jpeg(&scaled)
+}
+
 /// Pads an image to a square (black below or to the right) and encodes it as JPEG, for the model to point at on its
 /// 0-1000 grid, which it lays over a square frame.
 pub fn squared_jpeg(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -135,6 +146,16 @@ mod tests {
         assert_eq!(png_name(None, 42), "screenshot-42.png");
         assert_eq!(png_name(Some("my shot"), 0), "my-shot.png");
         assert_eq!(png_name(Some("../x.png"), 0), "---x-png.png");
+    }
+
+    #[test]
+    fn capped_shrinks_to_max_side_and_stays_square() {
+        let img = image::DynamicImage::new_rgb8(400, 200);
+        let back = image::load_from_memory(&squared_jpeg_capped(&img, 100).unwrap()).unwrap();
+        assert_eq!((back.width(), back.height()), (100, 100));
+        let small = image::DynamicImage::new_rgb8(40, 20);
+        let back = image::load_from_memory(&squared_jpeg_capped(&small, 100).unwrap()).unwrap();
+        assert_eq!((back.width(), back.height()), (40, 40), "already under the cap: untouched");
     }
 
     #[test]

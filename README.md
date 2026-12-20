@@ -24,6 +24,8 @@
 - **Beyond the browser.** Ottoman opens Start menu apps and reads their controls through UI Automation, so it can click, type and use shortcuts in Calculator, Notepad, Settings, Office and most other apps. It uses your real mouse and keyboard only after you say yes once, and it pauses whenever you touch them.
 - **Asks before anything irreversible.** Paying, ordering, posting, sending, deleting and subscribing all wait for your OK. Say "yes", or click **Approve** on the notification or in the tray menu.
 - **Stops instantly.** Press **Esc twice**, or use **Stop** in the tray menu. Speech, the running task and any held keys all stop at once.
+- **Watches while it works.** During a task Ottoman streams the screen to the voice model about once a second (only when it changed), so it sees pages load and actions land instead of waiting for the next look. Never over a password field or dialog, and never when idle. Settings → Control → "Watch while working".
+- **Shows and teaches.** Ask "where is…?" or "show me how" and Ottoman circles, points at and labels things on your screen without clicking. The drawings are click-through, fade away on their own, and vanish when you stop it. Settings → Control → "Draw on screen".
 
 ## 🚀 Quick start
 
@@ -55,6 +57,8 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
 | `voice`, `user_name` | Voice and the name Ottoman calls you |
 | `show_cursor` | Draw Ottoman's pointer on pages it works on |
+| `live_frames` | Stream the screen to the voice model while a task runs (default on) |
+| `annotations` | Let Ottoman draw circles, arrows and labels on screen to show/teach (default on) |
 | `drive_consent` | Set once you allow real mouse and keyboard input |
 | `[decider] risk / approval / check` | Turn each use of the decision model on or off |
 
@@ -115,6 +119,7 @@ pwsh scripts/release.ps1 0.3.0         # on clean main: bump, commit, tag; then 
 | `src/browser.rs`, `src/cdp.rs`, `src/snapshot.rs`, `src/chrome.rs` | Chrome over CDP |
 | `src/desktop.rs`, `src/input.rs` | UI Automation, and real input for Drive mode |
 | `src/safety.rs`, `src/decider.rs`, `src/hooks.rs` | Approval gates, decision model, Esc twice and hands-off detection |
+| `src/frames.rs`, `src/overlay.rs` | Live frame streaming during tasks (diff-gated), and the click-through annotation overlay |
 | `src/prompt.rs` | Instructions for both models (safety rules first) |
 
 ## Ported from Tauri: what changed

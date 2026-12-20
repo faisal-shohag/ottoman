@@ -7,7 +7,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -221,6 +221,8 @@ pub struct Deps {
     pub workspace: Arc<std::sync::Mutex<crate::workspace::WorkspaceContext>>,
     /// Live-owned task state, limits and verification evidence.
     pub tasks: Arc<std::sync::Mutex<crate::task::TaskManager>>,
+    /// Capture permission for live frames, published by `Hands` (password field focused / dialog open).
+    pub frame_gate: crate::frames::FrameGate,
     /// Test hook: connect here instead of Google.
     pub url: Option<String>,
 }
@@ -233,6 +235,8 @@ enum Event {
     OpenFailed(u64, String),
     Mic(Vec<i16>),
     ToolDone(u64, String, String, Value, Option<Vec<u8>>),
+    /// One live frame (JPEG) from the streamer, to send as `realtimeInput.video` if still allowed.
+    LiveFrame(Vec<u8>),
     Reconnect,
 }
 
@@ -248,6 +252,9 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             }
         }
     });
+    // Live frames: while a task runs, stream diff-gated screen frames so the model watches actions land.
+    let task_active = Arc::new(AtomicBool::new(false));
+    spawn_frame_streamer(&d, ev_tx.clone(), task_active.clone());
     tokio::spawn(async move {
         let mut s = Session {
             d,
@@ -274,6 +281,7 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             tool_queue: VecDeque::new(),
             active_tool: None,
             turn_begun: false,
+            task_active,
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -319,6 +327,66 @@ struct Session {
     active_tool: Option<(String, String, tokio::task::JoinHandle<()>)>,
     /// Whether a task was already begun for the current user turn.
     turn_begun: bool,
+    /// Shared with the frame streamer: true while a structured tool or `act` task is running.
+    task_active: Arc<AtomicBool>,
+}
+
+/// Streams live screen frames to the session actor while a task is active: one capture per second, sent only
+/// when the screen changed meaningfully. Every safety rule is re-checked before each capture (setting, task
+/// active, not stopped, no password field or dialog, no blocked app in front); the actor re-checks before
+/// sending, so a frame captured as the task ended is dropped rather than sent while idle.
+fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active: Arc<AtomicBool>) {
+    let cfg = d.cfg.clone();
+    let abort = d.abort.clone();
+    let gate = d.frame_gate.clone();
+    tokio::spawn(async move {
+        let mut diff = crate::frames::DiffGate::new();
+        let mut was_active = false;
+        loop {
+            tokio::time::sleep(Duration::from_millis(crate::frames::FRAME_INTERVAL_MS)).await;
+            let active = task_active.load(Ordering::SeqCst);
+            if was_active && !active {
+                tracing::info!("timing: live frames sent {} skipped {} (unchanged)", diff.sent, diff.skipped);
+                diff.reset();
+            }
+            was_active = active;
+            let enabled = cfg.lock().map(|c| c.live_frames).unwrap_or(false);
+            if !crate::frames::may_capture(enabled, active, abort.stopped(), gate.blocked(), false) {
+                continue;
+            }
+            let started = Instant::now();
+            // Capture and the fresh safety checks (blocked foreground app, focused password field) run off the
+            // async threads; the annotation overlay and orb are excluded from capture, so they cannot retrigger it.
+            let captured = tokio::task::spawn_blocking(|| {
+                if crate::desktop::foreground_blocked() || crate::desktop::focused_is_password() {
+                    return None;
+                }
+                let img = crate::desktop::capture_screen().ok()?;
+                let thumb = crate::frames::thumbnail(&img);
+                Some((thumb, img))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((thumb, img)) = captured else { continue };
+            if !diff.should_send(&thumb) {
+                tracing::debug!("timing: live frame skipped (unchanged) capture {} ms", started.elapsed().as_millis());
+                continue;
+            }
+            let jpeg = tokio::task::spawn_blocking(move || {
+                crate::files::squared_jpeg_capped(&image::DynamicImage::ImageRgba8(img), crate::frames::FRAME_MAX_SIDE).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(jpeg) = jpeg {
+                tracing::debug!("timing: live frame {} bytes capture+encode {} ms", jpeg.len(), started.elapsed().as_millis());
+                if ev.send(Event::LiveFrame(jpeg)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -439,6 +507,13 @@ fn speech_is_request(pending_approval: bool, recently_answered: bool, text: &str
 }
 
 impl Session {
+    /// Publishes whether computer work is running, for the frame streamer. Call after anything that starts or
+    /// ends a tool or `act` task.
+    fn refresh_active(&self) {
+        let act_running = self.act.as_ref().is_some_and(|(_, t)| !t.is_finished());
+        self.task_active.store(self.active_tool.is_some() || !self.tool_queue.is_empty() || act_running, Ordering::SeqCst);
+    }
+
     fn send(&mut self, v: Value) {
         match &self.out {
             Some(o) if self.setup => {
@@ -555,6 +630,7 @@ impl Session {
             handle.abort();
         }
         self.tool_queue.clear();
+        self.refresh_active();
     }
 
     /// Stops queued/active structured tools and answers their calls with an error.
@@ -579,15 +655,20 @@ impl Session {
             }));
         }
         self.d.ui.send(UiEvent::Working(false));
+        self.refresh_active();
     }
 
     /// Starts the next queued structured tool when the serial worker is free.
     fn pump_tools(&mut self) {
         if self.active_tool.is_some() {
+            self.refresh_active();
             return;
         }
         loop {
-            let Some((id, name, args)) = self.tool_queue.pop_front() else { return };
+            let Some((id, name, args)) = self.tool_queue.pop_front() else {
+                self.refresh_active();
+                return;
+            };
             if self.cancelled.remove(&id) {
                 continue;
             }
@@ -620,6 +701,7 @@ impl Session {
                 let _ = ev.send(Event::ToolDone(epoch, call_id, call_name, reply.response, reply.frame));
             });
             self.active_tool = Some((id, name, handle));
+            self.refresh_active();
             return;
         }
     }
@@ -668,6 +750,13 @@ impl Session {
                 }
             }
             Event::Closed(epoch, reason) => self.closed(epoch, reason),
+            Event::LiveFrame(jpeg) => {
+                // Re-check at send time: never while idle, stopped, muted, or without a live session.
+                if self.setup && self.out.is_some() && !self.muted && !self.d.abort.stopped() && self.task_active.load(Ordering::SeqCst) {
+                    let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                    self.send(json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } }));
+                }
+            }
             Event::Reconnect => {
                 if self.out.is_none() && (self.d.audio.mic_active() || self.act.is_some() || self.active_tool.is_some()) {
                     self.connect();
@@ -690,11 +779,13 @@ impl Session {
                 }
                 if self.cancelled.remove(&id) {
                     self.pump_tools();
+                    self.refresh_active();
                     return; // the user interrupted; the model no longer waits for it
                 }
                 // Tool calls belong to the session that sent them; answering an old call in a new session makes the
                 // server close it.
                 if epoch != self.epoch {
+                    self.refresh_active();
                     return;
                 }
                 if let Some(frame) = frame {
@@ -734,9 +825,11 @@ impl Session {
                     let epoch = self.epoch;
                     let _ = self.ev.send(Event::ToolDone(epoch, id, "act".into(), json!({ "error": crate::safety::STOPPED }), None));
                 }
+                self.refresh_active();
                 self.d.ui.status("Stopped. What next?");
             }
             Command::Clear => {
+                crate::overlay::clear();
                 self.d.approvals.resolve(false);
                 self.d.audio.flush();
                 if let Some((_, t)) = self.act.take() {
@@ -753,6 +846,7 @@ impl Session {
                 if self.d.audio.mic_active() {
                     self.connect();
                 }
+                self.refresh_active();
                 self.d.ui.status("Fresh start. What can I do for you?");
             }
             Command::Text(t) => {
@@ -1101,6 +1195,7 @@ impl Session {
                     done(report.json());
                 });
                 self.act = Some((call_id, handle));
+                self.refresh_active();
             }
             other if crate::tools::is_tool(other) => {
                 self.tool_queue.push_back((id, name, args));

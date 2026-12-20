@@ -189,14 +189,14 @@ const ID_ROW: usize = 100;
 
 // Layout at 96 DPI.
 const W: f32 = 880.0;
-const H: f32 = 620.0;
+const H: f32 = 700.0; // tall enough for six rows on the Control page
 const SIDEBAR: f32 = 224.0;
 const PAD: f32 = 36.0;
 const NAV_TOP: f32 = 112.0;
 const NAV_H: f32 = 40.0;
 const ROWS_TOP: f32 = 116.0;
-const ROW_H: f32 = 82.0;
-const ROW_GAP: f32 = 12.0;
+const ROW_H: f32 = 76.0;
+const ROW_GAP: f32 = 10.0;
 const CTL_W: f32 = 250.0;
 const FOOT: f32 = 60.0;
 
@@ -231,6 +231,8 @@ enum Key {
     Check,
     Remember,
     Ambient,
+    LiveFrames,
+    Annotations,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -320,6 +322,20 @@ const ROWS: &[Row] = &[
     },
     Row {
         page: 3,
+        key: Key::LiveFrames,
+        kind: Kind::Switch,
+        title: "Watch while working",
+        desc: "While a task runs, Ottoman streams the screen to the voice model once a second so it sees pages load. Never over passwords or dialogs.",
+    },
+    Row {
+        page: 3,
+        key: Key::Annotations,
+        kind: Kind::Switch,
+        title: "Draw on screen",
+        desc: "Ottoman can circle, point at and label things to show or teach you, without clicking.",
+    },
+    Row {
+        page: 3,
         key: Key::Drive,
         kind: Kind::Switch,
         title: "Real mouse and keyboard",
@@ -397,6 +413,8 @@ fn switch_get(c: &Config, k: Key) -> bool {
         Key::Check => c.decider.check,
         Key::Remember => c.remember,
         Key::Ambient => c.ambient,
+        Key::LiveFrames => c.live_frames,
+        Key::Annotations => c.annotations,
         _ => false,
     }
 }
@@ -414,6 +432,8 @@ fn switch_set(c: &mut Config, k: Key, v: bool) {
         Key::Check => c.decider.check = v,
         Key::Remember => c.remember = v,
         Key::Ambient => c.ambient = v,
+        Key::LiveFrames => c.live_frames = v,
+        Key::Annotations => c.annotations = v,
         _ => {}
     }
 }

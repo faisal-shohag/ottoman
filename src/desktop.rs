@@ -831,6 +831,20 @@ impl Desktop {
         self.run(move |state, _| centre(&element(current(state)?, index)?)).await
     }
 
+    /// Screen rectangle (left, top, width, height) of a ref, for annotations around a control.
+    pub async fn rect(&self, index: usize) -> Result<(i32, i32, i32, i32), String> {
+        self.run(move |state, _| {
+            let el = element(current(state)?, index)?;
+            // SAFETY: UIA property read on the worker thread.
+            let r = unsafe { el.CurrentBoundingRectangle() }.map_err(err)?;
+            if r.right <= r.left || r.bottom <= r.top {
+                return Err("That control has no size on screen (hidden or scrolled away).".into());
+            }
+            Ok((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        })
+        .await
+    }
+
     /// Runs real pointer input in the target window, then re-reads it.
     pub async fn pointer(&self, f: impl FnOnce(&Takeover) -> Result<(), String> + Send + 'static) -> Result<AppSnap, String> {
         let t = self.takeover.clone();
@@ -878,6 +892,30 @@ pub fn windows() -> Result<Vec<Win>, String> {
 pub fn foreground() -> isize {
     // SAFETY: plain query.
     unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// Whether the foreground window is off limits (blocked app, elevated, or Ottoman itself): the live frame
+/// streamer must not capture it either.
+pub fn foreground_blocked() -> bool {
+    let h = foreground();
+    h == 0 || refuse(h, &window_title(h)).is_some()
+}
+
+/// Whether the currently focused control anywhere is a password field, asked fresh from UI Automation. The frame
+/// streamer checks this before every capture, so a password field focused mid-task stops the stream even if the
+/// last observation predates it. Runs on a blocking thread; COM is initialised for that thread each call.
+pub fn focused_is_password() -> bool {
+    // SAFETY: COM/UIA calls on this thread; every result is checked and objects drop before returning.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+            return true; // Cannot tell: refuse capture rather than risk a password field.
+        };
+        match uia.GetFocusedElement() {
+            Ok(el) => is_password(&el),
+            Err(_) => false,
+        }
+    }
 }
 
 /// Title of a window handle, bounded to 512 UTF-16 units.

@@ -85,6 +85,8 @@ impl Abort {
     pub fn abort(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.tx.send_modify(|g| *g += 1);
+        // Stop also wipes any on-screen drawings, whatever path triggered it (Esc twice, tray, voice).
+        crate::overlay::clear();
     }
     pub fn reset(&self) {
         self.stopped.store(false, Ordering::SeqCst);

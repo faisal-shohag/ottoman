@@ -223,6 +223,26 @@ pub fn declarations() -> Value {
             obj(json!({ "claim": { "type": "STRING" }, "task": { "type": "STRING" }, "observation_id": { "type": "INTEGER" } }), &["claim"])
         ),
         decl(
+            "annotate",
+            "Draw on the user's screen without clicking: circle around a ref or x y grid point, arrow to it (from x2 y2, or from up-left by default), highlight box (around a ref, or from x y to x2 y2), label with short text at a point, or clear all drawings. Use it to teach or show where something is (guide mode: point, do not click, unless the user then asks), and to narrate what you are about to do. Drawings are click-through, expire after `seconds` (default 6), and are invisible to your own screenshots. Optional color: teal, amber, red, blue, green, white. Optional radius in grid units for circle.",
+            obj(
+                json!({
+                    "action": { "type": "STRING", "enum": ["circle", "arrow", "highlight", "label", "clear"] },
+                    "ref": { "type": "INTEGER", "description": "Element ref from the latest observation." },
+                    "x": { "type": "NUMBER", "description": "X on the 0-1000 grid over the squared latest screenshot." },
+                    "y": { "type": "NUMBER", "description": "Y on the 0-1000 grid over the squared latest screenshot." },
+                    "x2": { "type": "NUMBER", "description": "Second grid point: arrow start, or highlight far corner." },
+                    "y2": { "type": "NUMBER" },
+                    "text": { "type": "STRING", "description": "Short label text (label action)." },
+                    "color": { "type": "STRING", "enum": ["teal", "amber", "red", "blue", "green", "white"] },
+                    "seconds": { "type": "NUMBER", "description": "How long the drawing stays, 1-30 (default 6)." },
+                    "radius": { "type": "NUMBER", "description": "Circle radius in grid units (default fits the ref, else 60)." },
+                    "observation_id": { "type": "INTEGER" }
+                }),
+                &["action"]
+            )
+        ),
+        decl(
             "remember",
             "Save one short fact the user explicitly asks you to remember for future conversations, in their words. Never save passwords, PINs, card or bank numbers, IDs, or one-off task details.",
             obj(json!({ "fact": { "type": "STRING", "description": "The fact to remember, short and in the user's words." } }), &["fact"])
@@ -280,6 +300,7 @@ pub fn is_tool(name: &str) -> bool {
             | "update_task_progress"
             | "cancel_task"
             | "verify_action"
+            | "annotate"
     )
 }
 
@@ -578,6 +599,22 @@ struct ProgressArgs {
     objective: Option<String>,
     status: Option<String>,
     note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnnotateArgs {
+    action: String,
+    r#ref: Option<usize>,
+    x: Option<f64>,
+    y: Option<f64>,
+    x2: Option<f64>,
+    y2: Option<f64>,
+    text: Option<String>,
+    color: Option<String>,
+    seconds: Option<f64>,
+    radius: Option<f64>,
+    observation_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1052,6 +1089,89 @@ pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
             r.observation_available = false;
             reply(r, None)
         }
+        "annotate" => {
+            let a: AnnotateArgs = match parse(&args) {
+                Ok(a) => a,
+                Err(e) => return invalid(hands, name, e),
+            };
+            if let Some(r) = check_obs(hands, name, a.observation_id) {
+                return r;
+            }
+            if a.action == "clear" {
+                crate::overlay::clear();
+                return reply(ok_result(hands, name, "Cleared the on-screen drawings."), None);
+            }
+            if !hands.cfg.lock().map(|c| c.annotations).unwrap_or(true) {
+                return reply(err_result(hands, name, "ANNOTATIONS_OFF", "On-screen drawings are turned off in Settings.", false, false), None);
+            }
+            if abort.stopped() {
+                return reply(err_result(hands, name, "STOPPED", safety::STOPPED, false, false), None);
+            }
+            // Drawing never clicks or types, so no safety gate: it only needs a resolvable target.
+            let (centre, rect) = match hands.annotate_target(a.r#ref, a.x, a.y).await {
+                Ok(v) => v,
+                Err(e) => return reply(err_result(hands, name, "ELEMENT_NOT_FOUND", clip(&e, 600), true, true), None),
+            };
+            let second = match (a.x2, a.y2) {
+                (Some(x2), Some(y2)) => match hands.annotate_point(x2, y2).await {
+                    Ok(p) => Some(p),
+                    Err(e) => return reply(err_result(hands, name, "INVALID_ARGUMENTS", clip(&e, 600), true, true), None),
+                },
+                (None, None) => None,
+                _ => return invalid(hands, name, "Give both x2 and y2, or neither."),
+            };
+            let color = crate::overlay::Color::parse(a.color.as_deref());
+            let seconds = a.seconds.unwrap_or(6.0) as f32;
+            let c = (centre.0 as f32, centre.1 as f32);
+            let shape = match a.action.as_str() {
+                "circle" => {
+                    let radius = match (a.radius, rect) {
+                        (Some(r), _) => {
+                            // Grid units to screen pixels, roughly: 1000 grid units span the screenshot's long side.
+                            let px = (r.clamp(8.0, 400.0) * 1.6) as f32;
+                            (px, px)
+                        }
+                        (None, Some(r)) => ((r.2 as f32 / 2.0 + 14.0).max(30.0), (r.3 as f32 / 2.0 + 14.0).max(24.0)),
+                        (None, None) => (72.0, 56.0),
+                    };
+                    crate::overlay::Shape::Circle { centre: c, radius }
+                }
+                "arrow" => {
+                    let from = second.map(|p| (p.0 as f32, p.1 as f32)).unwrap_or((c.0 - 150.0, c.1 - 110.0));
+                    crate::overlay::Shape::Arrow { from, to: c }
+                }
+                "highlight" => {
+                    let rect = match (rect, second) {
+                        (Some(r), _) => (r.0 as f32 - 6.0, r.1 as f32 - 6.0, r.2 as f32 + 12.0, r.3 as f32 + 12.0),
+                        (None, Some(p)) => {
+                            let (x2, y2) = (p.0 as f32, p.1 as f32);
+                            (c.0.min(x2), c.1.min(y2), (c.0 - x2).abs().max(8.0), (c.1 - y2).abs().max(8.0))
+                        }
+                        (None, None) => (c.0 - 80.0, c.1 - 28.0, 160.0, 56.0),
+                    };
+                    crate::overlay::Shape::Highlight { rect }
+                }
+                "label" => {
+                    let text = a.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                    let Some(text) = text else {
+                        return invalid(hands, name, "label needs short text.");
+                    };
+                    crate::overlay::Shape::Label { at: c, text: clip(text, 90) }
+                }
+                other => return invalid(hands, name, format!("Unknown annotate action {other}.")),
+            };
+            crate::overlay::annotate(shape, color, seconds);
+            // Guide mode feels human when Ottoman's own pointer glides to what it is showing.
+            crate::pointer::glide(centre.0, centre.1);
+            tasks.lock().unwrap_or_else(|e| e.into_inner()).note_tool(name);
+            let mut r = ok_result(
+                hands,
+                name,
+                format!("Drew a {} on screen at {},{} for {:.0}s. It does not click anything.", a.action, centre.0, centre.1, seconds.clamp(1.0, 30.0)),
+            );
+            r.data = Some(json!({ "annotations_live": crate::overlay::live_count() }));
+            reply(r, None)
+        }
         "verify_action" => {
             let a: VerifyArgs = match parse(&args) {
                 Ok(a) => a,
@@ -1200,6 +1320,7 @@ mod tests {
             "update_task_progress",
             "cancel_task",
             "verify_action",
+            "annotate",
             "remember",
             "forget_memory",
             "confirm_action",

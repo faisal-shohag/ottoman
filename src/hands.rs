@@ -15,7 +15,9 @@ use crate::{
     commands::{Cmd, Shot, Target},
     config::Config,
     desktop::{self, AppSnap, Desktop, NEEDS_DRIVE},
-    files, input, pointer,
+    files,
+    frames::FrameGate,
+    input, pointer,
     safety::{self, Abort, Gate, Takeover},
 };
 
@@ -71,6 +73,9 @@ pub struct Hands {
     /// Workspace picture (app, page, editor kind, selection, recent actions) used for context-aware policy
     /// and reference hints. Shared with the voice session so both see the same active workspace.
     pub workspace: Arc<Mutex<crate::workspace::WorkspaceContext>>,
+    /// Capture permission for the live frame streamer: set whenever a password field is focused or a dialog is
+    /// open, so streaming never captures what an observation screenshot would refuse.
+    frame_gate: FrameGate,
 }
 
 fn failed(text: &str) -> bool {
@@ -100,7 +105,18 @@ impl Hands {
             last_view_text: String::new(),
             tool_task_id: None,
             workspace: Arc::new(Mutex::new(crate::workspace::WorkspaceContext::new())),
+            frame_gate: FrameGate::new(),
         }
+    }
+
+    /// Shares the frame gate with the Live session's streamer.
+    pub fn with_frame_gate(mut self, gate: FrameGate) -> Self {
+        self.frame_gate = gate;
+        self
+    }
+
+    pub fn frame_gate(&self) -> FrameGate {
+        self.frame_gate.clone()
     }
 
     /// Drives the Chrome at this CDP URL (tests, or a dedicated Chrome) instead of the user's.
@@ -296,6 +312,7 @@ impl Hands {
     }
 
     async fn observe_web(&mut self) -> (String, Option<Vec<u8>>) {
+        let gate = self.frame_gate.clone();
         let w = match self.web(None).await {
             Ok(w) => w,
             Err(e) => return (format!("Chrome is not available: {e}"), None),
@@ -306,7 +323,9 @@ impl Hands {
             Err(e) => return (format!("Cannot read the page: {e}"), None),
         };
         // A frame of a page whose focused field is a password could show what the user types.
-        let frame = if w.b.dialog().is_some() || password_focused(w).await { None } else { w.frame().await.ok() };
+        let blocked = w.b.dialog().is_some() || password_focused(w).await;
+        gate.set_blocked(blocked);
+        let frame = if blocked { None } else { w.frame().await.ok() };
         let notice = if notice.is_empty() { String::new() } else { format!("{notice}\n") };
         (format!("{notice}Chrome tab:\n{look}"), frame)
     }
@@ -323,6 +342,7 @@ impl Hands {
         let text = snap.text.clone();
         self.app = Some(snap);
         let password = self.desktop.focused().await.map(|f| f.password).unwrap_or(false);
+        self.frame_gate.set_blocked(password);
         let frame = if password {
             None
         } else {
@@ -340,6 +360,7 @@ impl Hands {
     }
 
     fn observe_screen(&mut self) -> (String, Option<Vec<u8>>) {
+        self.frame_gate.set_blocked(desktop::foreground_blocked());
         let frame = desktop::capture_screen().ok().and_then(|img| {
             let monitors = xcap::Monitor::all().ok()?;
             let m = monitors.iter().find(|m| m.is_primary().unwrap_or(false)).or(monitors.first())?;
@@ -354,14 +375,19 @@ impl Hands {
     pub async fn capture_frame(&mut self) -> Option<Vec<u8>> {
         match self.focus {
             Focus::Web => {
+                let gate = self.frame_gate.clone();
                 let w = self.web(None).await.ok()?;
-                if w.b.dialog().is_some() || password_focused(w).await {
+                let blocked = w.b.dialog().is_some() || password_focused(w).await;
+                gate.set_blocked(blocked);
+                if blocked {
                     return None;
                 }
                 w.frame().await.ok()
             }
             Focus::App(h) => {
-                if self.desktop.focused().await.map(|f| f.password).unwrap_or(false) {
+                let password = self.desktop.focused().await.map(|f| f.password).unwrap_or(false);
+                self.frame_gate.set_blocked(password);
+                if password {
                     return None;
                 }
                 // Whole-screen capture so Ottoman's desktop pointer overlay is visible in the aim/result screenshot.
@@ -392,6 +418,13 @@ impl Hands {
         let abort = self.abort.clone();
         let label = line.trim().to_string();
         let r = abort.guard(self.exec(cmd)).await;
+        // A dialog may have opened during the command: publish it so live frames stop at once.
+        if self.focus == Focus::Web
+            && let Some(w) = &self.web
+            && w.b.dialog().is_some()
+        {
+            self.frame_gate.set_blocked(true);
+        }
         if let Ok(Step::Did { ok, text }) = &r {
             let summary = format!("{label} -> {}", text.lines().next().unwrap_or(""));
             let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
@@ -930,6 +963,37 @@ impl Hands {
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(Step::Did { ok: true, text })
+    }
+
+    /// Resolves an annotation target to a screen point, plus the element's screen rectangle when a ref was
+    /// given. Drawing only: this never clicks, types or needs Drive consent.
+    pub async fn annotate_target(&mut self, r: Option<usize>, x: Option<f64>, y: Option<f64>) -> Result<((i32, i32), Option<(i32, i32, i32, i32)>), String> {
+        match (self.focus, r, x, y) {
+            (Focus::Web, Some(r), _, _) => {
+                let w = self.web(None).await?;
+                let rect = w.screen_rect_of_ref(r).await?;
+                Ok(((rect.0 + rect.2 / 2, rect.1 + rect.3 / 2), Some(rect)))
+            }
+            (Focus::Web, None, Some(x), Some(y)) => {
+                let w = self.web(None).await?;
+                Ok((w.screen_point_of_grid(x, y).await?, None))
+            }
+            (Focus::App(_), Some(r), _, _) => {
+                let rect = self.desktop.rect(r).await?;
+                Ok(((rect.0 + rect.2 / 2, rect.1 + rect.3 / 2), Some(rect)))
+            }
+            (Focus::App(_) | Focus::Screen, None, Some(x), Some(y)) => Ok((self.screen_point(x, y)?, None)),
+            (Focus::Screen, Some(_), _, _) => Err("Refs need a focused window or page. Observe first, or annotate an x y grid point.".into()),
+            _ => Err("Give either ref or x and y.".into()),
+        }
+    }
+
+    /// Resolves a second grid point (an arrow's start, a highlight's far corner) to a screen point.
+    pub async fn annotate_point(&mut self, x: f64, y: f64) -> Result<(i32, i32), String> {
+        match self.focus {
+            Focus::Web => self.web(None).await?.screen_point_of_grid(x, y).await,
+            Focus::App(_) | Focus::Screen => self.screen_point(x, y),
+        }
     }
 
     pub fn last_frame(&self) -> Option<Vec<u8>> {
