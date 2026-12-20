@@ -23,8 +23,8 @@ use windows::{
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
-                AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, GetDC, HDC,
-                ReleaseDC, SelectObject,
+                AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+                DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         UI::{
@@ -123,9 +123,11 @@ impl Text {
     }
 }
 
-/// A DIB-backed Direct2D target for one layered window (or a test).
+/// A DIB-backed Direct2D target for one layered window, a window's paint, or a test. Frees its DC and DIB on drop.
 pub struct Surface {
     dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
     bits: *mut u8,
     pub w: i32,
     pub h: i32,
@@ -154,7 +156,7 @@ impl Surface {
             };
             let mut bits = std::ptr::null_mut();
             let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.to_string())?;
-            SelectObject(dc, bitmap.into());
+            let old = SelectObject(dc, bitmap.into());
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| e.to_string())?;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -177,7 +179,7 @@ impl Surface {
                     None,
                 )
                 .map_err(|e| e.to_string())?;
-            Ok(Surface { dc, bits: bits as *mut u8, w, h, rt, round })
+            Ok(Surface { dc, bitmap, old, bits: bits as *mut u8, w, h, rt, round })
         }
     }
 
@@ -222,10 +224,29 @@ impl Surface {
         }
     }
 
+    /// Copies the surface onto `dc` at `at`, opaque (for a normal window's paint; draw an opaque background first).
+    pub fn blit(&self, dc: HDC, at: (i32, i32)) {
+        // SAFETY: copies from our own DC into the caller's.
+        unsafe {
+            let _ = BitBlt(dc, at.0, at.1, self.w, self.h, Some(self.dc), 0, 0, SRCCOPY);
+        }
+    }
+
     /// The premultiplied BGRA pixels (for tests and previews).
     pub fn pixels(&self) -> &[u8] {
         // SAFETY: our own DIB of w*h 32-bit pixels; GDI is flushed by EndDraw.
         unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: restores and frees the DC and DIB this surface created.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
     }
 }
 

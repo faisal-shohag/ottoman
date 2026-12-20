@@ -51,6 +51,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Media_Audio",
   "Win32_Media_DxMediaObjects",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",

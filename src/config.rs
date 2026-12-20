@@ -161,16 +161,83 @@ impl Config {
     }
 }
 
+/// The Gemini API key: the one saved in Settings, else `GEMINI_API_KEY` (setx or, when developing, .env).
 pub fn api_key() -> Result<String, String> {
-    std::env::var("GEMINI_API_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty())
-        .ok_or("GEMINI_API_KEY is missing. Set it once with `setx GEMINI_API_KEY your-key` and restart Ottoman (or, when developing, put it in .env).".into())
+    saved_key()
+        .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .ok_or("No Gemini API key yet. Add yours in Settings → Models, then restart Ottoman.".into())
+}
+
+/// Where the key saved in Settings lives: encrypted with Windows DPAPI for this user, outside config.toml.
+fn key_path() -> PathBuf {
+    dir().join("gemini.key")
+}
+
+/// The key saved in Settings, if any and readable by this Windows user.
+pub fn saved_key() -> Option<String> {
+    let bytes = unprotect(&std::fs::read(key_path()).ok()?).ok()?;
+    String::from_utf8(bytes).ok().filter(|k| !k.trim().is_empty())
+}
+
+/// Saves the key from Settings (encrypted); an empty key removes the saved one.
+pub fn save_key(key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return match std::fs::remove_file(key_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) || key.len() > 200 {
+        return Err("That does not look like an API key.".into());
+    }
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(key_path(), protect(key.as_bytes())?).map_err(|e| e.to_string())
+}
+
+/// Encrypts with DPAPI for the current Windows user (no UI).
+fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true)
+}
+
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false)
+}
+
+fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    use windows::Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData},
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: DPAPI reads `input` and allocates `out`, which we copy and free with LocalFree.
+    unsafe {
+        if encrypt {
+            CryptProtectData(&input, windows::core::w!("Ottoman Gemini key"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        }
+        .map_err(|e| e.to_string())?;
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_key_round_trips_through_dpapi_and_is_not_plain_text() {
+        let sealed = protect(b"AIza-test-key").unwrap();
+        assert!(!sealed.windows(13).any(|w| w == b"AIza-test-key"), "stored encrypted");
+        assert_eq!(unprotect(&sealed).unwrap(), b"AIza-test-key");
+        assert!(unprotect(b"not dpapi").is_err());
+    }
 
     #[test]
     fn missing_keys_take_defaults() {
