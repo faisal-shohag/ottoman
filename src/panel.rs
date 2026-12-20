@@ -8,23 +8,28 @@
 //!   cannot show, orb/tray/voice still work. There is no countdown and no auto-approve.
 //!
 //! Both are excluded from screen capture, so the model never reads its own UI (or typed text) in a screenshot.
+//! Look: dark glass (theme.rs) — rounded corners, hairline teal border, owner-drawn pill buttons; the classic
+//! bordered native controls are gone, the behaviour (keys, answers, focus) is unchanged.
 
 use std::{cell::RefCell, sync::mpsc};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{ANTIALIASED_QUALITY, CreateSolidBrush, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, SetBkMode, SetTextColor, TRANSPARENT},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT as GRECT, WPARAM},
+        Graphics::Gdi::{
+            ANTIALIASED_QUALITY, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
+            SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::EM_SETCUEBANNER,
+            Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED},
             Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_N, VK_RETURN, VK_Y},
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowTextW, HMENU, IsWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-                SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CHILD,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+                BS_OWNERDRAW, CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowTextW, HMENU, IsWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+                SW_HIDE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
+                WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
             },
         },
     },
@@ -44,11 +49,11 @@ pub enum PanelEvent {
 const ID_EDIT: usize = 10;
 const ID_YES: usize = 11;
 const ID_NO: usize = 12;
-const CARD_W: i32 = 380;
-const CARD_H: i32 = 168;
-const INPUT_W: i32 = 560;
-const INPUT_H: i32 = 76;
-const BG: u32 = 0x0B1220;
+const CARD_W: i32 = 400;
+const CARD_H: i32 = 184;
+const INPUT_W: i32 = 580;
+const INPUT_H: i32 = 92;
+use crate::theme::{CARD, FIELD, INK, LINE, MUTED, TEAL, TEAL_BRIGHT, TEAL_DARK};
 
 /// Where the review card goes for a target anchor: below-right of it, flipped when near an edge, always
 /// clamped fully on the primary screen and never covering the anchor point itself if that can be helped.
@@ -69,9 +74,11 @@ struct Windows {
     input: HWND,
     edit: HWND,
     card: HWND,
+    card_head: HWND,
     card_text: HWND,
     events: mpsc::Sender<PanelEvent>,
     brush: HBRUSH,
+    field_brush: HBRUSH,
 }
 
 thread_local! {
@@ -124,7 +131,8 @@ fn build(events: mpsc::Sender<PanelEvent>) -> Result<(), String> {
             let class = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance.into(), lpszClassName: PCWSTR(wide(name).as_ptr()), ..Default::default() };
             RegisterClassW(&class);
         }
-        let brush = CreateSolidBrush(cref(BG));
+        let brush = CreateSolidBrush(cref(CARD));
+        let field_brush = CreateSolidBrush(cref(FIELD));
         let (sw, _sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let mk = |class: &str, w_: i32, h_: i32| -> Result<HWND, String> {
             let c = wide(class);
@@ -132,7 +140,7 @@ fn build(events: mpsc::Sender<PanelEvent>) -> Result<(), String> {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(c.as_ptr()),
                 w!(""),
-                WS_POPUP | WS_BORDER,
+                WS_POPUP,
                 (sw - w_) / 2,
                 160,
                 w_,
@@ -145,25 +153,32 @@ fn build(events: mpsc::Sender<PanelEvent>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             // The model must never see its own UI or typed text.
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            // Rounded glass corners (the region clips the painted background to the same radius).
+            let rgn = CreateRoundRectRgn(0, 0, w_ + 1, h_ + 1, 36, 36);
+            let _ = SetWindowRgn(hwnd, Some(rgn), true);
             Ok(hwnd)
         };
         let input = mk("OttomanInput", INPUT_W, INPUT_H)?;
-        let hint = child(input, w!("STATIC"), "Type to Ottoman — Enter sends, Esc cancels", WINDOW_STYLE(0), [14, 8, INPUT_W - 28, 20], 1);
-        font(hint, 13, FW_SEMIBOLD.0 as i32);
-        let edit = child(input, w!("EDIT"), "", WINDOW_STYLE(WS_TABSTOP.0 | WS_BORDER.0 | 0x0080 /* ES_AUTOHSCROLL */), [14, 32, INPUT_W - 28, 32], ID_EDIT);
-        font(edit, 16, FW_NORMAL.0 as i32);
+        let hint = child(input, w!("STATIC"), "Type to Ottoman", WINDOW_STYLE(0), [20, 12, 300, 22], 1);
+        font(hint, 15, FW_SEMIBOLD.0 as i32);
+        let keys = child(input, w!("STATIC"), "Enter sends  ·  Esc cancels", WINDOW_STYLE(0), [INPUT_W - 220, 14, 200, 20], 3);
+        font(keys, 12, FW_NORMAL.0 as i32);
+        let edit = child(input, w!("EDIT"), "", WINDOW_STYLE(WS_TABSTOP.0 | 0x0080 /* ES_AUTOHSCROLL */), [20, 42, INPUT_W - 40, 34], ID_EDIT);
+        font(edit, 17, FW_NORMAL.0 as i32);
         let cue = wide("Ask, or redirect what Ottoman is doing…");
         SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
 
         let card = mk("OttomanCard", CARD_W, CARD_H)?;
-        let card_text = child(card, w!("STATIC"), "", WINDOW_STYLE(0), [16, 12, CARD_W - 32, 92], 2);
+        let card_head = child(card, w!("STATIC"), "", WINDOW_STYLE(0), [20, 14, CARD_W - 40, 24], 4);
+        font(card_head, 16, FW_SEMIBOLD.0 as i32);
+        let card_text = child(card, w!("STATIC"), "", WINDOW_STYLE(0), [20, 44, CARD_W - 40, 72], 2);
         font(card_text, 15, FW_NORMAL.0 as i32);
-        let yes = child(card, w!("BUTTON"), "Yes, do it  (Y)", WINDOW_STYLE(WS_TABSTOP.0), [16, CARD_H - 52, 168, 38], ID_YES);
+        let yes = child(card, w!("BUTTON"), "Yes, do it  (Y)", WINDOW_STYLE(WS_TABSTOP.0 | BS_OWNERDRAW as u32), [20, CARD_H - 58, 172, 40], ID_YES);
         font(yes, 15, FW_SEMIBOLD.0 as i32);
-        let no = child(card, w!("BUTTON"), "No  (N)", WINDOW_STYLE(WS_TABSTOP.0), [CARD_W - 184, CARD_H - 52, 168, 38], ID_NO);
+        let no = child(card, w!("BUTTON"), "No  (N)", WINDOW_STYLE(WS_TABSTOP.0 | BS_OWNERDRAW as u32), [CARD_W - 192, CARD_H - 58, 172, 40], ID_NO);
         font(no, 15, FW_NORMAL.0 as i32);
-        WIN.with(|w| *w.borrow_mut() = Some(Windows { input, edit, card, card_text, events, brush }));
+        WIN.with(|w| *w.borrow_mut() = Some(Windows { input, edit, card, card_head, card_text, events, brush, field_brush }));
     }
     Ok(())
 }
@@ -215,7 +230,9 @@ pub fn show_card(prompt: &ApprovalPrompt, events: &mpsc::Sender<PanelEvent>) {
         if let Some(win) = w.borrow().as_ref() {
             // SAFETY: our own windows and controls.
             unsafe {
-                let text = wide(&format!("{}\n\n{}\n\nAnswer here, by voice, or from the tray.", prompt.tier.heading(), prompt.summary));
+                let head = wide(prompt.tier.heading());
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(win.card_head, PCWSTR(head.as_ptr()));
+                let text = wide(&format!("{}\n\nAnswer here, by voice, or from the tray.", prompt.summary));
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(win.card_text, PCWSTR(text.as_ptr()));
                 let anchor = prompt.anchor.unwrap_or_else(crate::pointer::target);
                 let (x, y, cw, ch) = card_rect(anchor, (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
@@ -247,19 +264,102 @@ fn send(e: PanelEvent) {
     });
 }
 
-fn paint_colors(w: WPARAM) -> LRESULT {
-    // SAFETY: wParam is the control's HDC for WM_CTLCOLOR*.
+fn paint_colors(msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: wParam is the control's HDC for WM_CTLCOLOR*; lParam is the control.
     unsafe {
         let dc = HDC(w.0 as *mut _);
-        SetTextColor(dc, cref(0xF8FAFC));
+        let ctl = HWND(l.0 as *mut _);
+        let muted = WIN.with(|win| win.borrow().as_ref().is_some_and(|x| ctl != x.card_head && ctl != x.edit && msg == WM_CTLCOLORSTATIC));
+        SetTextColor(dc, cref(if muted { MUTED } else { INK }));
         SetBkMode(dc, TRANSPARENT);
     }
-    WIN.with(|win| LRESULT(win.borrow().as_ref().map(|w| w.brush.0 as isize).unwrap_or(0)))
+    WIN.with(|win| LRESULT(win.borrow().as_ref().map(|x| if msg == WM_CTLCOLOREDIT { x.field_brush.0 as isize } else { x.brush.0 as isize }).unwrap_or(0)))
+}
+
+/// Paints the dark-glass background: card fill, hairline border, teal accent edge at the top.
+fn paint_bg(hwnd: HWND, w: WPARAM, accent: bool) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{CreatePen, FillRect, FrameRect, PS_SOLID, SelectObject};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let dc = HDC(w.0 as *mut _);
+    let mut rc = GRECT::default();
+    // SAFETY: painting our own window's background into the DC Windows gave us.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+        let fill = CreateSolidBrush(cref(CARD));
+        FillRect(dc, &rc, fill);
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(fill.into());
+        let border = CreateSolidBrush(cref(LINE));
+        FrameRect(dc, &rc, border);
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(border.into());
+        if accent {
+            let pen = CreatePen(PS_SOLID, 3, cref(TEAL));
+            let old = SelectObject(dc, pen.into());
+            let _ = windows::Win32::Graphics::Gdi::MoveToEx(dc, rc.left + 18, rc.top + 1, None);
+            let _ = windows::Win32::Graphics::Gdi::LineTo(dc, rc.right - 18, rc.top + 1);
+            SelectObject(dc, old);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(pen.into());
+        }
+    }
+    LRESULT(1)
+}
+
+/// Owner-drawn pill buttons: teal primary (Yes), ghost secondary (No), focus ring in bright teal.
+fn draw_button(l: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{CreatePen, CreateSolidBrush as Brush, DeleteObject, FillRect, PS_SOLID, RoundRect, SelectObject};
+    // SAFETY: for WM_DRAWITEM, lParam points to a DRAWITEMSTRUCT for the duration of the call.
+    let di = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
+    let primary = di.CtlID as usize == ID_YES;
+    let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
+    let focus = di.itemState.0 & ODS_FOCUS.0 != 0;
+    let r = di.rcItem;
+    // SAFETY: drawing into the DC Windows gave us for our own button.
+    unsafe {
+        let bg = Brush(cref(CARD));
+        FillRect(di.hDC, &r, bg);
+        let _ = DeleteObject(bg.into());
+        let fill = Brush(cref(if primary {
+            if pressed { TEAL_DARK } else { TEAL }
+        } else if pressed {
+            0x27364D
+        } else {
+            0x1B2A42
+        }));
+        let pen = CreatePen(
+            PS_SOLID,
+            if focus { 2 } else { 1 },
+            cref(if focus {
+                TEAL_BRIGHT
+            } else if primary {
+                TEAL
+            } else {
+                LINE
+            }),
+        );
+        let old_b = SelectObject(di.hDC, fill.into());
+        let old_p = SelectObject(di.hDC, pen.into());
+        let _ = RoundRect(di.hDC, r.left + 1, r.top + 1, r.right - 1, r.bottom - 1, r.bottom - r.top, r.bottom - r.top);
+        SelectObject(di.hDC, old_b);
+        SelectObject(di.hDC, old_p);
+        let _ = DeleteObject(fill.into());
+        let _ = DeleteObject(pen.into());
+        let label = if primary { "Yes, do it  (Y)" } else { "No  (N)" };
+        let mut wide: Vec<u16> = label.encode_utf16().collect();
+        let mut rc = r;
+        SetBkMode(di.hDC, TRANSPARENT);
+        SetTextColor(di.hDC, cref(if primary { 0xFFFFFF } else { INK }));
+        let f = crate::fonts::ui(15, if primary { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 }, ANTIALIASED_QUALITY);
+        let old_f = SelectObject(di.hDC, f.into());
+        DrawTextW(di.hDC, &mut wide, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(di.hDC, old_f);
+        let _ = DeleteObject(f.into());
+    }
+    LRESULT(1)
 }
 
 extern "system" fn input_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => paint_colors(w),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => paint_colors(msg, w, l),
+        WM_ERASEBKGND => paint_bg(hwnd, w, false),
         WM_CLOSE => {
             hide_input();
             LRESULT(0)
@@ -272,7 +372,9 @@ extern "system" fn input_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
 
 extern "system" fn card_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_CTLCOLORSTATIC => paint_colors(w),
+        WM_CTLCOLORSTATIC => paint_colors(msg, w, l),
+        WM_ERASEBKGND => paint_bg(hwnd, w, true),
+        WM_DRAWITEM => draw_button(l),
         WM_COMMAND => {
             match w.0 & 0xFFFF {
                 ID_YES => send(PanelEvent::Answer(true)),

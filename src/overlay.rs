@@ -57,7 +57,7 @@ impl Color {
 
     fn rgb(self) -> [f32; 3] {
         let hex = match self {
-            Color::Teal => 0x14B8A6,
+            Color::Teal => crate::theme::TEAL,
             Color::Amber => 0xF59E0B,
             Color::Red => 0xEF4444,
             Color::Blue => 0x3B82F6,
@@ -117,8 +117,9 @@ impl Annotation {
 
 /// Bubble size for a label: width from the text length (the GDI mask ellipsises past the cap), fixed height.
 fn label_size(text: &str) -> (f32, f32) {
-    let w = (text.chars().count() as f32 * 7.6 + 28.0).clamp(72.0, 420.0);
-    (w, 34.0)
+    // Glass bubble: room for the colour dot plus generous padding, like Skydive's text bubbles.
+    let w = (text.chars().count() as f32 * 7.6 + 52.0).clamp(96.0, 440.0);
+    (w, 38.0)
 }
 
 /// Where a label bubble goes for a target point: centred above it, flipped below near the top of the screen,
@@ -395,10 +396,19 @@ fn paint(a: &Annotation, p: (f32, f32), now: Instant, screen: (f32, f32), label_
         }
         Shape::Label { at, text } => {
             let rect = label_rect(*at, text, screen);
-            let sd = rounded_rect(p, rect, 10.0);
-            over(&mut c, [0.0; 3], cover(sd - 2.0) * 0.35 * alpha);
-            over(&mut c, [0.05, 0.09, 0.12], cover(sd) * 0.92 * alpha);
-            over(&mut c, col, cover(sd.abs() - 1.2) * 0.9 * alpha);
+            let sd = rounded_rect(p, rect, 14.0);
+            // Soft shadow, dark-glass gradient, hairline border tinted with the annotation colour.
+            let sh = rounded_rect((p.0, p.1 - 3.0), rect, 14.0);
+            over(&mut c, [0.0; 3], (1.0 - (sh / 10.0).clamp(0.0, 1.0)) * 0.34 * alpha);
+            let v = ((p.1 - rect.1) / rect.3.max(1.0)).clamp(0.0, 1.0);
+            over(&mut c, crate::theme::mix(crate::theme::CARD, crate::theme::BG, v), cover(sd) * 0.90 * alpha);
+            over(&mut c, col, cover(sd.abs() - 0.7) * 0.75 * alpha);
+            if p.1 < rect.1 + 2.0 {
+                over(&mut c, [1.0; 3], cover(sd) * 0.10 * alpha);
+            }
+            // Colour dot at the bubble's left, echoing the ring/arrow it labels.
+            let d_dot = (p.0 - (rect.0 + 17.0)).hypot(p.1 - (rect.1 + rect.3 / 2.0));
+            over(&mut c, col, cover(d_dot - 4.0) * alpha);
             // Tail from the bubble edge to the target point.
             let tail_from = (at.0.clamp(rect.0 + 14.0, rect.0 + rect.2 - 14.0), if rect.1 > at.1 { rect.1 } else { rect.1 + rect.3 });
             over(&mut c, col, cover(capsule(p, tail_from, *at, 1.6)) * 0.9 * alpha);
@@ -502,9 +512,10 @@ fn render(px: &mut [u8], stride: usize, rect: (i32, i32, i32, i32), live: &[Anno
         .map(|a| match &a.shape {
             Shape::Label { at, text } => {
                 let r = label_rect(*at, text, screen);
-                let inner_w = (r.2 - 24.0).max(10.0) as i32;
+                let inner_w = (r.2 - 48.0).max(10.0) as i32;
                 cached_mask(text, inner_w, r.3 as i32).map(|m| {
-                    let x = r.0 + (r.2 - m.w as f32) / 2.0;
+                    // Text sits right of the colour dot, centred in the remaining space.
+                    let x = r.0 + 30.0 + ((r.2 - 30.0 - m.w as f32) / 2.0).max(0.0);
                     (m, (x, r.1))
                 })
             }

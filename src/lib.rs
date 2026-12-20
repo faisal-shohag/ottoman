@@ -38,6 +38,7 @@ pub mod safety;
 pub mod settings;
 pub mod snapshot;
 pub mod task;
+pub mod theme;
 pub mod tools;
 pub mod tray;
 pub mod workspace;

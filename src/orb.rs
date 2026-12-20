@@ -95,14 +95,14 @@ impl OrbState {
 
     fn color(self) -> u32 {
         match self {
-            OrbState::NeedsOk => 0xF59E0B,
-            OrbState::Error => 0xEF4444,
+            OrbState::NeedsOk => crate::theme::AMBER,
+            OrbState::Error => crate::theme::RED,
             OrbState::PausedByYou => 0x94A3B8,
             OrbState::Thinking => 0x38BDF8,
             OrbState::Waiting => 0x818CF8,
             OrbState::Verifying => 0x2DD4BF,
-            OrbState::Idle => 0x0F766E,
-            _ => 0x14B8A6,
+            OrbState::Idle => crate::theme::TEAL_DARK,
+            _ => crate::theme::TEAL,
         }
     }
 
@@ -209,8 +209,8 @@ impl Look {
         if let Some(c) = &self.current {
             lines.push(format!("\u{25b8} {c}"));
         }
-        let speeds: Vec<String> = Speed::ALL.iter().map(|s| if *s == self.speed { format!("[{}]", s.label()) } else { s.label().into() }).collect();
-        lines.push(format!("Speed: {}", speeds.join(" \u{b7} ")));
+        // The speed row is drawn as a segmented control; the chosen segment is filled, so no brackets.
+        lines.push(Speed::ALL.iter().map(|s| s.label()).collect::<Vec<_>>().join("      "));
         lines
     }
 
@@ -253,6 +253,8 @@ struct State {
     panel: Option<TextMask>,
     /// Pill opacity 0..1, eased in and out.
     pill: f32,
+    /// Panel opacity 0..1, eased in and out (with a small slide) instead of popping.
+    panel_alpha: f32,
     /// Last shown pill text, kept while it fades out.
     shown: (String, String),
 }
@@ -462,6 +464,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
                 text: None,
                 panel: None,
                 pill: 0.0,
+                panel_alpha: 0.0,
                 shown: Default::default(),
             })
         });
@@ -623,6 +626,11 @@ fn render() {
         }
         let want = if label_visible(&s.look, speaking, fresh) { 1.0 } else { 0.0 };
         s.pill += (want - s.pill) * (1.0 - (-dt * 10.0).exp());
+        let want_panel = if s.look.panel_visible(speaking) { 1.0 } else { 0.0 };
+        s.panel_alpha += (want_panel - s.panel_alpha) * (1.0 - (-dt * 9.0).exp());
+        if (want_panel - s.panel_alpha).abs() < 0.01 {
+            s.panel_alpha = want_panel;
+        }
 
         // SAFETY: GetDpiForWindow on our own window.
         let scale = unsafe { GetDpiForWindow(s.hwnd) }.max(96) as f32 / 96.0;
@@ -655,7 +663,8 @@ fn render() {
             ripples: &s.ripples,
             pill: s.pill,
             text: if s.pill > 0.01 { s.text.as_ref() } else { None },
-            panel: if panel_lines.is_empty() { None } else { s.panel.as_ref() },
+            panel: if s.panel_alpha > 0.01 { s.panel.as_ref() } else { None },
+            panel_alpha: crate::theme::ease(s.panel_alpha),
         };
         frame.draw(c.pixels());
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
@@ -693,6 +702,7 @@ struct Frame<'a> {
     pill: f32,
     text: Option<&'a TextMask>,
     panel: Option<&'a TextMask>,
+    panel_alpha: f32,
 }
 
 type Rgb = [f32; 3];
@@ -729,10 +739,38 @@ fn capsule(p: (f32, f32), a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
     ((pa.0 - ba.0 * h).powi(2) + (pa.1 - ba.1 * h).powi(2)).sqrt() - r
 }
 
+/// Signed distance to a rounded rectangle (left, top, width, height) with corner radius `r`.
+fn rounded_rect(p: (f32, f32), rect: (f32, f32, f32, f32), r: f32) -> f32 {
+    let c = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
+    let q = ((p.0 - c.0).abs() - (rect.2 / 2.0 - r), (p.1 - c.1).abs() - (rect.3 / 2.0 - r));
+    q.0.max(0.0).hypot(q.1.max(0.0)) + q.0.max(q.1).min(0.0) - r
+}
+
+/// One glass surface pixel: soft shadow, vertical gradient, hairline border and a top highlight.
+/// `alpha` is the surface opacity (fade), `accent` tints the border.
+fn glass(p: &mut [f32; 4], at: (f32, f32), rect: (f32, f32, f32, f32), rad: f32, alpha: f32, accent: Rgb) {
+    let sd = rounded_rect(at, rect, rad);
+    // Shadow: the same shape dropped a few pixels, blurred by distance.
+    let sh = rounded_rect((at.0, at.1 - 3.0), rect, rad);
+    over(p, [0.0; 3], (1.0 - (sh / 9.0).clamp(0.0, 1.0)) * 0.32 * alpha);
+    let a = cover(sd) * alpha;
+    if a <= 0.0 {
+        return;
+    }
+    let v = ((at.1 - rect.1) / rect.3.max(1.0)).clamp(0.0, 1.0);
+    let bg = mix(hex(crate::theme::CARD), hex(crate::theme::BG), v);
+    over(p, bg, 0.88 * a);
+    // Hairline border, accent-tinted, plus a brighter top edge (glass catching light).
+    over(p, mix(hex(crate::theme::LINE), accent, 0.35), cover(sd.abs() - 0.6) * 0.9 * alpha);
+    if at.1 < rect.1 + 2.0 {
+        over(p, [1.0; 3], cover(sd) * 0.10 * alpha);
+    }
+}
+
 impl Frame<'_> {
     fn base(&self) -> Rgb {
         let state = self.look.state(self.level > 0.02);
-        if state == OrbState::Idle && self.level > 0.02 { hex(0x14B8A6) } else { hex(state.color()) }
+        if state == OrbState::Idle && self.level > 0.02 { hex(crate::theme::TEAL) } else { hex(state.color()) }
     }
 
     fn draw(&self, out: &mut [u8]) {
@@ -788,6 +826,12 @@ impl Frame<'_> {
                         over(&mut p, light, ring * tail.powf(1.5) * 0.95);
                     }
                 }
+                // Glass rim: a hairline ring just outside the body, brighter at the top.
+                let rim = cover((d - (r + 1.2 * s)).abs() - 0.7 * s);
+                if rim > 0.0 {
+                    let top_light = (0.5 - py / (2.0 * r)).clamp(0.0, 1.0);
+                    over(&mut p, mix(base, [1.0; 3], 0.65), rim * (0.25 + 0.45 * top_light));
+                }
                 // The orb: lit from the top left.
                 let body = cover(d - r);
                 if body > 0.0 {
@@ -816,39 +860,37 @@ impl Frame<'_> {
         self.draw_panel(out);
     }
 
-    /// Dark rounded pill under the orb: state word in the accent colour, then the caption in white.
+    /// Dark glass pill under the orb: a status dot, the state word in the accent colour, then the caption.
     fn draw_pill(&self, out: &mut [u8]) {
         let Some(t) = self.text else { return };
         if self.pill <= 0.01 {
             return;
         }
         let s = self.scale;
+        let alpha = crate::theme::ease(self.pill);
         let pad = 14.0 * s;
-        let (pw, ph) = (t.w as f32 + 2.0 * pad, t.h as f32);
-        let top = BASE * s + 2.0 * s + (1.0 - self.pill) * -6.0 * s;
+        let dot = 16.0 * s; // room for the status dot left of the text
+        let (pw, ph) = (t.w as f32 + 2.0 * pad + dot, t.h as f32);
+        let top = BASE * s + 2.0 * s + (1.0 - alpha) * -6.0 * s;
         let left = (self.w as f32 - pw) / 2.0;
-        let rad = ph / 2.0;
-        let accent = mix(self.base(), [1.0; 3], 0.45);
-        let bg = hex(0x0B1220);
-        let (y0, y1) = ((top - 1.0).max(0.0) as usize, ((top + ph + 1.0) as usize).min(self.h));
-        let (x0, x1) = ((left - 1.0).max(0.0) as usize, ((left + pw + 1.0) as usize).min(self.w));
+        let accent = mix(self.base(), [1.0; 3], 0.35);
+        let (y0, y1) = ((top - 8.0 * s).max(0.0) as usize, ((top + ph + 12.0 * s) as usize).min(self.h));
+        let (x0, x1) = ((left - 8.0 * s).max(0.0) as usize, ((left + pw + 8.0 * s) as usize).min(self.w));
         for y in y0..y1 {
             for x in x0..x1 {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                // Rounded rectangle as a capsule along the pill's middle line.
-                let sd = capsule((fx, fy), (left + rad, top + rad), (left + pw - rad, top + rad), rad);
-                let a = cover(sd) * self.pill;
-                if a <= 0.0 {
-                    continue;
-                }
                 let i = (y * self.w + x) * 4;
                 let mut p = get(out, i);
-                over(&mut p, bg, 0.86 * a);
-                let (tx, ty) = (fx - left - pad, fy - top);
+                glass(&mut p, (fx, fy), (left, top, pw, ph), ph / 2.0, alpha, accent);
+                // Status dot in the state colour, gently pulsing while busy.
+                let pulse = if self.look.state(false).busy() { 0.75 + 0.25 * (self.t * TAU / 1.6).sin() } else { 1.0 };
+                let d = (fx - (left + pad + 3.0 * s)).hypot(fy - (top + ph / 2.0));
+                over(&mut p, accent, cover(d - 3.2 * s) * alpha * pulse);
+                let (tx, ty) = (fx - left - pad - dot, fy - top);
                 if tx >= 0.0 && ty >= 0.0 && (tx as usize) < t.w && (ty as usize) < t.h {
                     let (mx, my) = (tx as usize, ty as usize);
                     let cov = t.mask[my * t.w + mx] as f32 / 255.0;
-                    over(&mut p, if mx < t.label_w { accent } else { [1.0; 3] }, cov * a);
+                    over(&mut p, if mx < t.label_w { accent } else { hex(crate::theme::INK) }, cov * alpha);
                 }
                 put(out, i, p);
             }
@@ -857,36 +899,41 @@ impl Frame<'_> {
 }
 
 impl Frame<'_> {
-    /// Dark rounded panel under the pill: steps done, current step, speed row.
+    /// Dark glass panel under the pill: steps done, current step, and the speed row on a segmented track.
     fn draw_panel(&self, out: &mut [u8]) {
         let Some(t) = self.panel else { return };
+        if self.panel_alpha <= 0.01 {
+            return;
+        }
         let s = self.scale;
-        let pad = 14.0 * s;
-        let (pw, ph) = (t.w as f32 + 2.0 * pad, t.h as f32 + 12.0 * s);
-        let top = PANEL_TOP * s;
+        let alpha = self.panel_alpha;
+        let pad = 16.0 * s;
+        let (pw, ph) = (t.w as f32 + 2.0 * pad, t.h as f32 + 16.0 * s);
+        let top = PANEL_TOP * s + (1.0 - alpha) * -8.0 * s;
         let left = (self.w as f32 - pw) / 2.0;
-        let rad = 12.0 * s;
-        let bg = hex(0x0B1220);
-        let (y0, y1) = ((top - 1.0).max(0.0) as usize, ((top + ph + 1.0) as usize).min(self.h));
-        let (x0, x1) = ((left - 1.0).max(0.0) as usize, ((left + pw + 1.0) as usize).min(self.w));
+        let accent = hex(crate::theme::TEAL);
+        // The speed row is the last text line; its segmented track sits behind that line.
+        let line_h = PANEL_LINE * s;
+        let track = (left + 8.0 * s, top + 8.0 * s + t.h as f32 - line_h, pw - 16.0 * s, line_h);
+        let seg = track.2 / 3.0;
+        let speed_at = Speed::ALL.iter().position(|x| *x == self.look.speed).unwrap_or(1) as f32;
+        let (y0, y1) = ((top - 8.0 * s).max(0.0) as usize, ((top + ph + 12.0 * s) as usize).min(self.h));
+        let (x0, x1) = ((left - 8.0 * s).max(0.0) as usize, ((left + pw + 8.0 * s) as usize).min(self.w));
         for y in y0..y1 {
             for x in x0..x1 {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                // Rounded rect SDF.
-                let qx = (fx - (left + pw / 2.0)).abs() - (pw / 2.0 - rad);
-                let qy = (fy - (top + ph / 2.0)).abs() - (ph / 2.0 - rad);
-                let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
-                let a = cover(sd);
-                if a <= 0.0 {
-                    continue;
-                }
                 let i = (y * self.w + x) * 4;
                 let mut p = get(out, i);
-                over(&mut p, bg, 0.86 * a);
-                let (tx, ty) = (fx - left - pad, fy - top - 6.0 * s);
+                glass(&mut p, (fx, fy), (left, top, pw, ph), 16.0 * s, alpha, accent);
+                // Segmented speed track: three segments, the chosen one filled teal.
+                let tsd = rounded_rect((fx, fy), track, track.3 / 2.0);
+                over(&mut p, hex(crate::theme::FIELD), cover(tsd) * 0.9 * alpha);
+                let chosen = (track.0 + seg * speed_at + 2.0 * s, track.1 + 2.0 * s, seg - 4.0 * s, track.3 - 4.0 * s);
+                over(&mut p, accent, cover(rounded_rect((fx, fy), chosen, chosen.3 / 2.0)) * 0.85 * alpha);
+                let (tx, ty) = (fx - left - pad, fy - top - 8.0 * s);
                 if tx >= 0.0 && ty >= 0.0 && (tx as usize) < t.w && (ty as usize) < t.h {
                     let cov = t.mask[(ty as usize) * t.w + tx as usize] as f32 / 255.0;
-                    over(&mut p, [1.0; 3], cov * a * 0.92);
+                    over(&mut p, hex(crate::theme::INK), cov * alpha * 0.95);
                 }
                 put(out, i, p);
             }
@@ -914,7 +961,7 @@ mod tests {
 
     fn frame(look: &Look, level: f32, ripples: &[f32], text: Option<&TextMask>) -> Vec<u8> {
         let mut out = vec![0u8; W * H * 4];
-        Frame { w: W, h: H, scale: 1.0, t: 0.3, level, look, ripples, pill: 1.0, text, panel: None }.draw(&mut out);
+        Frame { w: W, h: H, scale: 1.0, t: 0.3, level, look, ripples, pill: 1.0, text, panel: None, panel_alpha: 1.0 }.draw(&mut out);
         out
     }
 
@@ -979,7 +1026,7 @@ mod tests {
         l.current = Some("Checking it worked".into());
         let lines = l.panel_lines();
         assert!(lines[0].contains("Clicked Save") && lines[1].contains("Checking"));
-        assert!(lines[2].contains("[Balanced]"), "speed row: {}", lines[2]);
+        assert!(lines[2].contains("Deliberate") && lines[2].contains("Balanced") && lines[2].contains("Fast"), "speed row: {}", lines[2]);
         assert!(l.panel_visible(false));
     }
 

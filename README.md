@@ -19,7 +19,7 @@
 
 ## ✨ What it does
 
-- **Talk or type from anywhere.** Press **Ctrl+Shift+Space** to start or stop talking, or **Ctrl+Shift+T** (or double-click the orb) to type instead — same conversation, and typing can redirect a running task just like speech. The orb shows what Ottoman is doing (Thinking, Working, Waiting, Verifying, Paused by you), the steps done and the current step, and a speed switch (Deliberate/Balanced/Fast). Ottoman lives in the tray, with no window to manage.
+- **Talk or type from anywhere.** Press **Ctrl+Shift+Space** to start or stop talking, or **Ctrl+Shift+T** (or double-click the orb) to type instead — same conversation, and typing can redirect a running task just like speech. The dark-glass orb shows what Ottoman is doing (Thinking, Working, Waiting, Verifying, Paused by you) in a status pill, with a glass panel listing the steps done and the current step, and a segmented speed switch (Deliberate/Balanced/Fast). Ottoman lives in the tray, with no window to manage.
 - **Works in your own Chrome.** Ottoman drives the Chrome you already use, with your logins, over the Chrome DevTools Protocol. It opens its own tabs and leaves yours alone unless you ask.
 - **Beyond the browser.** Ottoman opens Start menu apps and reads their controls through UI Automation, so it can click, type and use shortcuts in Calculator, Notepad, Settings, Office and most other apps. It uses your real mouse and keyboard only after you say yes once, and it pauses whenever you touch them.
 - **Asks before anything irreversible.** Paying, ordering, posting, sending, deleting and subscribing all wait for your OK. Say "yes", or click **Approve** on the notification or in the tray menu.
@@ -48,7 +48,7 @@ Chrome accepts one debugging client at a time. If the connection is off, Ottoman
 
 ### Settings
 
-The tray menu's **Settings…** opens a model picker with the free Gemini models for each role (it refreshes the list from Google's Models API, with a built-in list when offline). Use **New conversation** to apply your changes; the other settings live in `%APPDATA%\Ottoman\config.toml`.
+The tray menu's **Settings…** opens a dark-glass settings window (sidebar pages, shortcuts card, Macros) with a model picker with the free Gemini models for each role (it refreshes the list from Google's Models API, with a built-in list when offline). Use **New conversation** to apply your changes; the other settings live in `%APPDATA%\Ottoman\config.toml`.
 
 | Setting | Meaning |
 | --- | --- |
