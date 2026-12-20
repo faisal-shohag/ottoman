@@ -6,6 +6,7 @@
 
 pub mod aec;
 pub mod ambient;
+pub mod approval;
 pub mod audio;
 pub mod browser;
 pub mod calc;

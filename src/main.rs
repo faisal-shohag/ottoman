@@ -310,13 +310,13 @@ fn main() {
                         l.approval = true;
                         l.caption(&prompt.summary);
                     });
-                    // Anchored review card at the target; orb/tray/voice remain as fallbacks.
-                    panel::show_card(&prompt, &panel_tx);
+                    // Approval bubble at the target; pill/tray/voice remain as fallbacks.
+                    ottoman::approval::show(&prompt, &panel_tx);
                 }
                 UiEvent::Approval(None) => {
                     tray.approval(false);
                     orb::set(|l| l.approval = false);
-                    panel::hide_card();
+                    ottoman::approval::hide();
                 }
             }
         }
