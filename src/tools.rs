@@ -239,7 +239,7 @@ pub fn declarations() -> Value {
         ),
         decl(
             "annotate",
-            "Draw on the user's screen without clicking: circle around a ref or x y grid point, arrow to it (from x2 y2, or from up-left by default), highlight box (around a ref, or from x y to x2 y2), label with short text at a point, or clear all drawings. Use it to teach or show where something is (guide mode: point, do not click, unless the user then asks), and to narrate what you are about to do. Drawings are click-through, expire after `seconds` (default 6), and are invisible to your own screenshots. Optional color: teal, amber, red, blue, green, white. Optional radius in grid units for circle.",
+            "Draw on the user's screen without clicking: circle around a ref or x y grid point, arrow to it (from x2 y2, or from up-left by default), highlight box (around a ref, or from x y to x2 y2), label with short text at a point, or clear all drawings. Use it to teach or show where something is (guide mode: point, do not click, unless the user then asks), and to narrate what you are about to do. Drawings are click-through, expire after `seconds` (default 6), and are invisible to your own screenshots. Optional color (default white: white marks, dark text on a near-white bubble): white, teal, amber, red, blue, green. Optional radius in grid units for circle.",
             obj(
                 json!({
                     "action": { "type": "STRING", "enum": ["circle", "arrow", "highlight", "label", "clear"] },

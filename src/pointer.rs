@@ -1,7 +1,7 @@
-//! Ottoman's own pointer: ONE rounded arrow in the brand teal, everywhere — desktop apps and over Chrome alike
-//! (there is no second in-page cursor any more, so the user never sees two Ottoman arrows disagreeing). It
-//! glides along a curved, hand-like path to each control Ottoman acts on and ripples when it clicks. The
-//! user's own mouse is not moved by it.
+//! Ottoman's own pointer: ONE solid dark dot with a white rim, everywhere — desktop apps and over Chrome alike
+//! (no second in-page cursor, and a dot never looks like the user's own arrow). It glides along a curved,
+//! hand-like path to each control Ottoman acts on and ripples when it clicks; the dot's centre is where the
+//! action lands. The user's own mouse is not moved by it. Drawn with Direct2D (`d2d.rs`).
 //!
 //! It is a small layered window on its own thread: click-through (WS_EX_TRANSPARENT, so `WindowFromPoint` sees
 //! the app under it), never activated and visible in screen captures (aim checks look for it). It fades away
@@ -20,28 +20,33 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, GetDC, ReleaseDC,
-            SelectObject,
-        },
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-            SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::w,
 };
 
-use crate::motion::{self, Path};
+use crate::{
+    d2d::{Canvas, Surface},
+    motion::{self, Path},
+};
 
 pub use crate::motion::Speed;
 
-/// Window size and where the arrow's tip sits in it (room around the tip for the click ripple).
+/// Window size and where the dot's centre sits in it (room around it for the click ripple), at 96 DPI.
 const SIZE_PX: i32 = 72;
-const TIP: f32 = 26.0;
+const TIP: f32 = 36.0;
+
+/// The window's side and the dot's offset in it, in screen pixels at the display scale.
+fn dims() -> (i32, f32) {
+    let k = crate::d2d::scale();
+    ((SIZE_PX as f32 * k).round() as i32, TIP * k)
+}
 /// Idle this long after the last action, the pointer starts fading; it is gone `FADE` later.
 const IDLE_BEFORE_FADE: Duration = Duration::from_millis(3500);
 const FADE: Duration = Duration::from_millis(800);
@@ -132,7 +137,8 @@ impl Glide {
             self.tap = None;
         }
         let pos = self.at(now);
-        let key = ((pos.0 - TIP).round() as i32, (pos.1 - TIP).round() as i32, ripple.is_some(), (alpha * 20.0) as u8);
+        let tip = dims().1;
+        let key = ((pos.0 - tip).round() as i32, (pos.1 - tip).round() as i32, ripple.is_some(), (alpha * 20.0) as u8);
         if self.shown && ripple.is_none() && alpha >= 1.0 && self.drawn == Some(key) {
             return Action::Idle;
         }
@@ -235,7 +241,8 @@ pub fn start(enabled: bool) {
 }
 
 fn run() -> Result<(), String> {
-    // SAFETY: window, DIB and timer creation on this thread, which pumps messages for them until the process ends.
+    let (size, _) = dims();
+    // SAFETY: window and timer creation on this thread, which pumps messages for them until the process ends.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("OttomanPointer"), ..Default::default() };
@@ -247,8 +254,8 @@ fn run() -> Result<(), String> {
             WS_POPUP,
             0,
             0,
-            SIZE_PX,
-            SIZE_PX,
+            size,
+            size,
             None,
             None,
             Some(instance.into()),
@@ -256,24 +263,8 @@ fn run() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         // Stays visible in screenshots: Ottoman checks aim and results from screen captures.
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        ReleaseDC(None, screen);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE_PX,
-                biHeight: -SIZE_PX,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.to_string())?;
-        SelectObject(dc, bitmap.into());
-        CANVAS.with(|c| *c.borrow_mut() = Some((hwnd, dc, bits as *mut u8)));
+        let surface = Surface::new(size, size)?;
+        CANVAS.with(|c| *c.borrow_mut() = Some((hwnd, surface)));
         SetTimer(Some(hwnd), 1, 15, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -285,7 +276,7 @@ fn run() -> Result<(), String> {
 }
 
 thread_local! {
-    static CANVAS: std::cell::RefCell<Option<(HWND, windows::Win32::Graphics::Gdi::HDC, *mut u8)>> = const { std::cell::RefCell::new(None) };
+    static CANVAS: std::cell::RefCell<Option<(HWND, Surface)>> = const { std::cell::RefCell::new(None) };
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -303,128 +294,76 @@ fn tick() {
         return;
     }
     CANVAS.with(|c| {
-        let Some((hwnd, dc, bits)) = *c.borrow() else { return };
-        // SAFETY: our own window, DC and DIB (SIZE_PX² 32-bit pixels).
-        unsafe {
-            let Action::Frame { pos, ripple, reveal, alpha } = action else {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                return;
-            };
-            let px = std::slice::from_raw_parts_mut(bits, (SIZE_PX * SIZE_PX * 4) as usize);
-            draw(px, SIZE_PX as usize, ripple, alpha);
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            let at = POINT { x: (pos.0 - TIP).round() as i32, y: (pos.1 - TIP).round() as i32 };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&at),
-                Some(&SIZE { cx: SIZE_PX, cy: SIZE_PX }),
-                Some(dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            if reveal {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+        let slot = c.borrow();
+        let Some((hwnd, surface)) = slot.as_ref() else { return };
+        let Action::Frame { pos, ripple, reveal, alpha } = action else {
+            // SAFETY: our own window.
+            let _ = unsafe { ShowWindow(*hwnd, SW_HIDE) };
+            return;
+        };
+        let (size, tip) = dims();
+        surface.draw((0, 0, size, size), |c| paint(c, (tip, tip), crate::d2d::scale(), ripple, alpha));
+        surface.present(*hwnd, ((pos.0 - tip).round() as i32, (pos.1 - tip).round() as i32));
+        if reveal {
+            // SAFETY: our own window.
+            let _ = unsafe { ShowWindow(*hwnd, SW_SHOWNOACTIVATE) };
         }
     });
 }
 
-/// The arrow's outline (tip, right wing, notch, bottom wing) relative to the tip, like the reference cursor.
-const ARROW: [(f32, f32); 4] = [(1.5, 1.5), (21.0, 8.8), (12.6, 12.6), (8.8, 21.0)];
-
-/// Signed distance from `p` to a polygon (negative inside).
-fn polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
-    let mut d = f32::MAX;
-    let mut inside = false;
-    let n = v.len();
-    for i in 0..n {
-        let (a, b) = (v[i], v[(i + n - 1) % n]);
-        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
-        let (wx, wy) = (p.0 - a.0, p.1 - a.1);
-        let h = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
-        d = d.min((wx - ex * h).powi(2) + (wy - ey * h).powi(2));
-        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 {
-            inside = !inside;
-        }
+/// One frame: a soft shadow, a white rim, the dark dot and, after a click, a ripple ring (white under dark so it
+/// reads on light and dark pages alike). `k` is the display scale.
+fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32) {
+    if let Some(age) = ripple {
+        let r = (9.0 + 18.0 * (1.0 - (1.0 - age).powi(2))) * k;
+        let fade = (1.0 - age) * alpha;
+        c.stroke_ellipse(at, (r, r), 4.0 * k, 0xFFFFFF, 0.55 * fade);
+        c.stroke_ellipse(at, (r, r), 2.0 * k, crate::theme::DOT, 0.85 * fade);
     }
-    if inside { -d.sqrt() } else { d.sqrt() }
-}
-
-/// One frame into premultiplied BGRA: soft shadow, white rim, teal body lit from the top left, optional ripple.
-fn draw(out: &mut [u8], size: usize, ripple: Option<f32>, alpha: f32) {
-    let bright = crate::theme::rgb(crate::theme::TEAL_BRIGHT);
-    let cover = |sd: f32| (0.5 - sd).clamp(0.0, 1.0);
-    for y in 0..size {
-        for x in 0..size {
-            let p = (x as f32 + 0.5 - TIP, y as f32 + 0.5 - TIP);
-            let mut c = [0.0f32; 4];
-            let mut over = |col: [f32; 3], a: f32| {
-                if a > 0.0 {
-                    for i in 0..3 {
-                        c[i] = col[i] * a + c[i] * (1.0 - a);
-                    }
-                    c[3] = a + c[3] * (1.0 - a);
-                }
-            };
-            if let Some(age) = ripple {
-                let r = 6.0 + 18.0 * (1.0 - (1.0 - age).powi(2));
-                let d = (p.0 * p.0 + p.1 * p.1).sqrt();
-                over(bright, cover((d - r).abs() - 1.4) * (1.0 - age) * 0.9);
-            }
-            // Rounded corners: the outline grown by 1.2 px.
-            let sd = polygon(p, &ARROW) - 1.2;
-            let shadow = polygon((p.0 - 0.8, p.1 - 2.0), &ARROW) - 1.2;
-            over([0.0; 3], (1.0 - (shadow / 3.5).clamp(0.0, 1.0)) * 0.32);
-            over([1.0; 3], cover(sd - 1.8));
-            // Lit from the tip: bright teal at the point, deepening down the tail.
-            let lit = ((p.0 + p.1) / 30.0).clamp(0.0, 1.0);
-            let body = crate::theme::mix(crate::theme::TEAL_BRIGHT, crate::theme::TEAL_DARK, lit);
-            over(body, cover(sd));
-            let i = (y * size + x) * 4;
-            out[i] = (c[2] * alpha * 255.0) as u8;
-            out[i + 1] = (c[1] * alpha * 255.0) as u8;
-            out[i + 2] = (c[0] * alpha * 255.0) as u8;
-            out[i + 3] = (c[3] * alpha * 255.0) as u8;
-        }
+    for i in 0..4 {
+        c.fill_circle((at.0, at.1 + 1.5 * k), (10.0 + i as f32 * 1.2) * k, 0x000000, 0.07 * alpha);
     }
+    c.fill_circle(at, 9.5 * k, 0xFFFFFF, alpha);
+    c.fill_circle(at, 7.5 * k, crate::theme::DOT, alpha);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rendered(ripple: Option<f32>) -> Surface {
+        let s = Surface::new(SIZE_PX, SIZE_PX).unwrap();
+        s.draw((0, 0, SIZE_PX, SIZE_PX), |c| paint(c, (TIP, TIP), 1.0, ripple, 1.0));
+        s
+    }
+
     #[test]
-    fn draws_an_opaque_arrow_with_a_white_rim_and_clear_corners() {
-        let n = SIZE_PX as usize;
-        let mut px = vec![0u8; n * n * 4];
-        draw(&mut px, n, None, 1.0);
+    fn draws_a_dark_dot_with_a_white_rim_and_clear_corners() {
+        let s = rendered(None);
+        let px = s.pixels();
         let at = |x: f32, y: f32| {
-            let i = (((y + TIP) as usize) * n + (x + TIP) as usize) * 4;
+            let i = ((y as usize) * SIZE_PX as usize + x as usize) * 4;
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
-        let body = at(8.0, 8.0);
+        let body = at(TIP, TIP);
         assert_eq!(body[3], 255);
-        assert!(body[1] > body[2] && body[1] > 100, "teal body {body:?}");
-        assert_eq!(at(-20.0, -20.0)[3], 0, "clear corner");
-        assert!(px.chunks(4).any(|p| p[3] == 255 && p.iter().all(|c| *c > 235)), "white rim");
+        assert!(body[..3].iter().all(|c| *c < 40), "dark centre {body:?}");
+        assert!(at(TIP + 8.6, TIP)[..3].iter().all(|c| *c > 220), "white rim {:?}", at(TIP + 8.6, TIP));
+        assert_eq!(at(1.0, 1.0)[3], 0, "clear corner");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+        let with_ripple = rendered(Some(0.4));
+        assert!(with_ripple.pixels().chunks(4).filter(|p| p[3] > 0).count() > px.chunks(4).filter(|p| p[3] > 0).count(), "ripple adds a ring");
     }
 
     /// Writes the pointer (with a ripple) to the PNG path in OTTOMAN_POINTER_PNG, for a look.
     #[test]
     #[ignore]
     fn preview() {
-        let n = SIZE_PX as usize;
-        let mut px = vec![0u8; n * n * 4];
-        draw(&mut px, n, Some(0.35), 1.0);
-        let rgba: Vec<u8> = px.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
-        let img = image::RgbaImage::from_raw(n as u32, n as u32, rgba).unwrap();
-        image::imageops::resize(&img, n as u32 * 4, n as u32 * 4, image::imageops::FilterType::Nearest)
-            .save(std::env::var("OTTOMAN_POINTER_PNG").unwrap())
-            .unwrap();
+        let s = rendered(Some(0.35));
+        let n = SIZE_PX as u32;
+        let rgba: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let img = image::RgbaImage::from_raw(n, n, rgba).unwrap();
+        image::imageops::resize(&img, n * 4, n * 4, image::imageops::FilterType::Nearest).save(std::env::var("OTTOMAN_POINTER_PNG").unwrap()).unwrap();
     }
 
     fn glide_at(from: (f32, f32), to: (f32, f32), start: Instant, dur: Duration) -> Glide {

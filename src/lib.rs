@@ -13,6 +13,7 @@ pub mod cdp;
 pub mod chrome;
 pub mod commands;
 pub mod config;
+pub mod d2d;
 pub mod decider;
 pub mod desktop;
 pub mod files;

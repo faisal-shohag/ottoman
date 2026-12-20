@@ -279,7 +279,7 @@ const ROWS: &[Row] = &[
         key: Key::Pointer,
         kind: Kind::Switch,
         title: "Ottoman's pointer",
-        desc: "One teal pointer glides to whatever Ottoman clicks, in your apps and over Chrome. It fades away when idle.",
+        desc: "One dot glides to whatever Ottoman clicks, in your apps and over Chrome. It fades away when idle.",
     },
     Row {
         page: 3,

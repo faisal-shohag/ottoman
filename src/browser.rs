@@ -939,7 +939,7 @@ impl Web {
         let Some(action) = self.result_note.take() else { return };
         if let Ok((ox, oy, dpr)) = self.viewport_origin().await {
             let at = ((ox + x * dpr) as f32, (oy + y * dpr) as f32);
-            crate::overlay::annotate(crate::overlay::Shape::Label { at, text: format!("Done: {action}") }, crate::overlay::Color::Teal, 3.5);
+            crate::overlay::annotate(crate::overlay::Shape::Label { at, text: format!("Done: {action}") }, crate::overlay::Color::White, 3.5);
         }
     }
 

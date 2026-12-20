@@ -1,0 +1,313 @@
+//! Direct2D + DirectWrite drawing for Ottoman's click-through layered windows (the pointer and the annotation
+//! overlay). A [`Surface`] is a 32-bit premultiplied DIB in a memory DC with a Direct2D DC render target bound
+//! to it; drawing happens in screen pixels (96 DPI target, callers scale by [`scale`]) and the DIB is pushed to
+//! the window with `UpdateLayeredWindow`, so per-pixel alpha, click-through and capture flags stay plain Win32.
+//! Text is DirectWrite (Segoe UI Variable, Windows' own UI face), antialiased in grayscale so it composites
+//! cleanly over whatever is under the window.
+
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
+        Graphics::{
+            Direct2D::{
+                Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
+                D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+                D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+                D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+                ID2D1SolidColorBrush, ID2D1StrokeStyle,
+            },
+            DirectWrite::{
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::{
+                AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, GetDC, HDC,
+                ReleaseDC, SelectObject,
+            },
+        },
+        UI::{
+            HiDpi::GetDpiForSystem,
+            WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
+        },
+    },
+    core::w,
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_REGULAR;
+
+/// Screen pixels per 96-DPI pixel, so overlay sizes follow the display scale.
+pub fn scale() -> f32 {
+    // SAFETY: plain metric query.
+    unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0
+}
+
+/// 0xRRGGBB at `alpha` as a Direct2D colour.
+fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
+    let [r, g, b] = crate::theme::rgb(hex);
+    D2D1_COLOR_F { r, g, b, a: alpha.clamp(0.0, 1.0) }
+}
+
+fn v(p: (f32, f32)) -> Vector2 {
+    Vector2::new(p.0, p.1)
+}
+
+thread_local! {
+    static DWRITE: Option<IDWriteFactory> = {
+        // SAFETY: plain factory creation.
+        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| tracing::warn!("DirectWrite is unavailable: {e}")).ok()
+    };
+}
+
+/// Laid-out text: its size in pixels and the layout to draw.
+pub struct Text {
+    layout: IDWriteTextLayout,
+    pub w: f32,
+    pub h: f32,
+    len: u32,
+}
+
+/// Lays `text` out in Segoe UI Variable at `px` pixels and `weight`, wrapping at `max_w`. None if DirectWrite fails.
+pub fn text(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
+    DWRITE.with(|dw| {
+        let dw = dw.as_ref()?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: DirectWrite calls on our own factory and layout.
+        unsafe {
+            let format =
+                dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us")).ok()?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            let layout = dw.CreateTextLayout(&wide, &format, max_w.max(1.0), 10_000.0).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m).ok()?;
+            Some(Text { layout, w: m.widthIncludingTrailingWhitespace.min(max_w).ceil(), h: m.height.ceil(), len: wide.len() as u32 })
+        }
+    })
+}
+
+impl Text {
+    /// UTF-16 length, for revealing the text a character at a time.
+    pub fn units(&self) -> u32 {
+        self.len
+    }
+
+    /// Where the caret sits after the first `n` UTF-16 units, relative to the layout's origin: (x, line centre y).
+    pub fn caret(&self, n: u32) -> (f32, f32) {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        // SAFETY: hit test on our own layout.
+        let _ = unsafe { self.layout.HitTestTextPosition(n.saturating_sub(1), n > 0, &mut x, &mut y, &mut m) };
+        (x, y + m.height / 2.0)
+    }
+}
+
+/// A DIB-backed Direct2D target for one layered window (or a test).
+pub struct Surface {
+    dc: HDC,
+    bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+    rt: ID2D1DCRenderTarget,
+    round: ID2D1StrokeStyle,
+}
+
+impl Surface {
+    pub fn new(w: i32, h: i32) -> Result<Surface, String> {
+        let (w, h) = (w.max(1), h.max(1));
+        // SAFETY: GDI and Direct2D creation; the DC and DIB live as long as the process's overlay threads.
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.to_string())?;
+            SelectObject(dc, bitmap.into());
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| e.to_string())?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = factory.CreateDCRenderTarget(&props).map_err(|e| e.to_string())?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let round = factory
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(Surface { dc, bits: bits as *mut u8, w, h, rt, round })
+        }
+    }
+
+    /// Clears the region (left, top, right, bottom) to transparent and draws into it with screen coordinates.
+    pub fn draw(&self, region: (i32, i32, i32, i32), f: impl FnOnce(&Canvas)) {
+        let r = RECT { left: region.0.clamp(0, self.w), top: region.1.clamp(0, self.h), right: region.2.clamp(0, self.w), bottom: region.3.clamp(0, self.h) };
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        // SAFETY: our own render target bound to our own DC.
+        unsafe {
+            if let Err(e) = self.rt.BindDC(self.dc, &r) {
+                tracing::debug!("overlay BindDC failed: {e}");
+                return;
+            }
+            self.rt.BeginDraw();
+            self.rt.SetTransform(&Matrix3x2::translation(-r.left as f32, -r.top as f32));
+            self.rt.Clear(Some(&D2D1_COLOR_F::default()));
+            f(&Canvas { rt: &self.rt, round: &self.round });
+            if let Err(e) = self.rt.EndDraw(None, None) {
+                tracing::debug!("overlay EndDraw failed: {e}");
+            }
+        }
+    }
+
+    /// Shows the surface in `hwnd` at screen point `at` with per-pixel alpha.
+    pub fn present(&self, hwnd: HWND, at: (i32, i32)) {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+        // SAFETY: our own layered window and DC.
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&POINT { x: at.0, y: at.1 }),
+                Some(&SIZE { cx: self.w, cy: self.h }),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    /// The premultiplied BGRA pixels (for tests and previews).
+    pub fn pixels(&self) -> &[u8] {
+        // SAFETY: our own DIB of w*h 32-bit pixels; GDI is flushed by EndDraw.
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+    }
+}
+
+/// Drawing calls for one frame. Colours are 0xRRGGBB plus an opacity.
+pub struct Canvas<'a> {
+    rt: &'a ID2D1DCRenderTarget,
+    round: &'a ID2D1StrokeStyle,
+}
+
+impl Canvas<'_> {
+    fn brush(&self, hex: u32, alpha: f32) -> Option<ID2D1SolidColorBrush> {
+        // SAFETY: brush creation on our render target.
+        unsafe { self.rt.CreateSolidColorBrush(&color(hex, alpha), None) }.ok()
+    }
+
+    fn target(&self) -> &ID2D1RenderTarget {
+        self.rt
+    }
+
+    pub fn fill_circle(&self, c: (f32, f32), r: f32, hex: u32, alpha: f32) {
+        self.fill_ellipse(c, (r, r), hex, alpha);
+    }
+
+    pub fn fill_ellipse(&self, c: (f32, f32), r: (f32, f32), hex: u32, alpha: f32) {
+        if let Some(b) = self.brush(hex, alpha) {
+            // SAFETY: drawing on our render target between BeginDraw/EndDraw.
+            unsafe { self.target().FillEllipse(&D2D1_ELLIPSE { point: v(c), radiusX: r.0, radiusY: r.1 }, &b) };
+        }
+    }
+
+    pub fn stroke_ellipse(&self, c: (f32, f32), r: (f32, f32), width: f32, hex: u32, alpha: f32) {
+        if let Some(b) = self.brush(hex, alpha) {
+            // SAFETY: as above.
+            unsafe { self.target().DrawEllipse(&D2D1_ELLIPSE { point: v(c), radiusX: r.0, radiusY: r.1 }, &b, width, self.round) };
+        }
+    }
+
+    fn rounded(rect: (f32, f32, f32, f32), radius: f32) -> D2D1_ROUNDED_RECT {
+        D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 }, radiusX: radius, radiusY: radius }
+    }
+
+    /// Fills a rounded rectangle (left, top, width, height).
+    pub fn fill_round_rect(&self, rect: (f32, f32, f32, f32), radius: f32, hex: u32, alpha: f32) {
+        if let Some(b) = self.brush(hex, alpha) {
+            // SAFETY: as above.
+            unsafe { self.target().FillRoundedRectangle(&Self::rounded(rect, radius), &b) };
+        }
+    }
+
+    pub fn stroke_round_rect(&self, rect: (f32, f32, f32, f32), radius: f32, width: f32, hex: u32, alpha: f32) {
+        if let Some(b) = self.brush(hex, alpha) {
+            // SAFETY: as above.
+            unsafe { self.target().DrawRoundedRectangle(&Self::rounded(rect, radius), &b, width, self.round) };
+        }
+    }
+
+    /// A line with round caps.
+    pub fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, hex: u32, alpha: f32) {
+        if let Some(br) = self.brush(hex, alpha) {
+            // SAFETY: as above.
+            unsafe { self.target().DrawLine(v(a), v(b), &br, width, self.round) };
+        }
+    }
+
+    /// Draws `t` at `origin`, showing only its first `shown` UTF-16 units (the rest stays laid out but invisible,
+    /// so streamed text never reflows).
+    pub fn text(&self, t: &Text, origin: (f32, f32), shown: u32, hex: u32, alpha: f32) {
+        let (Some(b), Some(clear)) = (self.brush(hex, alpha), self.brush(hex, 0.0)) else { return };
+        // SAFETY: as above; the drawing effect is a brush, which Direct2D's text renderer understands.
+        unsafe {
+            let hidden = DWRITE_TEXT_RANGE { startPosition: shown.min(t.len), length: t.len.saturating_sub(shown) };
+            let _ = t.layout.SetDrawingEffect(&clear, hidden);
+            self.target().DrawTextLayout(v(origin), &t.layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_premultiplied_shapes_and_text() {
+        let s = Surface::new(120, 60).unwrap();
+        let t = text("Hello", 20.0, DWRITE_FONT_WEIGHT_REGULAR, 200.0).expect("DirectWrite");
+        assert!(t.w > 20.0 && t.h > 15.0, "{}x{}", t.w, t.h);
+        assert!(t.caret(5).0 > t.caret(1).0, "caret moves along the text");
+        s.draw((0, 0, 120, 60), |c| {
+            c.fill_circle((20.0, 30.0), 10.0, 0x000000, 1.0);
+            c.text(&t, (40.0, 10.0), 5, 0xFFFFFF, 1.0);
+        });
+        let px = s.pixels();
+        let at = |x: usize, y: usize| &px[(y * 120 + x) * 4..(y * 120 + x) * 4 + 4];
+        assert_eq!(at(20, 30)[3], 255, "opaque circle");
+        assert_eq!(at(2, 2)[3], 0, "clear corner");
+        assert!(px.chunks(4).skip(40).any(|p| p[3] > 200 && p[0] > 200), "white text drawn");
+        assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+    }
+
+    #[test]
+    fn hidden_text_draws_nothing() {
+        let s = Surface::new(120, 40).unwrap();
+        let t = text("Hidden", 20.0, DWRITE_FONT_WEIGHT_REGULAR, 200.0).unwrap();
+        s.draw((0, 0, 120, 40), |c| c.text(&t, (4.0, 4.0), 0, 0xFFFFFF, 1.0));
+        assert!(s.pixels().chunks(4).all(|p| p[3] == 0));
+    }
+}
