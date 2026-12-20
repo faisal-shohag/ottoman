@@ -1,14 +1,10 @@
 //! Tray icon, menu and toast notifications. Lives on the main thread (tray-icon needs its message loop).
 
-use std::sync::Arc;
-
-use tauri_winrt_notification::{Scenario, Toast};
+use tauri_winrt_notification::Toast;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
-
-use crate::safety::Approvals;
 
 pub const TOOLTIP: &str = "Ottoman (Ctrl+Shift+Space to talk)";
 
@@ -88,9 +84,16 @@ pub const APP_ID: &str = "Ottoman.VoiceCompanion";
 /// Registers the AUMID under HKCU so toasts say "Ottoman" (not "Windows PowerShell"), even from `cargo run`.
 pub fn register_toasts() {
     use windows::{
-        Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW},
+        Win32::{
+            System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW},
+            UI::Shell::SetCurrentProcessExplicitAppUserModelID,
+        },
         core::{PCWSTR, w},
     };
+    // Without this, Windows attributes toasts to the launching host (Windows PowerShell) instead of Ottoman.
+    let app_id: Vec<u16> = APP_ID.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: app_id is a NUL-terminated UTF-16 string.
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id.as_ptr())) };
     let path: Vec<u16> = format!("Software\\Classes\\AppUserModelId\\{APP_ID}").encode_utf16().chain(Some(0)).collect();
     let mut key = HKEY::default();
     // SAFETY: path is NUL-terminated and the key is closed at the end.
@@ -120,27 +123,4 @@ pub fn register_toasts() {
 
 pub fn toast(text: &str) {
     let _ = Toast::new(APP_ID).title("Ottoman").text1(text).show();
-}
-
-/// Approval toast with Approve / Decline buttons; the tray menu and the user's voice answer it too.
-pub fn approval_toast(summary: &str, approvals: Arc<Approvals>) {
-    let r = Toast::new(APP_ID)
-        .title("Ottoman asks: OK to do this?")
-        .text1(summary)
-        .text2("Say yes or no, or use the buttons.")
-        .scenario(Scenario::Reminder)
-        .add_button("Approve", "approve")
-        .add_button("Decline", "decline")
-        .on_activated(move |action| {
-            match action.as_deref() {
-                Some("approve") => approvals.resolve(true),
-                Some("decline") => approvals.resolve(false),
-                _ => {}
-            }
-            Ok(())
-        })
-        .show();
-    if let Err(e) = r {
-        tracing::warn!("approval toast failed: {e}");
-    }
 }

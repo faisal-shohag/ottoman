@@ -49,21 +49,23 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
 
    Every failure the user should know about becomes a toast (`Ui::toast`), never a panic. The panic hook also toasts.
 2. **`gemini.rs`**: Live session over a raw WebSocket. One actor task owns the state; events carry an `epoch` so a replaced session's messages are ignored.
-   - Tools: `act` (runs the planner), `confirm_action`, `calculate`, `stop_task`.
+   - Tools (`tools.rs`): focused structured tools for the primary brain — observation (`observe_workspace`, `inspect_element`, `search_workspace`, `observe_changes`), interaction (`click_element`, `type_text`, `press_keys`, `scroll`, `drag_element`, `select_element`, `browser_action`, `manage_window`, `manage_files`, `edit_document`, `undo_action`), task/verification (`get_task_status`, `update_task_progress`, `cancel_task`, `verify_action`), plus `remember`, `forget_memory`, `confirm_action`, `calculate`, `stop_task`.
+   - Structured tool calls run in arrival order through a serial worker; multiple calls per response are supported. Results are structured JSON; screenshots are sent back to Live as input context when available.
+   - `act` is a temporary legacy fallback to the old planner model during the Single Brain migration; it must not be used as a permanent second orchestration path.
    - Handles resumption, goAway, cancellation and `muted` after Stop.
    - The user's transcript goes to `Approvals::hear` and clears the abort.
    - `audio.rs` (cpal): mic 16 kHz PCM16 in 100 ms chunks; speaker 24 kHz queue with flush. With `echo_cancel`, the mic is read from the Windows Voice Capture DSP (`aec.rs`) so the user can talk over Ottoman. Otherwise, or if the DSP fails, it is half duplex (mic gated while speaking). The DSP's loopback only produces audio while something renders, so the speaker stream stays open.
    - `act` first tries `instant.rs` (regex matches for short requests such as "scroll down"), then runs the planner.
-3. **`planner.rs`**: loop of observe → stream `streamGenerateContent` (SSE) → `LineBuf` → `commands::parse` → `Hands::run` per line.
+3. **`planner.rs`**: temporary legacy fallback (removed in migration Phase 5). Loop of observe → stream `streamGenerateContent` (SSE) → `LineBuf` → `commands::parse` → `Hands::run` per line. Live-driven work now uses `tools.rs` and `task::TaskManager`, not this planner.
    - A batch stops at the first failure; after that, the model gets a fresh view.
-   - Ends on `done` or `ask`, Stop, 40 steps or 25 turns.
+   - Ends on `done` or `ask`, Stop, 40 steps or 25 turns; `task.rs` tracks a `TaskSession` (`TaskStatus`) and builds the bounded `TaskContext` (handoff, constraints, recalled facts, past tasks) for the prompt. A `done` claim is checked by `Decider::verified` against a fresh view; rejected claims return to the planner, after 3 unverified claims the report is `failed`. Tasks time out after 10 minutes.
    - `Model` is a trait, so tests use a scripted fake.
    - `thinking()` asks for the lowest thinking level each model allows. The done-check runs concurrently with the next turn. `timing:` lines go to the log.
 4. **`commands.rs`**: the command language (`click #N`, `click X Y` on a 0–1000 grid over the squared screenshot, `type #N "text" enter`, ...). Adding a verb means:
    - `Cmd` + `parse_verb` here
    - execution in `hands.rs`
    - the reference in `prompt.rs` (`PLAN_WORK`)
-5. **`hands.rs`**: the executor. `Focus` is `Web`, `App(hwnd)` or `Screen`. `observe()` builds the view: the window list, `[ref]` lines, and a JPEG (left out while a password field is focused).
+5. **`hands.rs`**: the executor. `Focus` is `Web`, `App(hwnd)` or `Screen`. `observe()` builds the view: the window list, a bounded "what changed" diff since the last view of the same focus (`snapshot::changed`), `[ref]` lines, and a JPEG (left out while a password field is focused).
    - Routes each command to `browser.rs` (Web), `desktop.rs` (App) or `input.rs` (Screen).
    - Refuses a command line that has already failed twice.
    - Asks once for Drive consent (`drive_consent`) when an app needs real input (`NEEDS_DRIVE`).
@@ -78,7 +80,7 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
      - with `background_input`, window messages are posted to the target window (`post_click`, `post_key` for keys without modifiers, `post_wheel`) and kept only if the snapshot changed;
      - otherwise real input via `input.rs` (`SendInput`), which pauses while the user is active (`Takeover`).
    - `settled()` snapshots after 100 ms, and again after 250 ms more if nothing changed; `AppSnap::unchanged` is set when it still looks the same.
-   - `pointer.rs` is Ottoman's own pointer: a click-through layered window on its own thread, excluded from capture. It stays visible at rest while enabled (resuming when re-enabled) and hides only when switched off. `glide` returns the travel time, so callers overlap it with the risk check (`Gate::needs_ask`), as `browser.rs` does with its in-page pointer.
+   - `pointer.rs` is Ottoman's own pointer: a click-through layered window on its own thread, visible in screen captures (aim checks look for it). It stays visible at rest while enabled (resuming when re-enabled) and hides only when switched off. `glide` returns the travel time, so callers overlap it with the risk check (`Gate::needs_ask`), as `browser.rs` does with its in-page pointer. Real desktop input (`input.rs`) still returns the user's cursor after an action, and aim/screen checks are advisory notes only.
    - `blocked()` refuses terminals, PowerShell, regedit, Task Manager, UAC and Ottoman itself; `refuse()` also refuses elevated windows.
    - `close` sends `SC_CLOSE`, because Store app frames ignore `WM_CLOSE`.
 8. **UI:** `orb.rs` (floating orb), `settings.rs` (sidebar pages painted in software, with standard edit and combo controls; `cargo run --example settings_preview` opens it alone), and `fonts.rs` (Inter, embedded and loaded with `AddFontMemResourceEx`). `assets/ottoman.manifest` turns on Common Controls 6.
@@ -86,13 +88,15 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
 
 ### Safety gating (keep all layers when changing actions)
 
-- **Grant:** the model calls `confirm_action` first and the user approves by notification, tray or voice. The grant holds for 60 s, one action, in the same scope (page URL or `app:<hwnd>`).
+- **Grant:** the model calls `confirm_action` first and the user approves by notification, tray or voice. The grant holds for 60 s, one action, bound to the exact action text + scope (page URL or `app:<hwnd>`); a changed action asks again.
 - **Label gates:** `Gate::check` asks independently when a label matches `RISKY` (web) or `app_risky` (apps; also Enter in a window with a `SENDS` button, and Shift+Delete).
   - If no regex matches, the decision model may still flag the action (p ≥ 0.5). It can only add asks, never remove them.
   - Links are never gated.
 - **Password fields** are hard-blocked: no typing, no value in snapshots or `read`, no screenshot while one is focused.
 - **Abort:** `hooks.rs` (WH_KEYBOARD_LL / WH_MOUSE_LL) detects Esc twice within 1 s. That aborts (`Abort` watch channel; `guard` cancels the current command within milliseconds), releases held keys, flushes speech and declines the pending approval. Any non-injected input marks `Takeover::touched`.
-- **Spoken answers:** a clear regex yes or no settles the pending approval at once; "no" wins over "yes". Unclear speech goes to the decision model (yes at p ≥ 0.8). A repeated `confirm_action` for the same scope within 3 s of a yes reuses it instead of prompting again.
+- **Spoken answers:** a clear regex yes or no settles the pending approval at once; "no" wins over "yes"; hedges ("maybe", "not sure", "yes, but wait") stay pending. Decision-model errors ask rather than pass. Unclear speech goes to the decision model (yes at p ≥ 0.8). A repeated `confirm_action` for the exact same action and scope within 3 s of a yes reuses the pending grant instead of prompting again.
+- **Memory controls:** `memory.rs` (SQLite `memory.db`, schema v1, facts + task sessions), `history.rs` (`history.json`, completed tasks), `ambient.rs` (opt-in foreground app/title tracking, off by default), `workspace.rs` (active app/page/editor kind, focus, recent actions; shared `WorkspaceContext`).
+- **Context policy:** `safety::ActionContext` + `safety::classify` distinguish Automatic single-object edits in a detected editable canvas/document from ContextDependent (unclear target) and ExplicitApproval (send/pay/post/upload, permanent/file deletion, sensitive pages). Confidence and model text never upgrade sensitive actions.
 - `prompt.rs` `SAFETY` is the original rule text, word for word. Keep it first in both instructions.
 
 ## Unit tests

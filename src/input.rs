@@ -128,10 +128,19 @@ pub fn type_text(t: &Takeover, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts the user's cursor back where it was before Ottoman moved it for an action, if it is still at our target.
+fn restore_cursor(saved: (i32, i32), at: (i32, i32)) {
+    if cursor() == at {
+        // SAFETY: cursor move back to the user's saved position.
+        let _ = unsafe { SetCursorPos(saved.0, saved.1) };
+    }
+}
+
 pub fn click(t: &Takeover, x: i32, y: i32, right: bool, double: bool) -> Result<(), String> {
     pointer::glide_wait(x, y);
     hands_off(t)?;
     pointer::tap();
+    let saved = cursor();
     // SAFETY: cursor move.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
     let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
@@ -140,15 +149,18 @@ pub fn click(t: &Takeover, x: i32, y: i32, right: bool, double: bool) -> Result<
     if double {
         send(&pair);
     }
+    restore_cursor(saved, (x, y));
     Ok(())
 }
 
 pub fn hover(t: &Takeover, x: i32, y: i32) -> Result<(), String> {
     pointer::glide_wait(x, y);
     hands_off(t)?;
+    let saved = cursor();
     // SAFETY: cursor move.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
     thread::sleep(Duration::from_millis(400));
+    restore_cursor(saved, (x, y));
     Ok(())
 }
 
@@ -156,6 +168,7 @@ pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String
     pointer::glide_wait(from.0, from.1);
     hands_off(t)?;
     pointer::glide(to.0, to.1);
+    let saved = cursor();
     // SAFETY: cursor moves and SendInput.
     unsafe {
         SetCursorPos(from.0, from.1).map_err(|e| e.message())?;
@@ -170,15 +183,18 @@ pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String
         }
         send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     }
+    restore_cursor(saved, to);
     Ok(())
 }
 
 pub fn wheel(t: &Takeover, x: i32, y: i32, up: bool) -> Result<(), String> {
     pointer::glide_wait(x, y);
     hands_off(t)?;
+    let saved = cursor();
     // SAFETY: cursor move and SendInput.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
     send(&[mouse_input(MOUSEEVENTF_WHEEL, if up { 5 } else { -5 } * 120)]);
+    restore_cursor(saved, (x, y));
     Ok(())
 }
 

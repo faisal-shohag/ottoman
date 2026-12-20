@@ -29,7 +29,7 @@ const ENSURE_OVERLAY: &str = r##"function () {
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `<style>
-    .cur { position: fixed; left: 0; top: 0; width: 26px; height: 26px; transform: translate(-100px, -100px); filter: drop-shadow(0 2px 3px #0006); transition: transform 14ms linear; }
+    .cur { position: fixed; left: 0; top: 0; width: 34px; height: 34px; transform: translate(-100px, -100px); filter: drop-shadow(0 2px 3px #0006); transition: transform 14ms linear; }
     .rip { position: fixed; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; border: 3px solid #0F766E; opacity: 0; }
     .rip.go { animation: rip .45s ease-out; }
     @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
@@ -39,7 +39,7 @@ const ENSURE_OVERLAY: &str = r##"function () {
     .on { opacity: 1; }
   </style>
   <div class="glow"></div><div class="hl"></div><div class="rip"></div>
-  <svg class="cur" viewBox="0 0 26 26"><path d="M3.2 3.2 L22.4 10.4 Q23.6 10.9 22.5 11.5 L14.6 14.6 L11.5 22.5 Q10.9 23.6 10.4 22.4 Z" fill="#14B8A6" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+  <svg class="cur" viewBox="0 0 26 26"><path d="M1.8 1.8 L22.4 10.4 Q23.6 10.9 22.5 11.5 L14.6 14.6 L11.5 22.5 Q10.9 23.6 10.4 22.4 Z" fill="#14B8A6" stroke="#fff" stroke-width="2.6" stroke-linejoin="round"/></svg>
   <div class="pill">Ottoman is working…</div>`;
   (document.body || document.documentElement).appendChild(host);
   const $ = (s) => root.querySelector(s);
@@ -165,6 +165,33 @@ fn js(src: &str) -> String {
     src.replace("ELEMENT", ELEMENT)
 }
 
+/// Labels that affect other people or services (never automatic even in an editor).
+fn is_external(action: &str) -> bool {
+    let a = action.to_lowercase();
+    [
+        "send",
+        "pay",
+        "buy",
+        "order",
+        "checkout",
+        "purchase",
+        "post",
+        "publish",
+        "share",
+        "reply",
+        "comment",
+        "tweet",
+        "repost",
+        "subscribe",
+        "donate",
+        "transfer",
+        "submit",
+        "upload",
+    ]
+    .iter()
+    .any(|w| a.contains(w))
+}
+
 /// Adds a scheme to bare addresses: http for local hosts, https otherwise.
 pub fn normalize_url(url: &str) -> String {
     let lower = url.to_lowercase();
@@ -204,6 +231,13 @@ pub struct Web {
     shot: Option<String>,
     pos: Option<(f64, f64)>,
     pub show_cursor: bool,
+    /// Latest page probe: an editable canvas/document surface, and whether the page is checkout/login/auth.
+    editor: bool,
+    sensitive: bool,
+    page_title: String,
+    page_url: String,
+    focused: Option<crate::workspace::ElementInfo>,
+    selected: Vec<crate::workspace::ElementInfo>,
 }
 
 pub enum Outcome {
@@ -217,7 +251,100 @@ pub enum Outcome {
 
 impl Web {
     pub fn new(b: Arc<Browser>, show_cursor: bool) -> Self {
-        Self { b, refs: Refs::new(), shot: None, pos: None, show_cursor }
+        Self {
+            b,
+            refs: Refs::new(),
+            shot: None,
+            pos: None,
+            show_cursor,
+            editor: false,
+            sensitive: false,
+            page_title: String::new(),
+            page_url: String::new(),
+            focused: None,
+            selected: vec![],
+        }
+    }
+
+    /// Structural editor probe: a large visible canvas (Excalidraw and similar), or a visible contenteditable /
+    /// textbox editing surface. No screenshots; one small evaluated expression.
+    async fn probe_page(&mut self) {
+        const PROBE: &str = r#"(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 40 && r.height > 40 && s.display !== 'none' && s.visibility !== 'hidden'; };
+          const canvas = [...document.querySelectorAll('canvas')].some((c) => vis(c) && c.width * c.height > 20000);
+          const editable = [...document.querySelectorAll('[contenteditable="true"],[contenteditable=""],textarea,[role=textbox]')].some(vis);
+          const app = !!(window.Excalidraw || document.querySelector('[class*="excalidraw"],[data-testid="excalidraw"]'));
+          const el = document.activeElement;
+          let focused = null;
+          if (el && el !== document.body && el !== document.documentElement) {
+            const tag = (el.tagName || 'element').toLowerCase();
+            const kind = (el.getAttribute('role') || tag || 'element').toLowerCase();
+            if (el.type === 'password') focused = { label: 'password field (blocked)', kind: 'password' };
+            else {
+              const raw = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'), el.innerText, el.value]
+                .filter((x) => x && String(x).trim()).map((x) => String(x).trim()).join(' ');
+              focused = { label: (raw || kind).slice(0, 80), kind };
+            }
+          }
+          const sel = window.getSelection ? window.getSelection().toString().trim() : '';
+          const selected = sel ? [{ label: ('selected text "' + sel.slice(0, 80) + '"'), kind: 'text' }] : [];
+          return JSON.stringify({ title: document.title, url: location.href, editor: canvas || editable || app, focused, selected });
+        })()"#;
+        if let Ok(v) = self.eval(PROBE).await
+            && let Some(s) = v.as_str()
+            && let Ok(o) = serde_json::from_str::<Value>(s)
+        {
+            self.page_title = o["title"].as_str().unwrap_or("").to_string();
+            self.page_url = o["url"].as_str().unwrap_or("").to_string();
+            self.editor = o["editor"].as_bool().unwrap_or(false);
+            self.sensitive = crate::workspace::sensitive_page(&self.page_title, &self.page_url);
+            self.focused = o["focused"].as_object().map(|f| crate::workspace::ElementInfo {
+                label: f["label"].as_str().unwrap_or("").to_string(),
+                kind: f["kind"].as_str().unwrap_or("").to_string(),
+            });
+            self.selected = o["selected"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(8)
+                .filter_map(|f| {
+                    Some(crate::workspace::ElementInfo { label: f["label"].as_str()?.to_string(), kind: f["kind"].as_str().unwrap_or("").to_string() })
+                })
+                .collect();
+        }
+    }
+
+    /// Focused/selected elements from the latest page probe, never password values.
+    pub fn page_context(&self) -> (Option<crate::workspace::ElementInfo>, Vec<crate::workspace::ElementInfo>) {
+        if self.sensitive {
+            let focused = self.focused.as_ref().filter(|f| f.kind == "password").cloned();
+            return (focused, vec![]);
+        }
+        (self.focused.clone(), self.selected.clone())
+    }
+
+    pub fn editor(&self) -> bool {
+        self.editor && !self.sensitive
+    }
+
+    /// (title, url, editor, sensitive) from the latest page probe, for the workspace context.
+    pub fn page_info(&self) -> (String, String, bool, bool) {
+        (self.page_title.clone(), self.page_url.clone(), self.editor(), self.sensitive)
+    }
+
+    /// Context-aware gate for this page. Automatic single-object edits in a detected editor skip the prompt;
+    /// sensitive pages, external/permanent actions and non-editors ask as before.
+    async fn gate_ctx(&self, gate: &Gate, action: &str, regex_hit: bool, frame: Option<&[u8]>) -> Option<String> {
+        let scope = self.scope().await;
+        let ctx = safety::ActionContext {
+            action: action.to_string(),
+            editor: self.editor(),
+            sensitive: self.sensitive,
+            permanent: false,
+            external: is_external(action),
+            target_clear: self.editor(),
+        };
+        gate.check_context(&ctx, &scope, &safety::place(&scope, ""), regex_hit, frame).await
     }
 
     pub async fn scope(&self) -> String {
@@ -228,6 +355,7 @@ impl Web {
     pub async fn look(&mut self) -> Result<String, String> {
         let (text, refs) = snapshot::snapshot(&self.b, MAX_LINES).await?;
         self.refs = refs;
+        self.probe_page().await;
         Ok(text)
     }
 
@@ -240,6 +368,44 @@ impl Web {
         tokio::task::spawn_blocking(move || files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?))
             .await
             .map_err(|e| e.to_string())?
+    }
+
+    /// A screenshot that keeps Ottoman's in-page pointer visible (for aim checks).
+    async fn frame_with_pointer(&mut self) -> Result<Vec<u8>, String> {
+        let data = self.b.send("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 70 })).await?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// Converts viewport pixel (x, y) to the 0-1000 grid over the squared screenshot the model sees.
+    async fn grid_of(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let v = self.viewport().await.ok()?;
+        let n: Vec<f64> = v.split(',').map(|s| s.parse().unwrap_or(0.0)).collect();
+        let side = n.first().copied().unwrap_or(0.0).max(n.get(1).copied().unwrap_or(0.0));
+        (side > 0.0).then(|| (x / side * 1000.0, y / side * 1000.0))
+    }
+
+    /// Asks the vision model, looking at the pointer position in a fresh screenshot, whether the aim is on the
+    /// right spot. Returns a message for the planner to look again when it clearly is not.
+    async fn aim_check(&mut self, gate: &Gate, action: &str, position: &str, px: (f64, f64)) -> Option<String> {
+        if !gate.vision_on() || !self.show_cursor {
+            return None;
+        }
+        // Let the in-page pointer's CSS transition and the target highlight settle before the screenshot.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let frame = self.frame_with_pointer().await.ok()?;
+        let pos = match self.grid_of(px.0, px.1).await {
+            Some((gx, gy)) => format!("grid x={gx:.0}, y={gy:.0} on the screenshot ({position})"),
+            None => position.to_string(),
+        };
+        if gate.aim_ok(action, &pos, Some(&frame)).await {
+            return None;
+        }
+        Some(format!(
+            "Aim check: the pointer at {pos} looked off for {action} on the screenshot; look at the fresh view and adjust if the action targeted the wrong spot."
+        ))
     }
 
     async fn viewport(&self) -> Result<String, String> {
@@ -480,6 +646,10 @@ impl Web {
         if let Some(t) = text {
             down["text"] = json!(t);
         }
+        // CDP key events do not trigger a real paste by themselves; the command makes Ctrl+V read the clipboard.
+        if mods & 2 != 0 && key.eq_ignore_ascii_case("v") {
+            down["commands"] = json!(["paste"]);
+        }
         self.b.send("Input.dispatchKeyEvent", down).await?;
         self.b
             .race_dialog(
@@ -508,8 +678,7 @@ impl Web {
     }
 
     async fn gate(&self, gate: &Gate, action: &str, regex_hit: bool, frame: Option<&[u8]>) -> Option<String> {
-        let scope = self.scope().await;
-        gate.check(action, &scope, &safety::place(&scope, ""), regex_hit, frame).await
+        self.gate_ctx(gate, action, regex_hit, frame).await
     }
 
     // --- actions ------------------------------------------------------------------------------------------------
@@ -545,7 +714,9 @@ impl Web {
         {
             return Ok(declined);
         }
-        let before = self.signature().await;
+        let before_sig = self.signature().await;
+        let before_frame = if gate.vision_on() { self.frame_with_pointer().await.ok() } else { None };
+        let aim_note = self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (x, y)).await;
         self.mouse_click(x, y, right, if double { 2 } else { 1 }, None).await?;
         let via = if s("overlay").is_empty() { String::new() } else { format!(" (through \"{}\" layered on top)", s("overlay")) };
         let kind = if double {
@@ -555,7 +726,18 @@ impl Web {
         } else {
             "Clicked"
         };
-        self.after(format!("{kind} \"{label}\"{via}."), before).await
+        let mut out = self.after(format!("{kind} \"{label}\"{via}."), before_sig).await?;
+        if let Some(before) = before_frame
+            && let Ok(after) = self.frame_with_pointer().await
+            && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
+        {
+            out += " Screen check: the screen does not visibly look as intended after this action; look again.";
+        }
+        if let Some(n) = aim_note {
+            out += " ";
+            out += &n;
+        }
+        Ok(out)
     }
 
     /// Glides the cursor to (x, y) while the risk check runs, so the check costs no extra time; then asks the user
@@ -574,7 +756,16 @@ impl Web {
     ) -> Result<Option<String>, String> {
         let scope = self.scope().await;
         let place = safety::place(&scope, "");
-        let check = async { gated && gate.needs_ask(action, &place, regex_hit, frame).await };
+        let ctx = safety::ActionContext {
+            action: action.to_string(),
+            editor: self.editor(),
+            sensitive: self.sensitive,
+            permanent: false,
+            external: is_external(action),
+            target_clear: self.editor(),
+        };
+        let automatic = gated && safety::classify(&ctx) == safety::RiskCategory::Automatic;
+        let check = async { gated && !automatic && gate.needs_ask(action, &place, regex_hit, frame).await };
         let glide = async {
             if let Some(b) = highlight {
                 self.overlay(&format!("highlight({{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}})", b.x, b.y, b.w, b.h)).await;
@@ -603,8 +794,21 @@ impl Web {
             return Ok(declined);
         }
         let before = self.signature().await;
+        let before_frame = if gate.vision_on() { self.frame_with_pointer().await.ok() } else { None };
+        let aim_note = self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (cx, cy)).await;
         self.mouse_click(cx, cy, right, if double { 2 } else { 1 }, None).await?;
-        self.after(format!("Clicked at {},{}.", cx.round(), cy.round()), before).await
+        let mut out = self.after(format!("Clicked at {},{}.", cx.round(), cy.round()), before).await?;
+        if let Some(before) = before_frame
+            && let Ok(after) = self.frame_with_pointer().await
+            && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
+        {
+            out += " Screen check: the screen does not visibly look as intended after this action; look again.";
+        }
+        if let Some(n) = aim_note {
+            out += " ";
+            out += &n;
+        }
+        Ok(out)
     }
 
     pub async fn hover(&mut self, r: Option<usize>, point: Option<(f64, f64)>) -> Result<String, String> {
@@ -832,23 +1036,51 @@ impl Web {
         self.after(format!("Attached {file}."), None).await
     }
 
-    pub async fn paste_image(&mut self, r: usize, file: Option<&str>) -> Result<String, String> {
-        let name = match file {
-            Some(f) => f.to_string(),
-            None => files::list_saved()?.into_iter().next().ok_or("No saved image to paste. Take a screenshot first.")?,
-        };
-        files::copy_file(&name)?;
-        self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus(); }", vec![]).await?;
-        let (x, y) = self.center(r).await?;
-        self.mouse_click(x, y, false, 1, None).await?;
+    async fn dispatch_paste(&self) -> Result<(), String> {
         let key = json!({ "key": "v", "code": "KeyV", "windowsVirtualKeyCode": 86, "modifiers": 2, "commands": ["paste"] });
         let mut down = key.clone();
         down["type"] = json!("rawKeyDown");
         let mut up = key;
         up["type"] = json!("keyUp");
         self.b.send("Input.dispatchKeyEvent", down).await?;
-        self.b.send("Input.dispatchKeyEvent", up).await?;
-        self.after(format!("Pasted {name}."), None).await
+        self.b.send("Input.dispatchKeyEvent", up).await.map(|_| ())
+    }
+
+    /// Pastes the clipboard text into `r` without replacing the clipboard (e.g. text copied from another page).
+    pub async fn paste_text(&mut self, r: usize) -> Result<String, String> {
+        let text = files::clipboard_text().ok_or("The clipboard has no text to paste. Click Copy on the text first, or type it with type.")?;
+        let mode = self
+            .call(
+                r,
+                "function () { ELEMENT let i = el; while (i && i.tagName !== 'INPUT') i = i.parentNode || i.host; return i && i.type === 'password' ? 'password' : 'ok'; }",
+                vec![],
+            )
+            .await?;
+        if mode.as_str() == Some("password") {
+            return Err("That is a password field. Ottoman never types or pastes into passwords; ask the user to type it themselves in the browser.".into());
+        }
+        let chars = text.chars().count();
+        self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus(); }", vec![]).await?;
+        let (x, y) = self.center(r).await?;
+        self.mouse_click(x, y, false, 1, None).await?;
+        self.dispatch_paste().await?;
+        self.after(format!("Pasted copied text ({chars} characters)."), None).await
+    }
+
+    /// Attaches a saved image from the Ottoman folder to `r`.
+    pub async fn paste_image(&mut self, r: usize, file: &str) -> Result<String, String> {
+        files::copy_file(file).map_err(|e| {
+            if e.contains("No file named") {
+                format!("{e} paste #N \"file\" attaches a saved image only; to paste copied text, use paste #{r} without a file.")
+            } else {
+                e
+            }
+        })?;
+        self.call(r, "function () { ELEMENT el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus(); }", vec![]).await?;
+        let (x, y) = self.center(r).await?;
+        self.mouse_click(x, y, false, 1, None).await?;
+        self.dispatch_paste().await?;
+        self.after(format!("Pasted image {file}."), None).await
     }
 
     pub async fn tabs(&self) -> Result<String, String> {
@@ -879,10 +1111,32 @@ impl Web {
         Ok(format!("Now working in tab {index}: {}.", tab.title))
     }
 
+    pub async fn open_url(&mut self, url: &str) -> Result<String, String> {
+        let url = normalize_url(url);
+        if let Some(tab) = self.find_own_tab(&url).await? {
+            self.b.adopt(&tab.target_id).await?;
+            self.pos = None;
+            return Ok(format!("Switched to the existing tab with {url}."));
+        }
+        self.navigate(&url).await
+    }
+
+    async fn find_own_tab(&self, url: &str) -> Result<Option<crate::cdp::Tab>, String> {
+        let key = url.trim_end_matches('/');
+        Ok(self.b.all_tabs().await?.into_iter().find(|t| t.own && t.url.trim_end_matches('/') == key))
+    }
+
     pub async fn new_tab(&mut self, url: &str) -> Result<String, String> {
-        self.b.new_tab(&normalize_url(url)).await?;
+        let url = normalize_url(url);
+        // Reuse an agent tab already showing this URL instead of piling up duplicates.
+        if let Some(tab) = self.find_own_tab(&url).await? {
+            self.b.adopt(&tab.target_id).await?;
+            self.pos = None;
+            return Ok(format!("Switched to the existing tab with {url}."));
+        }
+        self.b.new_tab(&url).await?;
         self.pos = None;
-        Ok(format!("Opened a new tab with {}.", normalize_url(url)))
+        Ok(format!("Opened a new tab with {url}."))
     }
 
     pub async fn close_tab(&mut self, gate: &Gate, index: usize) -> Result<String, String> {
@@ -943,5 +1197,15 @@ mod tests {
         assert_eq!(*p.last().unwrap(), (400.0, 0.0));
         assert!(p.windows(2).all(|w| w[1].0 >= w[0].0));
         assert_eq!(eased_path((0.0, 0.0), (1.0, 0.0)).len(), 8);
+    }
+
+    #[tokio::test]
+    async fn new_tab_reuses_a_tab_already_on_that_url() {
+        let (url, _push) = crate::cdp::mock::serve(crate::cdp::mock::one_tab(|_, _| None)).await;
+        std::mem::forget(_push);
+        let b = Browser::connect(&url, crate::cdp::Opener::Cdp, Some("x".into())).await.unwrap();
+        let mut w = Web::new(b, false);
+        let msg = w.new_tab("http://localhost/#ottoman-x").await.unwrap();
+        assert!(msg.contains("existing tab"), "{msg}");
     }
 }

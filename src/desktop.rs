@@ -880,6 +880,11 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
 }
 
+/// Title of a window handle, bounded to 512 UTF-16 units.
+pub fn window_title(h: isize) -> String {
+    title_of(hwnd_of(h))
+}
+
 /// Index of the best case-insensitive match for `query` in `names`: exact, then prefix, then substring.
 pub fn best_match<S: AsRef<str>>(names: &[S], query: &str) -> Option<usize> {
     let q = query.trim().to_lowercase();

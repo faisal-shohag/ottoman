@@ -22,6 +22,7 @@ use ottoman::{
     planner::{Gemini, PlanGate, Planner},
     safety::{Abort, Approvals, Gate, Takeover},
     settings,
+    task::TaskManager,
     tray::{self, Tray},
 };
 use windows::{
@@ -81,6 +82,8 @@ fn main() {
     let key = config::api_key();
     let memory = Arc::new(ottoman::memory::Memory::open());
     let history = Arc::new(ottoman::history::History::open());
+    let ambient = ottoman::ambient::Ambient::new();
+    ottoman::ambient::start(cfg.clone(), ambient.clone());
     let session = key.as_ref().ok().map(|key| {
         let c = cfg.lock().unwrap().clone();
         let decider = Decider::new(key.clone(), c.decision_model.clone());
@@ -90,7 +93,12 @@ fn main() {
         if c.decider.risk {
             *gate.decider.lock().unwrap() = Some(decider.clone());
         }
-        let hands = Arc::new(tokio::sync::Mutex::new(Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone())));
+        if c.decider.check {
+            *gate.vision.lock().unwrap() = Some(decider.clone());
+        }
+        let workspace = Arc::new(Mutex::new(ottoman::workspace::WorkspaceContext::new()));
+        let tasks = Arc::new(Mutex::new(TaskManager::new(Some(memory.clone()), Some(history.clone()))));
+        let hands = Arc::new(tokio::sync::Mutex::new(Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone()).with_workspace(workspace.clone())));
         let (k, cfg2, ui2) = (key.clone(), cfg.clone(), ui.clone());
         let mem = memory.clone();
         let hist = history.clone();
@@ -124,6 +132,9 @@ fn main() {
             ui: ui.clone(),
             memory: memory.clone(),
             history: history.clone(),
+            ambient: ambient.clone(),
+            workspace: workspace.clone(),
+            tasks,
             url: None,
         })
     });
@@ -278,7 +289,6 @@ fn main() {
                         l.approval = true;
                         l.caption(&s);
                     });
-                    tray::approval_toast(&s, approvals.clone());
                 }
                 UiEvent::Approval(None) => {
                     tray.approval(false);

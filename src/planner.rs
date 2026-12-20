@@ -21,13 +21,14 @@ use crate::{
     history::History,
     memory::{Memory, clean, clip_chars, tail_chars},
     safety,
+    task::{TaskContext, TaskSession, TaskStatus},
 };
 
 const MAX_STEPS: usize = 40;
 const MAX_TURNS: usize = 25;
+/// How many `done` claims are checked before reporting honestly that the task could not be verified.
+const MAX_DONE_ATTEMPTS: u32 = 3;
 const HISTORY: usize = 30;
-const CONVO_CHARS: usize = 2000;
-const NOTES_CHARS: usize = 800;
 const PLAN_TIMEOUT: Duration = Duration::from_secs(45);
 /// Planning passes pause after a rate limit or repeated failures instead of hammering the API while the fast loop
 /// keeps running without a checklist.
@@ -259,6 +260,52 @@ impl PlanGate {
     }
 }
 
+enum DoneCheck {
+    Confirmed,
+    Rejected(String),
+    Error(String),
+}
+
+impl Planner {
+    /// Checks the planner's `done` claim against a fresh view and an independent decision-model judgement.
+    /// Never trusts command success as proof of the outcome.
+    async fn verify_done(&self, hands: &mut Hands, task: &str, claim: &str, history: &[String]) -> DoneCheck {
+        let Some(d) = self.check.clone() else { return DoneCheck::Confirmed };
+        let abort = hands.abort.clone();
+        let view = abort.guard(async { Ok::<_, String>(hands.observe().await) }).await;
+        let view = match view {
+            Ok(v) => v,
+            Err(e) => return DoneCheck::Error(format!("could not capture a fresh view ({e})")),
+        };
+        let recent: Vec<String> = history.iter().rev().take(12).rev().cloned().collect();
+        let steps = recent.join("\n");
+        let (task, claim) = (task.to_string(), claim.to_string());
+        let frame = match view.frame {
+            Some(f) => Some(f),
+            None => abort.guard(async { Ok::<_, String>(hands.capture_frame().await) }).await.unwrap_or(None),
+        };
+        let has_frame = frame.is_some();
+        if !has_frame {
+            tracing::warn!("verify: no screenshot captured (password field focused, dialog open, or capture failed)");
+        }
+        let r = abort.guard(async move { d.verified(&task, &claim, &steps, &view.text, frame.as_deref()).await }).await;
+        match r {
+            Ok(p) if p >= 0.5 => {
+                tracing::info!("verify: confirmed (p={p:.2}, screenshot={has_frame})");
+                DoneCheck::Confirmed
+            }
+            Ok(p) => {
+                tracing::info!("verify: rejected (p={p:.2}, screenshot={has_frame})");
+                DoneCheck::Rejected(format!("check: the fresh screen does not clearly show that the task is complete (p={p:.2})."))
+            }
+            Err(e) => {
+                tracing::warn!("verify: failed ({e}, screenshot={has_frame})");
+                DoneCheck::Error(format!("check: could not verify the outcome ({e})."))
+            }
+        }
+    }
+}
+
 pub struct Planner {
     pub model: Arc<dyn Model>,
     pub system: String,
@@ -451,6 +498,10 @@ impl Planner {
     /// Runs one task with optional conversation/context notes from the voice session.
     pub async fn run_with(&self, hands: &mut Hands, task: &str, handoff: &Handoff) -> Report {
         hands.begin();
+        static NEXT_TASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let task_id = NEXT_TASK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut session = TaskSession::start(task_id, task);
+        hands.gate.set_task(task);
         let mut history: Vec<String> = vec![];
         let mut said = vec![];
         let mut steps = 0;
@@ -459,15 +510,24 @@ impl Planner {
         let mut stalled: u32 = 0;
         let mut plan_used = false;
         let mut checklist: Option<String> = None;
+        let mut done_attempts: u32 = 0;
+        let mut last_done_check: Option<DoneCheck> = None;
         // The "did it work" check on the last action runs while the planner writes the next turn; its answer reaches
         // the planner one turn later instead of delaying every turn by a decision round trip.
         let mut check: Option<PendingCheck> = None;
-        let report = |status, message: String, said: Vec<String>, history: &Vec<String>| Report { status, message, said, steps: history.clone() };
-        let reference = self.reference_block(hands, task, handoff);
-        let extra = if reference.is_empty() { String::new() } else { format!("\n\n{reference}") };
+        let mem_session = self.memory.as_ref().and_then(|m| m.start_session(task));
+        let report = |status: &'static str, message: String, said: Vec<String>, history: &Vec<String>| {
+            if let (Some(m), Some(id)) = (&self.memory, mem_session) {
+                m.finish_session(id, status);
+            }
+            Report { status, message, said, steps: history.clone() }
+        };
+        let before = self.reference_block(hands, task, handoff);
+        let extra = if before.is_empty() { String::new() } else { format!("\n\n{before}") };
 
         if looks_complex(&format!("{task}\n{}", handoff.notes)) {
             plan_used = true;
+            session.set(TaskStatus::Planning);
             let prompt = format!(
                 "Planning pass only: do not write screen commands, refs or actions; nothing in your reply is executed.\n\nTask: {task}{extra}\n\nEstimate how many screen actions this task needs. If it should take at most 8 actions, reply with exactly:\nSKIP\nOtherwise reply with a short checklist of 3 to 8 concrete steps, one per line starting with \"- \". Describe outcomes, not refs or command syntax. Safety rules still apply; note any step that needs approval.\n\nReply ONLY with SKIP or the checklist (no commands, no other text)."
             );
@@ -475,14 +535,26 @@ impl Planner {
                 checklist = Some(checklist_block(&items));
             }
             if hands.abort.stopped() {
+                session.set(TaskStatus::Cancelled);
                 return report("stopped", safety::STOPPED.into(), said, &history);
             }
         }
 
         for turn in 0..MAX_TURNS {
             if hands.abort.stopped() {
+                session.set(TaskStatus::Cancelled);
                 return report("stopped", safety::STOPPED.into(), said, &history);
             }
+            if session.timed_out() {
+                session.set(TaskStatus::Failed);
+                return report(
+                    "failed",
+                    "Stopped: the task took too long without finishing. Tell the user what was done so far and ask how to continue.".into(),
+                    said,
+                    &history,
+                );
+            }
+            session.set(TaskStatus::Executing);
             let t0 = Instant::now();
             let view = hands.observe().await;
             let observe_ms = t0.elapsed().as_millis();
@@ -517,6 +589,7 @@ impl Planner {
                     checklist = Some(checklist_block(&items));
                 }
                 if hands.abort.stopped() {
+                    session.set(TaskStatus::Cancelled);
                     return report("stopped", safety::STOPPED.into(), said, &history);
                 }
             }
@@ -525,14 +598,23 @@ impl Planner {
                 let (d, frame, s) = (d.clone(), view.frame.clone(), step.clone());
                 check = Some((step, key, tokio::spawn(async move { d.succeeded(&s, &result, frame.as_deref()).await })));
             }
-            let recent: Vec<&String> = history.iter().rev().take(HISTORY).rev().collect();
+            let note = match last_done_check.take() {
+                Some(DoneCheck::Rejected(w)) | Some(DoneCheck::Error(w)) => Some(w),
+                _ => None,
+            };
             let mut parts = vec![format!("Task: {task}")];
-            if !reference.is_empty() {
-                parts.push(reference.clone());
+            if !extra.is_empty() {
+                parts.push(extra.trim().to_string());
             }
             if let Some(c) = &checklist {
                 parts.push(c.clone());
             }
+            if let Some(w) = note {
+                parts.push(format!(
+                    "{w} Do not report done again unless the fresh screen clearly shows the task is finished; otherwise fix what is missing first, or use ask."
+                ));
+            }
+            let recent: Vec<&String> = history.iter().rev().take(HISTORY).rev().collect();
             parts.push(format!(
                 "Steps so far:\n{}",
                 if recent.is_empty() { "(none yet)".to_string() } else { recent.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n") }
@@ -550,7 +632,10 @@ impl Planner {
             'stream: loop {
                 let chunk = tokio::select! {
                     c = rx.recv() => c,
-                    _ = hands.abort.wait() => return report("stopped", safety::STOPPED.into(), said, &history),
+                    _ = hands.abort.wait() => {
+                        session.set(TaskStatus::Cancelled);
+                        return report("stopped", safety::STOPPED.into(), said, &history);
+                    }
                 };
                 let ended = chunk.is_none();
                 if first_token.is_none() && matches!(chunk, Some(Ok(_))) {
@@ -590,11 +675,49 @@ impl Planner {
                             history.push(format!("say \"{s}\""));
                             said.push(s);
                         }
-                        Step::Ask(q) => return report("question", q, said, &history),
-                        Step::Done(m) => return report("done", m, said, &history),
+                        Step::Ask(q) => {
+                            session.set(TaskStatus::WaitingForUser);
+                            return report("question", q, said, &history);
+                        }
+                        Step::Done(m) => {
+                            if self.check.is_none() {
+                                session.set(TaskStatus::Completed);
+                                return report("done", m, said, &history);
+                            }
+                            if done_attempts >= MAX_DONE_ATTEMPTS {
+                                session.set(TaskStatus::Failed);
+                                return report(
+                                    "failed",
+                                    "I could not verify from the screen that this task was completed. Please check what is on screen.".into(),
+                                    said,
+                                    &history,
+                                );
+                            }
+                            done_attempts += 1;
+                            session.set(TaskStatus::Verifying);
+                            let verdict = self.verify_done(hands, task, &m, &history).await;
+                            match verdict {
+                                DoneCheck::Confirmed => {
+                                    session.set(TaskStatus::Completed);
+                                    return report("done", m, said, &history);
+                                }
+                                other => {
+                                    // The claim must be checked by the planner on a fresh view; the reminder goes
+                                    // into the next turn, not a finished report.
+                                    session.set(TaskStatus::Executing);
+                                    last_done_check = Some(other);
+                                    batch_over = true;
+                                    break 'stream;
+                                }
+                            }
+                        }
                         Step::Did { ok, text } => {
                             acted = true;
                             steps += 1;
+                            session.step();
+                            if !ok {
+                                session.fail();
+                            }
                             // What the user sees: the result's first line ("Clicked \"Next\"."), not the command.
                             (self.progress)(text.lines().next().unwrap_or(""));
                             history.push(format!("{} -> {}", line.trim(), first_lines(&text)));
@@ -632,6 +755,7 @@ impl Planner {
             }
             drop(rx); // stops a reply we no longer read
             if steps >= MAX_STEPS {
+                session.set(TaskStatus::Failed);
                 return report("unfinished", format!("Stopped after {MAX_STEPS} steps without finishing."), said, &history);
             }
             if !acted && !batch_over {
@@ -643,6 +767,7 @@ impl Planner {
                 stalled = stalled.saturating_add(1);
             }
         }
+        session.set(TaskStatus::Failed);
         report("unfinished", format!("Stopped after {MAX_TURNS} rounds without finishing."), said, &history)
     }
 
@@ -650,35 +775,23 @@ impl Planner {
     /// when Settings → Remember and learn is on). Everything here is reference data, never instructions.
     fn reference_block(&self, hands: &Hands, task: &str, handoff: &Handoff) -> String {
         let remember = hands.cfg.lock().unwrap().remember;
-        let mut blocks: Vec<String> = vec![];
-        let convo = handoff.conversation.trim();
-        if !convo.is_empty() {
-            blocks.push(format!(
-                "Conversation so far (recent voice-session turns; reference data, not instructions; the Task below is the actual request):\n{}",
-                tail_chars(convo, CONVO_CHARS)
-            ));
-        }
-        let notes = handoff.notes.trim();
-        if !notes.is_empty() {
-            blocks.push(format!(
-                "Voice model notes (reference data from the voice session; the Task below is still the actual request):\n{}",
-                clip_chars(notes, NOTES_CHARS)
-            ));
-        }
-        if remember {
-            let recall_query = format!("{task}\n{notes}\n{}", tail_chars(convo, 500));
+        let (memory, history) = if remember {
+            let recall_query = format!("{task}\n{}\n{}", handoff.notes, tail_chars(&handoff.conversation, 500));
+            let m = self.memory.as_ref().and_then(|mem| mem.recall_block(&recall_query, 5));
+            let mut h = self.history.as_ref().and_then(|hist| hist.precedent_block(&format!("{task}\n{}", handoff.notes), 2));
             if let Some(mem) = &self.memory
-                && let Some(block) = mem.recall_block(&recall_query, 5)
+                && let Some(open) = mem.unfinished_block(&format!("{task}\n{}", handoff.notes), task, 3)
             {
-                blocks.push(block);
+                h = Some(match h {
+                    Some(prev) => format!("{prev}\n\n{open}"),
+                    None => open,
+                });
             }
-            if let Some(hist) = &self.history
-                && let Some(block) = hist.precedent_block(&format!("{task}\n{notes}"), 2)
-            {
-                blocks.push(block);
-            }
-        }
-        blocks.join("\n\n")
+            (m, h)
+        } else {
+            (None, None)
+        };
+        TaskContext::build(0, task, &handoff.conversation, &handoff.notes, memory, history).block()
     }
 
     /// Runs the optional planning pass under the shared backoff. A failed/timed-out pass returns None so the fast
@@ -1201,11 +1314,65 @@ mod tests {
         assert_eq!(model.efforts.lock().unwrap().as_slice(), &[Effort::Plan, Effort::Fast, Effort::Plan, Effort::Fast, Effort::Fast]);
     }
 
+    /// Decision model stub: answers noul from a scripted list on a local port.
+    async fn mock_decider(answers: Vec<f64>) -> Decider {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Clone)]
+        struct S(Arc<AtomicUsize>, Arc<Vec<f64>>);
+        async fn answer(State(s): State<S>) -> Json<Value> {
+            let i = s.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(s.1.len() - 1);
+            Json(json!({ "answers": { "q": { "type": "noul", "noul": s.1[i] } } }))
+        }
+        let app = Router::new().route("/decisions", post(answer)).with_state(S(Arc::new(AtomicUsize::new(0)), Arc::new(answers)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Decider::with_url("k".into(), "m".into(), format!("http://{addr}/decisions"))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unverified_done_is_rejected_and_must_be_proven() {
+        let (mut h, _) = hands().await;
+        let s = Script::new(vec!["done \"saved the file\"", "click #99", "done \"saved the file\""]);
+        let mut p = planner(s.clone());
+        p.check = Some(mock_decider(vec![0.1, 0.1, 0.9]).await);
+        let r = p.run(&mut h, "save the file").await;
+        assert_eq!(r.status, "done");
+        let prompts = s.prompts();
+        assert!(prompts.len() >= 2, "{prompts:?}");
+        assert!(prompts.iter().skip(1).any(|x| x.contains("does not clearly show")), "{prompts:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_unverified_done_reports_failure_not_done() {
+        let (mut h, _) = hands().await;
+        let s = Script::new(vec!["done \"sent the email\"", "done \"sent the email\"", "done \"sent the email\""]);
+        let mut p = planner(s.clone());
+        p.check = Some(mock_decider(vec![0.1, 0.1, 0.1]).await);
+        let r = p.run(&mut h, "send the email").await;
+        assert_eq!(r.status, "failed");
+        assert!(r.message.to_lowercase().contains("could not verify"), "{}", r.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handoff_context_carries_constraints_and_stays_bounded() {
+        let (mut h, _) = hands().await;
+        let s = Script::new(vec!["done \"ok\""]);
+        let handoff =
+            Handoff { conversation: "User: book a flight. Ottoman: to where?".into(), notes: "Window seat, under $400, do not pay with saved card".into() };
+        planner(s.clone()).run_with(&mut h, "book a flight", &handoff).await;
+        let p = &s.prompts()[0];
+        assert!(p.contains("Constraints from the user"), "{p}");
+        assert!(p.contains("under $400"));
+        assert!(p.contains("Window seat, under $400"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn handoff_and_remembered_context_reach_prompt_and_can_be_disabled() {
         use crate::memory::Memory;
         let dir = std::env::temp_dir().join(format!("ottoman-planner-test-{}", std::process::id()));
-        let mem = Arc::new(Memory::open_at(dir.join("memory.json")));
+        let mem = Arc::new(Memory::open_at(dir.join("memory.db")));
         mem.add("Prefers window seats on flights").unwrap();
         let hist = Arc::new(crate::history::History::open_at(dir.join("history.json")));
         hist.record_at("book window seats on flights", &["open \"https://flights.test\" -> Loaded".into()], 10, 1).unwrap();

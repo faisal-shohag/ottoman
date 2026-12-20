@@ -26,6 +26,7 @@ global-hotkey = "0.8.0"
 image = { version = "0.25.8", default-features = false, features = ["png", "jpeg"] }
 regex = "1.12.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "stream"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 tauri-winrt-notification = "0.7.2"

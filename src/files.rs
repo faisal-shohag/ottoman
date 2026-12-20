@@ -73,6 +73,12 @@ pub fn copy_file(file: &str) -> Result<(), String> {
     copy_image(&img)
 }
 
+/// Text currently on the clipboard, if it holds text (not only an image).
+pub fn clipboard_text() -> Option<String> {
+    let mut c = arboard::Clipboard::new().ok()?;
+    c.get_text().ok().filter(|t| !t.is_empty())
+}
+
 /// Files in the Ottoman folder, newest first.
 pub fn list_saved() -> Result<Vec<String>, String> {
     let mut files: Vec<_> = std::fs::read_dir(ottoman_dir()?)

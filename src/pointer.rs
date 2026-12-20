@@ -3,8 +3,8 @@
 //! moved by it.
 //!
 //! It is a small layered window on its own thread: click-through (WS_EX_TRANSPARENT, so `WindowFromPoint` sees the
-//! app under it), never activated and excluded from screen captures. It is always on screen while enabled, resting
-//! where it last acted (bottom right of the main screen at first). Points are in the same
+//! app under it), never activated and visible in screen captures (aim checks look for it). It is always on screen
+//! while enabled, resting where it last acted (bottom right of the main screen at first). Points are in the same
 //! screen coordinates as `SetCursorPos` (the thread keeps the process's DPI awareness).
 
 use std::{
@@ -26,8 +26,8 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-            SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
-            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::w,
@@ -179,7 +179,7 @@ fn run() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // Stays visible in screenshots: Ottoman checks aim and results from screen captures.
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
         ReleaseDC(None, screen);

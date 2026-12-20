@@ -54,6 +54,9 @@ pub struct Config {
     /// Save facts the user asks Ottoman to remember, and learn from past successful tasks (history, precedent,
     /// routines). Off writes neither store and injects neither hint.
     pub remember: bool,
+    /// Opt-in ambient awareness: track the foreground app and window title (no screenshots or audio) so Ottoman can
+    /// answer "continue what I was doing". Off by default.
+    pub ambient: bool,
 }
 
 impl Default for Config {
@@ -75,6 +78,7 @@ impl Default for Config {
             pointer: true,
             background_input: true,
             remember: true,
+            ambient: false,
         }
     }
 }
@@ -147,6 +151,7 @@ mod tests {
         assert_eq!(c.model, Config::default().model);
         assert!(!c.decider.risk && c.decider.approval);
         assert!(c.remember);
+        assert!(!c.ambient);
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }
