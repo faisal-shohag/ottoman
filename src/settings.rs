@@ -30,12 +30,13 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
-                AdjustWindowRectEx, AppendMenuW, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-                DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW, HMENU,
-                IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LoadCursorW, LoadIconW, MF_CHECKED, MF_STRING, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-                TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN,
-                WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+                AdjustWindowRectEx, AppendMenuW, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
+                DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos, GetSystemMetrics,
+                GetWindowRect, GetWindowTextW, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IsDialogMessageW, IsWindow, LR_DEFAULTCOLOR,
+                LoadCursorW, MF_CHECKED, MF_STRING, MSG, RegisterClassW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+                SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE,
+                WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
+                WM_SETFONT, WM_SETICON, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
             },
         },
     },
@@ -189,6 +190,8 @@ const DESC_PX: f32 = 12.5;
 const NAV_ICONS: [char; 6] = ['\u{E713}', '\u{E720}', '\u{E99A}', '\u{E962}', '\u{EA18}', '\u{E945}'];
 const SHORTCUTS: [(&str, &str); 3] =
     [("Ctrl+Shift+Space", "Start or stop talking"), ("Ctrl+Shift+T", "Type instead of talk (same conversation)"), ("Esc+Esc", "Stop everything, right now")];
+/// The app icon file (PNG entries at 16–256 px), for the window icon and the sidebar logo.
+const ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const NO_MACROS: &str =
     "When you ask for the same reversible thing three times, Ottoman suggests it here \u{2014} nothing runs instantly until you turn it on.";
 
@@ -588,6 +591,8 @@ struct State {
     key_changed: bool,
     fetch_rx: Option<std::sync::mpsc::Receiver<Result<Catalog, String>>>,
     well_brush: HBRUSH,
+    /// The window's small and big icons, destroyed with it.
+    icons: [Option<HICON>; 2],
     layout: Layout,
     logo: Option<d2d::Image>,
 }
@@ -694,8 +699,6 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            // The app icon (resource 1) in the title bar and taskbar; examples have none.
-            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as _)).unwrap_or_default(),
             lpszClassName: w!("OttomanSettings"),
             ..Default::default()
         };
@@ -843,7 +846,16 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
         ctls.push(Ctl { hwnd: button("Cancel", W - PAD - 112.0 - 10.0 - 104.0, foot_y, 104.0, ID_CANCEL), page: None, key: None });
         ctls.push(Ctl { hwnd: button("Save", W - PAD - 112.0, foot_y, 112.0, ID_SAVE), page: None, key: None });
 
-        let logo = ico_png(include_bytes!("../assets/icon.ico"), sc(LOGO) as u32).and_then(d2d::Image::from_png);
+        let logo = ico_png(ICO, sc(LOGO) as u32).and_then(d2d::Image::from_png);
+        // The Ottoman icon in the title bar (small) and taskbar/Alt+Tab (big), built from the embedded icon file at
+        // this DPI, so it shows even where the exe's icon resource is missing (examples) or the wrong size.
+        let icons = [(ICON_SMALL, GetSystemMetrics(SM_CXSMICON)), (ICON_BIG, GetSystemMetrics(SM_CXICON))].map(|(kind, size)| {
+            let icon = ico_png(ICO, size as u32).and_then(|png| CreateIconFromResourceEx(png, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).ok());
+            if let Some(icon) = icon {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+            icon
+        });
         let st = State {
             hwnd,
             cfg,
@@ -862,6 +874,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             key_changed: false,
             fetch_rx: None,
             well_brush: CreateSolidBrush(cref(WELL)),
+            icons,
             layout: lay,
             logo,
         };
@@ -1434,6 +1447,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     unsafe {
                         let _ = DeleteObject(st.font.into());
                         let _ = DeleteObject(st.well_brush.into());
+                        for icon in st.icons.into_iter().flatten() {
+                            let _ = DestroyIcon(icon);
+                        }
                     }
                 }
             });
@@ -1508,8 +1524,7 @@ mod tests {
 
     #[test]
     fn picks_the_logo_size_nearest_the_need() {
-        let ico = include_bytes!("../assets/icon.ico");
-        let size = |want| d2d::Image::from_png(ico_png(ico, want).unwrap()).map(|i| i.w);
+        let size = |want| d2d::Image::from_png(ico_png(ICO, want).unwrap()).map(|i| i.w);
         assert_eq!(size(36), Some(48));
         assert_eq!(size(48), Some(48));
         assert_eq!(size(1000), Some(256), "largest when none is big enough");
