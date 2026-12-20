@@ -2,8 +2,8 @@
 //! overlay). A [`Surface`] is a 32-bit premultiplied DIB in a memory DC with a Direct2D DC render target bound
 //! to it; drawing happens in screen pixels (96 DPI target, callers scale by [`scale`]) and the DIB is pushed to
 //! the window with `UpdateLayeredWindow`, so per-pixel alpha, click-through and capture flags stay plain Win32.
-//! Text is DirectWrite (Segoe UI Variable, Windows' own UI face), antialiased in grayscale so it composites
-//! cleanly over whatever is under the window.
+//! Text is DirectWrite in Inter (the embedded font, loaded into a private DirectWrite collection; Segoe UI
+//! Variable if that fails), antialiased in grayscale so it composites cleanly over whatever is under the window.
 
 use windows::{
     Win32::{
@@ -18,7 +18,8 @@ use windows::{
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
-                DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
+                DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+                IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
@@ -31,7 +32,7 @@ use windows::{
             WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
         },
     },
-    core::w,
+    core::{Interface, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -53,10 +54,31 @@ fn v(p: (f32, f32)) -> Vector2 {
     Vector2::new(p.0, p.1)
 }
 
+/// The embedded Inter files as a private DirectWrite font collection (Windows 10 1703+).
+fn inter(dw: &IDWriteFactory) -> windows::core::Result<IDWriteFontCollection> {
+    // SAFETY: DirectWrite calls on our own objects; the font bytes are 'static, so no owner object is needed.
+    unsafe {
+        let f5: IDWriteFactory5 = dw.cast()?;
+        let loader = f5.CreateInMemoryFontFileLoader()?;
+        f5.RegisterFontFileLoader(&loader)?;
+        let builder = f5.CreateFontSetBuilder()?;
+        for data in crate::fonts::FILES {
+            let file = loader.CreateInMemoryFontFileReference(&f5, data.as_ptr().cast(), data.len() as u32, None)?;
+            builder.AddFontFile(&file)?;
+        }
+        f5.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?.cast()
+    }
+}
+
 thread_local! {
-    static DWRITE: Option<IDWriteFactory> = {
+    /// The DirectWrite factory and, when it loaded, the Inter collection.
+    static DWRITE: Option<(IDWriteFactory, Option<IDWriteFontCollection>)> = {
         // SAFETY: plain factory creation.
-        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| tracing::warn!("DirectWrite is unavailable: {e}")).ok()
+        let dw = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| tracing::warn!("DirectWrite is unavailable: {e}")).ok();
+        dw.map(|dw| {
+            let fonts = inter(&dw).map_err(|e| tracing::warn!("Inter is unavailable to DirectWrite, using Segoe UI Variable: {e}")).ok();
+            (dw, fonts)
+        })
     };
 }
 
@@ -68,15 +90,15 @@ pub struct Text {
     len: u32,
 }
 
-/// Lays `text` out in Segoe UI Variable at `px` pixels and `weight`, wrapping at `max_w`. None if DirectWrite fails.
+/// Lays `text` out in Inter (or Segoe UI Variable) at `px` pixels and `weight`, wrapping at `max_w`. None if DirectWrite fails.
 pub fn text(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
     DWRITE.with(|dw| {
-        let dw = dw.as_ref()?;
+        let (dw, fonts) = dw.as_ref()?;
+        let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: DirectWrite calls on our own factory and layout.
         unsafe {
-            let format =
-                dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us")).ok()?;
+            let format = dw.CreateTextFormat(family, fonts.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us")).ok()?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
             let layout = dw.CreateTextLayout(&wide, &format, max_w.max(1.0), 10_000.0).ok()?;
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -301,6 +323,18 @@ mod tests {
         assert_eq!(at(2, 2)[3], 0, "clear corner");
         assert!(px.chunks(4).skip(40).any(|p| p[3] > 200 && p[0] > 200), "white text drawn");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+    }
+
+    #[test]
+    fn uses_the_embedded_inter() {
+        DWRITE.with(|dw| {
+            let (_, fonts) = dw.as_ref().unwrap();
+            let fonts = fonts.as_ref().expect("Inter loads into DirectWrite");
+            let (mut index, mut found) = (0u32, windows::core::BOOL::default());
+            // SAFETY: lookup on our own collection.
+            unsafe { fonts.FindFamilyName(w!("Inter"), &mut index, &mut found) }.unwrap();
+            assert!(found.as_bool(), "Inter family present");
+        });
     }
 
     #[test]

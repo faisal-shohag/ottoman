@@ -1,7 +1,7 @@
 //! Ottoman's own pointer: ONE solid dark dot with a white rim, everywhere — desktop apps and over Chrome alike
 //! (no second in-page cursor, and a dot never looks like the user's own arrow). It glides along a curved,
 //! hand-like path to each control Ottoman acts on and ripples when it clicks; the dot's centre is where the
-//! action lands. The user's own mouse is not moved by it. Drawn with Direct2D (`d2d.rs`).
+//! action lands. Over a dark background it flips to a white dot with a dark rim, so it never vanishes. The user's own mouse is not moved by it. Drawn with Direct2D (`d2d.rs`).
 //!
 //! It is a small layered window on its own thread: click-through (WS_EX_TRANSPARENT, so `WindowFromPoint` sees
 //! the app under it), never activated and visible in screen captures (aim checks look for it). It fades away
@@ -21,6 +21,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
@@ -54,6 +55,35 @@ const FADE: Duration = Duration::from_millis(800);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SPEED: AtomicU8 = AtomicU8::new(1); // index into Speed::ALL; Balanced until config loads
 static SEED: AtomicU64 = AtomicU64::new(1);
+/// Whether the screen around the dot is dark (the dot then draws white with a dark rim).
+static DARK_BG: AtomicBool = AtomicBool::new(false);
+/// Sample the background every this many frames (~150 ms): screen reads are not free.
+const SAMPLE_EVERY: u32 = 10;
+
+/// Dark-background decision with hysteresis, so a mid-grey page does not make the dot flicker.
+fn pick_dark(was_dark: bool, luminance: f32) -> bool {
+    if was_dark { luminance < 0.45 } else { luminance < 0.3 }
+}
+
+/// Mean relative luminance of four screen points around (x, y), `r` pixels out (outside the dot and its shadow).
+fn background(x: f32, y: f32, r: f32) -> Option<f32> {
+    // SAFETY: reading pixels through the screen DC, released before returning.
+    unsafe {
+        let dc = GetDC(None);
+        let mut sum = 0.0;
+        let mut n = 0;
+        for (dx, dy) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
+            let c = GetPixel(dc, (x + dx).round() as i32, (y + dy).round() as i32).0;
+            if c != u32::MAX {
+                // COLORREF is 0x00BBGGRR.
+                sum += crate::theme::luminance(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF));
+                n += 1;
+            }
+        }
+        ReleaseDC(None, dc);
+        (n > 0).then(|| sum / n as f32)
+    }
+}
 
 /// The current speed preset (Settings / panel quick switch). Read by the browser and input paths too, so one
 /// setting paces every hand Ottoman has.
@@ -276,6 +306,7 @@ fn run() -> Result<(), String> {
 }
 
 thread_local! {
+    static FRAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CANVAS: std::cell::RefCell<Option<(HWND, Surface)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -302,7 +333,18 @@ fn tick() {
             return;
         };
         let (size, tip) = dims();
-        surface.draw((0, 0, size, size), |c| paint(c, (tip, tip), crate::d2d::scale(), ripple, alpha));
+        let k = crate::d2d::scale();
+        let frame = FRAMES.with(|f| {
+            f.set(f.get().wrapping_add(1));
+            f.get()
+        });
+        if (reveal || frame.is_multiple_of(SAMPLE_EVERY))
+            && let Some(lum) = background(pos.0, pos.1, 30.0 * k)
+        {
+            DARK_BG.store(pick_dark(DARK_BG.load(Ordering::Relaxed), lum), Ordering::Relaxed);
+        }
+        let dark = DARK_BG.load(Ordering::Relaxed);
+        surface.draw((0, 0, size, size), |c| paint(c, (tip, tip), k, ripple, alpha, dark));
         surface.present(*hwnd, ((pos.0 - tip).round() as i32, (pos.1 - tip).round() as i32));
         if reveal {
             // SAFETY: our own window.
@@ -312,8 +354,10 @@ fn tick() {
 }
 
 /// One frame: a soft shadow, a white rim, the dark dot and, after a click, a ripple ring (white under dark so it
-/// reads on light and dark pages alike). `k` is the display scale.
-fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32) {
+/// reads on light and dark pages alike). `k` is the display scale; `dark` (a dark background) swaps the dot to
+/// white with a dark rim.
+fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32, dark: bool) {
+    let (rim, body) = if dark { (crate::theme::DOT, 0xFFFFFF) } else { (0xFFFFFF, crate::theme::DOT) };
     if let Some(age) = ripple {
         let r = (9.0 + 18.0 * (1.0 - (1.0 - age).powi(2))) * k;
         let fade = (1.0 - age) * alpha;
@@ -323,18 +367,33 @@ fn paint(c: &Canvas, at: (f32, f32), k: f32, ripple: Option<f32>, alpha: f32) {
     for i in 0..4 {
         c.fill_circle((at.0, at.1 + 1.5 * k), (10.0 + i as f32 * 1.2) * k, 0x000000, 0.07 * alpha);
     }
-    c.fill_circle(at, 9.5 * k, 0xFFFFFF, alpha);
-    c.fill_circle(at, 7.5 * k, crate::theme::DOT, alpha);
+    c.fill_circle(at, 9.5 * k, rim, alpha);
+    c.fill_circle(at, 7.5 * k, body, alpha);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rendered(ripple: Option<f32>) -> Surface {
+    fn rendered_on(ripple: Option<f32>, dark: bool) -> Surface {
         let s = Surface::new(SIZE_PX, SIZE_PX).unwrap();
-        s.draw((0, 0, SIZE_PX, SIZE_PX), |c| paint(c, (TIP, TIP), 1.0, ripple, 1.0));
+        s.draw((0, 0, SIZE_PX, SIZE_PX), |c| paint(c, (TIP, TIP), 1.0, ripple, 1.0, dark));
         s
+    }
+
+    fn rendered(ripple: Option<f32>) -> Surface {
+        rendered_on(ripple, false)
+    }
+
+    #[test]
+    fn flips_to_a_white_dot_on_dark_backgrounds_with_hysteresis() {
+        let s = rendered_on(None, true);
+        let i = ((TIP as usize) * SIZE_PX as usize + TIP as usize) * 4;
+        assert!(s.pixels()[i..i + 4].iter().all(|c| *c > 240), "white centre on dark");
+        let j = ((TIP as usize) * SIZE_PX as usize + (TIP + 8.6) as usize) * 4;
+        assert!(s.pixels()[j..j + 3].iter().all(|c| *c < 40), "dark rim on dark");
+        assert!(pick_dark(false, 0.1) && !pick_dark(false, 0.35), "light until clearly dark");
+        assert!(pick_dark(true, 0.4) && !pick_dark(true, 0.5), "stays dark through mid-grey");
     }
 
     #[test]
