@@ -59,6 +59,10 @@ pub struct WorkspaceContext {
     pub last_observed: Option<Instant>,
     /// Increments on every fresh observation and after meaningful actions; refs from an older id are stale.
     pub observation_id: u64,
+    /// Id of the last actual recorded view. Actions bump `observation_id`, but refs from `view_id`
+    /// still describe the current view until a new view is recorded, so a batched observe -> press ->
+    /// type sequence is not stale merely because the press invalidated the counter.
+    pub view_id: u64,
     /// Bounded latest observation text and the last meaningful change description.
     pub last_view: String,
     /// Full latest observation text (bounded at 64k), published here so snapshot reads
@@ -79,6 +83,9 @@ impl WorkspaceContext {
     pub fn observe_web(&mut self, title: &str, url: &str, editor: bool, sensitive: bool, focused: Option<ElementInfo>, selected: Vec<ElementInfo>) {
         let key = format!("web\n{url}");
         self.switch(&key);
+        // A web observation replaces any desktop-app label: keeping the old app made tool results
+        // report e.g. "Untitled - Paint" while acting on Messenger (smoke test 2026-12-20).
+        self.app = None;
         if !editor || sensitive {
             self.selected.clear();
         }
@@ -111,6 +118,8 @@ impl WorkspaceContext {
     pub fn observe_screen(&mut self) {
         let key = "screen".to_string();
         self.switch(&key);
+        self.app = None;
+        self.document = None;
         self.kind = Some(WorkspaceKind::Screen);
         self.sensitive = false;
         self.last_observed = Some(Instant::now());
@@ -128,6 +137,7 @@ impl WorkspaceContext {
     /// Records a fresh observation for tools; returns the new observation id.
     pub fn record_view(&mut self, view: &str, change: Option<String>) -> u64 {
         self.observation_id = self.observation_id.wrapping_add(1).max(1);
+        self.view_id = self.observation_id;
         self.last_view = clip_chars(view, 6000);
         self.view_full = clip_chars(view, 64_000);
         self.last_change = change.map(|c| clip_chars(&c, 1200));
@@ -145,6 +155,9 @@ impl WorkspaceContext {
     }
 
     pub fn application(&self) -> Option<String> {
+        if matches!(self.kind, Some(WorkspaceKind::Web)) {
+            return self.document.as_ref().map(|d| clip_chars(&d.title, 80));
+        }
         self.app.as_ref().map(|a| clip_chars(&a.name, 80)).or_else(|| self.document.as_ref().map(|d| clip_chars(&d.title, 80)))
     }
 
@@ -168,7 +181,7 @@ impl WorkspaceContext {
             "observation_id": self.observation_id,
             "workspace_key": self.key.clone(),
             "fresh": self.fresh(),
-            "application": self.app.as_ref().map(|a| a.name.clone()),
+            "application": self.application(),
             "executable": self.app.as_ref().map(|a| a.exe.clone()),
             "window": self.app.as_ref().map(|a| a.hwnd),
             "document": self.document.as_ref().map(|d| serde_json::json!({ "title": d.title.clone(), "url": d.url.clone() })),
@@ -338,6 +351,21 @@ mod tests {
     }
 
     #[test]
+    fn web_observation_clears_stale_app_label() {
+        let mut w = WorkspaceContext::new();
+        let app = AppInfo { name: "Untitled - Paint".into(), exe: "mspaint.exe".into(), hwnd: 7 };
+        w.observe_app(&app, "Untitled - Paint", true, None);
+        assert_eq!(w.application().as_deref(), Some("Untitled - Paint"));
+        w.observe_web("Messenger", "https://www.facebook.com/messages", false, false, None, vec![]);
+        assert!(w.app.is_none());
+        assert_eq!(w.application().as_deref(), Some("Messenger"));
+        assert_eq!(w.snapshot_json()["application"], "Messenger");
+        w.observe_screen();
+        assert!(w.document.is_none());
+        assert_eq!(w.application(), None);
+    }
+
+    #[test]
     fn observation_ids_change_and_snapshot_carries_selection() {
         let mut w = WorkspaceContext::new();
         w.observe_web("Excalidraw", "https://excalidraw.com", true, false, None, vec![ElementInfo { label: "Alice".into(), kind: "text".into() }]);
@@ -346,9 +374,13 @@ mod tests {
         assert_eq!(w.last_view, "view one");
         w.invalidate_observation();
         assert_eq!(w.observation_id, 2);
+        // Refs from the last recorded view stay usable until a new view replaces them.
+        assert_eq!(w.view_id, 1);
+        assert_eq!(w.record_view("view two", None), 3);
+        assert_eq!(w.view_id, 3);
         let snap = w.snapshot_json();
         assert_eq!(snap["selected"][0]["label"], "Alice");
         assert_eq!(snap["workspace"], "editable canvas/document");
-        assert_eq!(snap["observation_id"], 2);
+        assert_eq!(snap["observation_id"], 3);
     }
 }

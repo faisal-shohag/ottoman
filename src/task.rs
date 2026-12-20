@@ -399,6 +399,10 @@ impl TaskManager {
             if workspace_changed {
                 self.attempts.clear();
                 s.set(TaskStatus::Executing);
+            } else if signature.starts_with("press ") {
+                // Legitimate repeated navigation presses (Tab, Tab, ArrowDown) are not fruitless
+                // retries even when the page signature does not change.
+                s.set(TaskStatus::Executing);
             } else {
                 *self.attempts.entry(signature.to_string()).or_default() += 1;
             }
@@ -418,7 +422,8 @@ impl TaskManager {
 
     pub fn mark_verified(&mut self, ok: bool) {
         self.last_verified = Some(ok);
-        self.observed_after_action = true;
+        // A rejected verification is not completion evidence.
+        self.observed_after_action = ok;
         if self.session.as_ref().is_some_and(|s| !s.status.terminal())
             && let Some(s) = &mut self.session
         {
@@ -449,7 +454,7 @@ impl TaskManager {
             }
             match target {
                 TaskStatus::Completed => {
-                    let observed_ok = self.observed_after_action && self.last_action_ok;
+                    let observed_ok = self.observed_after_action && self.last_action_ok && self.last_verified != Some(false);
                     let verified = self.last_verified == Some(true);
                     if !(verified || observed_ok) {
                         return Err("Cannot mark the task completed without fresh evidence: observe the workspace or verify the outcome first.".into());

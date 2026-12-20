@@ -60,7 +60,7 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | `live_frames` | Stream the screen to the voice model while a task runs (default on) |
 | `annotations` | Let Ottoman draw circles, arrows and labels on screen to show/teach (default on) |
 | `perception_updates` | Tell the voice model when the page, dialog, focus or app changes during a task (default on) |
-| `reflexes` | Routine commands ("scroll down", "open Notepad") and enabled macros run locally (default on) |
+| `reflexes` | Routine commands ("scroll down", "open Notepad", "minimize Paint") and enabled macros run locally (default on) |
 | `drive_consent` | Set once you allow real mouse and keyboard input |
 | `[decider] risk / approval / check` | Turn each use of the decision model on or off |
 

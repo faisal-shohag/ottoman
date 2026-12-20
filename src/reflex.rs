@@ -48,6 +48,7 @@ pub enum Suppress {
     Press(String),
     Back,
     Open(String),
+    Window { action: String, target: String },
     AnnotateClear,
 }
 
@@ -65,6 +66,10 @@ impl Suppress {
             (Suppress::Open(what), "manage_window") | (Suppress::Open(what), "browser_action") => {
                 let target = args.get("target").or_else(|| args.get("url")).and_then(Value::as_str).unwrap_or("");
                 !target.is_empty() && target.to_lowercase().contains(&what.to_lowercase())
+            }
+            (Suppress::Window { action, target }, "manage_window") => {
+                args.get("action").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case(action))
+                    && (target.is_empty() || args.get("target").and_then(Value::as_str).is_some_and(|t| t.to_lowercase().contains(&target.to_lowercase())))
             }
             (Suppress::AnnotateClear, "annotate") => {
                 args.get("action").or_else(|| args.get("shape")).and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("clear"))
@@ -117,6 +122,10 @@ static SCROLL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^scroll\s+(up|down)(?:\s+(?:the|this)\s+page)?(?:\s+(?:a\s+(?:little\s+)?bit|a\s+little|more|again))?$").unwrap());
 static EDGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:scroll|go)\s+to\s+(?:the\s+)?(top|bottom)(?:\s+of\s+(?:the|this)\s+page)?$").unwrap());
 static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:open|launch|start)\s+(?:the\s+)?([\w .'&+/:-]{1,60}?)(?:\s+app)?$").unwrap());
+/// Minimize/maximize a named window, or the current one with no name. Named forms require the
+/// window/app wording or a short name, so "minimize my losses" never fires.
+static WINDOW_OP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(minimize|minimise|maximize|maximise)(?:\s+(?:the\s+)?([\w .'&+/:-]{1,60}?))?(?:\s+window)?$").unwrap());
 /// Words that make a phrase a task rather than one command.
 static TASKY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(and|then|in|into|on|to|with|for|from|about|after|before|so|that|which|if)\b|[,;!?]").unwrap());
@@ -187,6 +196,12 @@ pub fn match_builtin(text: &str) -> Option<Hit> {
         "deliberate mode" | "set speed to deliberate" | "speed deliberate" => {
             Some(Hit { label: "Speed: Deliberate".into(), action: Action::Speed(Speed::Deliberate), suppress: None })
         }
+        "minimize" | "minimise" | "minimize this window" | "minimize the window" => {
+            Some(lines("Minimized the window", "minimize \"\"".into(), Some(Suppress::Window { action: "minimize".into(), target: String::new() })))
+        }
+        "maximize" | "maximise" | "maximize this window" | "maximize the window" | "make it full screen" => {
+            Some(lines("Maximized the window", "maximize \"\"".into(), Some(Suppress::Window { action: "maximize".into(), target: String::new() })))
+        }
         _ => None,
     };
     if hit.is_some() {
@@ -211,6 +226,28 @@ pub fn match_builtin(text: &str) -> Option<Hit> {
         };
         if let Some(k) = named {
             return Some(press(&format!("Pressed {k}"), k));
+        }
+        return None;
+    }
+    if let Some(c) = WINDOW_OP.captures(&t) {
+        let minimize = c[1].to_lowercase().starts_with("min");
+        let name = c.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        // Bare/current forms are in the exact table; here a name is required and must not be a
+        // description ("minimize my losses", "minimize this") or a blocked system tool.
+        if !name.is_empty()
+            && !name.split_whitespace().next().is_some_and(|w| ["a", "an", "my", "some", "this", "that", "it"].contains(&w))
+            && !["terminal", "powershell", "cmd", "command prompt", "regedit", "registry editor", "task manager", "ottoman"]
+                .iter()
+                .any(|b| name == *b || name.starts_with(&format!("{b} ")))
+            && !TASKY.is_match(name)
+        {
+            let verb = if minimize { "minimize" } else { "maximize" };
+            let line = format!("{verb} {}", serde_json::to_string(name).ok()?);
+            return Some(lines(
+                &format!("{} {name}", if minimize { "Minimized" } else { "Maximized" }),
+                line,
+                Some(Suppress::Window { action: verb.into(), target: name.to_string() }),
+            ));
         }
         return None;
     }
@@ -290,6 +327,8 @@ pub fn replayable_step(step: &str) -> Option<String> {
             (u.starts_with("http://") || u.starts_with("https://")) && !u.contains(char::is_whitespace)
         }
         Cmd::Tab(_) => true,
+        // Named minimize/maximize only: replaying "current window" would hit whatever is in front.
+        Cmd::Minimize(what) | Cmd::Maximize(what) => !what.trim().trim_matches(['"', '\'']).trim().is_empty(),
         _ => false,
     };
     ok.then(|| line.to_string())
@@ -474,6 +513,10 @@ mod tests {
         assert_eq!(label("press page down").as_deref(), Some("Pressed PageDown"));
         assert_eq!(label("Open Notepad").as_deref(), Some("Opened notepad"));
         assert_eq!(label("open youtube.com").as_deref(), Some("Opened youtube.com"));
+        assert_eq!(label("minimize").as_deref(), Some("Minimized the window"));
+        assert_eq!(label("maximize this window").as_deref(), Some("Maximized the window"));
+        assert_eq!(label("minimize paint").as_deref(), Some("Minimized paint"));
+        assert_eq!(label("maximize the chrome window").as_deref(), Some("Maximized chrome"));
     }
 
     #[test]
@@ -502,6 +545,10 @@ mod tests {
             "volume up on the tv in the other room",
             "scroll",
             "open",
+            "minimize my losses",
+            "minimize paint and open notepad",
+            "don't minimize",
+            "minimize terminal",
             "",
         ] {
             assert_eq!(match_builtin(t), None, "{t}");
@@ -537,6 +584,8 @@ mod tests {
         assert_eq!(replayable_step("scroll page down -> Scrolled.").as_deref(), Some("scroll down"));
         assert_eq!(replayable_step("open \"Notepad\" -> Opened Notepad").as_deref(), Some("open \"Notepad\""));
         assert_eq!(replayable_step("navigate \"https://example.com\" -> Loaded").as_deref(), Some("navigate \"https://example.com\""));
+        assert_eq!(replayable_step("minimize \"Paint\" -> Minimized").as_deref(), Some("minimize \"Paint\""));
+        assert_eq!(replayable_step("minimize \"\" -> Minimized"), None);
         for bad in [
             "click #3 -> Clicked",
             "type #1 \"hello\" enter -> Typed",

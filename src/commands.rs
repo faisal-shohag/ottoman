@@ -52,6 +52,8 @@ pub enum Cmd {
     Press(String),
     Open(String),
     Focus(String),
+    Minimize(String),
+    Maximize(String),
     Close(String),
     Browser(Option<String>),
     Navigate(String),
@@ -295,7 +297,8 @@ fn parse_verb(verb: &str, a: &mut Args) -> Result<Cmd, String> {
             a.end()?;
             Cmd::Press(k)
         }
-        "open" | "focus" | "close" | "navigate" | "goto" | "newtab" | "say" | "ask" | "done" | "confirm_action" | "confirm" => {
+        "open" | "focus" | "minimize" | "minimise" | "maximize" | "maximise" | "close" | "navigate" | "goto" | "newtab" | "say" | "ask" | "done"
+        | "confirm_action" | "confirm" => {
             // One quoted text, or (models often skip the quotes) the rest of the line as written.
             let t = if a.peek().is_some_and(|(_, q)| *q) {
                 let t = a.text()?;
@@ -310,6 +313,8 @@ fn parse_verb(verb: &str, a: &mut Args) -> Result<Cmd, String> {
             match verb {
                 "open" => Cmd::Open(t),
                 "focus" => Cmd::Focus(t),
+                "minimize" | "minimise" => Cmd::Minimize(t),
+                "maximize" | "maximise" => Cmd::Maximize(t),
                 "close" => Cmd::Close(t),
                 "navigate" | "goto" => Cmd::Navigate(t),
                 "newtab" => Cmd::NewTab(t),

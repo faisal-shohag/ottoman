@@ -83,6 +83,7 @@ fn failed(text: &str) -> bool {
         || text.starts_with("Not done")
         || text.starts_with("User declined")
         || text.contains("NOTHING CHANGED")
+        || text.contains("window looks the same")
         || text.contains("User declined:")
 }
 
@@ -320,6 +321,11 @@ impl Hands {
         self.workspace.lock().unwrap_or_else(|e| e.into_inner()).observation_id
     }
 
+    /// Id of the last recorded view; refs carrying it are still current until a new view is recorded.
+    pub fn view_id(&self) -> u64 {
+        self.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_id
+    }
+
     pub fn has_view(&self) -> bool {
         !self.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_full.is_empty()
     }
@@ -420,6 +426,11 @@ impl Hands {
         if self.abort.stopped() {
             return Step::Did { ok: false, text: safety::STOPPED.into() };
         }
+        if let Cmd::Press(k) = &cmd
+            && let Some(why) = input::window_chord(k)
+        {
+            return Step::Did { ok: false, text: format!("Not pressed: {why}") };
+        }
         let key = line.trim().to_string();
         if self.fruitless.get(&key).copied().unwrap_or(0) >= 2 {
             return Step::Did {
@@ -428,6 +439,7 @@ impl Hands {
             };
         }
         let look = cmd.is_look();
+        let hover = matches!(cmd, Cmd::Hover(_));
         let abort = self.abort.clone();
         let label = line.trim().to_string();
         let r = abort.guard(self.exec(cmd)).await;
@@ -442,7 +454,8 @@ impl Hands {
             let summary = format!("{label} -> {}", text.lines().next().unwrap_or(""));
             let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
             ws.action(&summary, *ok && !failed(text));
-            if !look {
+            // Hovering/waiting does not move refs; invalidating for them only forced re-observes.
+            if !look && !hover {
                 ws.invalidate_observation();
             }
         }
@@ -586,6 +599,8 @@ impl Hands {
                     | Cmd::Open(_)
                     | Cmd::Focus(_)
                     | Cmd::Close(_)
+                    | Cmd::Minimize(_)
+                    | Cmd::Maximize(_)
                     | Cmd::Saved
             )
         {
@@ -666,6 +681,16 @@ impl Hands {
                 ok(format!("The view is now \"{}\".", w.title))
             }
             Cmd::Close(q) => ok(format!("Asked \"{}\" to close.", desktop::close_window(&q)?)),
+            Cmd::Minimize(q) => {
+                let title = desktop::show_window(&q, true)?;
+                // The focused view may be the window that just left; stale refs/rect must not be reused.
+                if matches!(self.focus, Focus::App(_)) && (q.trim().is_empty() || title.to_lowercase().contains(&q.trim().to_lowercase())) {
+                    self.focus = Focus::Screen;
+                    self.shot_rect = None;
+                }
+                ok(format!("Minimized \"{title}\" (verified: the window is minimized)."))
+            }
+            Cmd::Maximize(q) => ok(format!("Maximized \"{}\" (verified: the window is maximized).", desktop::show_window(&q, false)?)),
             Cmd::Browser(profile) => {
                 self.focus = Focus::Web;
                 self.web(profile.as_deref()).await?;
@@ -803,32 +828,35 @@ impl Hands {
                 if let Some(declined) = self.app_gate(&format!("Click \"{label}\""), safety::app_risky(&label, &window_text)).await {
                     return Ok(Step::Did { ok: true, text: declined });
                 }
-                // Verify the pointer is on the right control before clicking, then check the screen visibly changed.
-                // Aim notes are advisory: the click always runs, so a doubtful vision answer never blocks work.
-                if self.gate.vision_on()
+                // Vision aim/change checks cost seconds; ref clicks on a known ordinary label are
+                // element-exact, so they run only for risky or unknown targets — and there a bad
+                // aim blocks the click instead of annotating it afterwards.
+                let risky = safety::app_risky(&label, &window_text) || label.trim().is_empty();
+                if risky
+                    && self.gate.vision_on()
+                    && crate::pointer::enabled()
                     && let Some(p) = pt
                 {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     let before = self.capture_frame().await;
-                    let aim_note = match &before {
-                        Some(b)
-                            if !self.gate.aim_ok(&format!("Click \"{label}\""), &format!("screen x={}, y={} (label \"{label}\")", p.0, p.1), Some(b)).await =>
-                        {
-                            Some(format!("Aim check: pointer at {},{} may not be over \"{label}\"; check the fresh view.", p.0, p.1))
-                        }
-                        _ => None,
-                    };
+                    if let Some(b) = &before
+                        && !self.gate.aim_ok(&format!("Click \"{label}\""), &format!("screen x={}, y={} (label \"{label}\")", p.0, p.1), Some(b)).await
+                    {
+                        return Ok(Step::Did {
+                            ok: false,
+                            text: format!(
+                                "Not clicked: aim check says the pointer at {},{} may not be over \"{label}\". Observe again and pick the exact ref; do not claim this was clicked.",
+                                p.0, p.1
+                            ),
+                        });
+                    }
                     let s = self.drive(|drive| d.click(r, right, double, drive)).await?;
                     let mut out = format!("Clicked \"{label}\".");
                     if let Some(b) = &before
                         && let Some(after) = self.capture_frame().await
                         && !self.gate.change_ok(&format!("Click \"{label}\""), b, &after).await
                     {
-                        out += " Screen check: the screen does not visibly look as intended after this action; look again.";
-                    }
-                    if let Some(n) = aim_note {
-                        out += " ";
-                        out += &n;
+                        out += " Screen check: the screen does not visibly look as intended after this action; look again. (Not verified.)";
                     }
                     return Ok(self.app_done(&out, s));
                 }
@@ -874,26 +902,27 @@ impl Hands {
                 if let Some(declined) = self.app_gate(&format!("Click at {x},{y}"), false).await {
                     return Ok(Step::Did { ok: true, text: declined });
                 }
-                if self.gate.vision_on() {
+                if self.gate.vision_on() && crate::pointer::enabled() {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     let before = self.capture_frame().await;
-                    let aim_note = match &before {
-                        Some(b) if !self.gate.aim_ok(&format!("Click at grid {x},{y}"), &format!("screen x={}, y={}", p.0, p.1), Some(b)).await => {
-                            Some(format!("Aim check: pointer at {},{} may not be the intended spot; check the fresh view.", p.0, p.1))
-                        }
-                        _ => None,
-                    };
+                    if let Some(b) = &before
+                        && !self.gate.aim_ok(&format!("Click at grid {x},{y}"), &format!("screen x={}, y={}", p.0, p.1), Some(b)).await
+                    {
+                        return Ok(Step::Did {
+                            ok: false,
+                            text: format!(
+                                "Not clicked: aim check says the pointer at {},{} may not be the intended spot. Observe again, prefer a ref, and do not claim this was clicked.",
+                                p.0, p.1
+                            ),
+                        });
+                    }
                     let s = self.drive(|drive| d.click_at(p.0, p.1, right, double, drive)).await?;
                     let mut out = format!("Clicked at {},{}.", p.0, p.1);
                     if let Some(b) = &before
                         && let Some(after) = self.capture_frame().await
                         && !self.gate.change_ok(&format!("Click at grid {x},{y}"), b, &after).await
                     {
-                        out += " Screen check: the screen does not visibly look as intended after this action; look again.";
-                    }
-                    if let Some(n) = aim_note {
-                        out += " ";
-                        out += &n;
+                        out += " Screen check: the screen does not visibly look as intended after this action; look again. (Not verified.)";
                     }
                     return Ok(self.app_done(&out, s));
                 }
@@ -959,7 +988,7 @@ impl Hands {
                 }
                 self.consent().await?;
                 blocking(Box::new(move |t| input::press(t, &keys))).await?;
-                format!("Pressed {key}.")
+                format!("Pressed {key}. (Sent, not verified: observe before telling the user it worked.)")
             }
             Cmd::Scroll { target: Some(Target::Point(x, y)), up } => {
                 let p = self.screen_point(x, y)?;
