@@ -1217,7 +1217,9 @@ fn paint(st: &State, dc: HDC) {
         label_mid(c, concat!("Version ", env!("CARGO_PKG_VERSION")), p(12.0), false, QUIET, p(24.0), h - p(30.0), p(SIDEBAR - 40.0));
 
         let (name, desc) = PAGES[st.page];
-        label(c, name, p(24.0), true, DOT, (p(x0), p(34.0)), p(cw));
+        if let Some(t) = d2d::display(name, p(26.0), d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, p(cw)) {
+            c.text(&t, (p(x0), p(32.0)), t.units(), DOT, 1.0);
+        }
         label(c, desc, p(13.5), false, QUIET, (p(x0), p(70.0)), p(cw));
 
         // One card holds the page's settings, rows divided by hairlines.

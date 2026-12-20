@@ -2,8 +2,8 @@
 //! overlay). A [`Surface`] is a 32-bit premultiplied DIB in a memory DC with a Direct2D DC render target bound
 //! to it; drawing happens in screen pixels (96 DPI target, callers scale by [`scale`]) and the DIB is pushed to
 //! the window with `UpdateLayeredWindow`, so per-pixel alpha, click-through and capture flags stay plain Win32.
-//! Text is DirectWrite in Inter (the embedded font, loaded into a private DirectWrite collection; Segoe UI
-//! Variable if that fails), antialiased in grayscale so it composites cleanly over whatever is under the window.
+//! Text is DirectWrite in Inter (the embedded variable font, loaded into a private DirectWrite collection; Segoe
+//! UI Variable if that fails), with tabular digits so counters do not jitter, antialiased in grayscale so it composites cleanly over whatever is under the window.
 
 use windows::{
     Win32::{
@@ -17,9 +17,10 @@ use windows::{
                 ID2D1SolidColorBrush, ID2D1StrokeStyle,
             },
             DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE,
+                DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
                 DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
-                IDWriteTextLayout,
+                IDWriteTextFormat3, IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
@@ -54,7 +55,8 @@ fn v(p: (f32, f32)) -> Vector2 {
     Vector2::new(p.0, p.1)
 }
 
-/// The embedded Inter files as a private DirectWrite font collection (Windows 10 1703+).
+/// The embedded Inter variable font (weight and optical-size axes) as a private DirectWrite font collection
+/// (Windows 10 1703+). The static files in `fonts::FILES` stay for the GDI edit controls.
 fn inter(dw: &IDWriteFactory) -> windows::core::Result<IDWriteFontCollection> {
     // SAFETY: DirectWrite calls on our own objects; the font bytes are 'static, so no owner object is needed.
     unsafe {
@@ -62,10 +64,9 @@ fn inter(dw: &IDWriteFactory) -> windows::core::Result<IDWriteFontCollection> {
         let loader = f5.CreateInMemoryFontFileLoader()?;
         f5.RegisterFontFileLoader(&loader)?;
         let builder = f5.CreateFontSetBuilder()?;
-        for data in crate::fonts::FILES {
-            let file = loader.CreateInMemoryFontFileReference(&f5, data.as_ptr().cast(), data.len() as u32, None)?;
-            builder.AddFontFile(&file)?;
-        }
+        let data = include_bytes!("../assets/fonts/Inter-Variable.ttf");
+        let file = loader.CreateInMemoryFontFileReference(&f5, data.as_ptr().cast(), data.len() as u32, None)?;
+        builder.AddFontFile(&file)?;
         f5.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?.cast()
     }
 }
@@ -95,16 +96,30 @@ pub fn text(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Opti
     DWRITE.with(|dw| {
         let (dw, fonts) = dw.as_ref()?;
         let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
-        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false)
+        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false, TEXT_OPSZ)
     })
 }
+
+/// Like [`text`] in Inter Display (the optical size drawn for big type: tighter spacing, finer details). For
+/// headings of 20 px and up.
+pub fn display(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
+    DWRITE.with(|dw| {
+        let (dw, fonts) = dw.as_ref()?;
+        let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Display") };
+        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, false, DISPLAY_OPSZ)
+    })
+}
+
+/// Inter's optical sizes: text and display ends of its `opsz` axis.
+const TEXT_OPSZ: f32 = 14.0;
+const DISPLAY_OPSZ: f32 = 32.0;
 
 /// Like [`text`] but on one line, cut with "…" when wider than `max_w`.
 pub fn line(text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, max_w: f32) -> Option<Text> {
     DWRITE.with(|dw| {
         let (dw, fonts) = dw.as_ref()?;
         let family = if fonts.is_some() { w!("Inter") } else { w!("Segoe UI Variable Text") };
-        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, true)
+        layout(dw, text, family, fonts.as_ref(), px, weight, max_w, true, TEXT_OPSZ)
     })
 }
 
@@ -121,7 +136,7 @@ pub fn icon(glyph: char, px: f32) -> Option<Text> {
             exists.as_bool()
         };
         let family = if fluent { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
-        layout(dw, &glyph.to_string(), family, None, px, DWRITE_FONT_WEIGHT_REGULAR, px * 2.0, true)
+        layout(dw, &glyph.to_string(), family, None, px, DWRITE_FONT_WEIGHT_REGULAR, px * 2.0, true, TEXT_OPSZ)
     })
 }
 
@@ -135,6 +150,7 @@ fn layout(
     weight: DWRITE_FONT_WEIGHT,
     max_w: f32,
     one_line: bool,
+    opsz: f32,
 ) -> Option<Text> {
     {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -149,7 +165,22 @@ fn layout(
             } else {
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
             }
+            if fonts.is_some()
+                && let Ok(f3) = format.cast::<IDWriteTextFormat3>()
+            {
+                // Pin both axes: the weight asked for, at the text or display optical size (Windows 10 1809+).
+                let axes = [
+                    DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: weight.0 as f32 },
+                    DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, value: opsz },
+                ];
+                let _ = f3.SetFontAxisValues(&axes);
+            }
             let layout = dw.CreateTextLayout(&wide, &format, max_w.max(1.0), 10_000.0).ok()?;
+            // Tabular digits: every figure is one width, so countdowns and counters hold still.
+            if let Ok(typo) = dw.CreateTypography() {
+                let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 });
+                let _ = layout.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 });
+            }
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m).ok()?;
             Some(Text { layout, w: m.widthIncludingTrailingWhitespace.min(max_w).ceil(), h: m.height.ceil(), len: wide.len() as u32 })
@@ -438,6 +469,15 @@ mod tests {
         assert_eq!(at(2, 2)[3], 0, "clear corner");
         assert!(px.chunks(4).skip(40).any(|p| p[3] > 200 && p[0] > 200), "white text drawn");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+    }
+
+    #[test]
+    fn digits_are_tabular_and_headings_use_the_display_size() {
+        let w = |s: &str| text(s, 20.0, DWRITE_FONT_WEIGHT_REGULAR, 1000.0).unwrap().w;
+        assert_eq!(w("1111"), w("0000"), "every digit the same width");
+        let title = "Control safety settings";
+        let (t, d) = (w(title), display(title, 20.0, DWRITE_FONT_WEIGHT_REGULAR, 1000.0).unwrap().w);
+        assert!(d < t - 1.0, "Inter Display sets tighter than text ({d} vs {t})");
     }
 
     #[test]
