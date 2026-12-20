@@ -31,6 +31,41 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, mouseData: data as u32, ..Default::default() } } }
 }
 
+/// Absolute SendInput mouse move: canvas apps (Paint, Excalidraw) track WM_MOUSEMOVE with the button
+/// state; SetCursorPos teleports alone can skip the grab/drag registration entirely.
+fn mouse_move_input(x: i32, y: i32) -> INPUT {
+    // SAFETY: plain screen-size queries.
+    let (w, h) = unsafe {
+        (
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN).max(1),
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN).max(1),
+        )
+    };
+    let dx = ((x as i64 * 65535) / (w as i64 - 1).max(1)) as i32;
+    let dy = ((y as i64 * 65535) / (h as i64 - 1).max(1)) as i32;
+    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ..Default::default() } } }
+}
+
+/// Window-management chords that press_keys cannot honestly perform: Alt+Space opens the system menu
+/// only as a sequence (then N/X), Alt+Tab/Alt+F4 and Win+* act on the OS window, not the page/app
+/// content, and CDP page input never reaches them at all. Returns guidance instead of fake success.
+pub fn window_chord(combo: &str) -> Option<&'static str> {
+    let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_lowercase()).collect();
+    let has = |m: &str| parts.iter().any(|p| p == m);
+    let main = parts.last().map(String::as_str).unwrap_or("");
+    if has("alt") && parts.len() > 1 && (matches!(main, "space" | " " | "tab" | "f4") || (has("space") && matches!(main, "n" | "x" | "r"))) {
+        return Some(
+            "That is a window-management chord; press_keys cannot minimize/maximize/close/switch windows with it. Use manage_window (minimize, maximize, focus, close) instead.",
+        );
+    }
+    if (has("meta") || has("win") || has("windows") || has("super")) && parts.len() > 1 {
+        return Some(
+            "Windows-key chords act on the OS, not the app content, and cannot be verified through press_keys. Use manage_window (minimize, maximize, focus, close) instead.",
+        );
+    }
+    None
+}
+
 /// Waits until the user has been hands-off for a moment; gives up after 10 s.
 pub fn hands_off(t: &Takeover) -> Result<(), String> {
     for _ in 0..100 {
@@ -181,25 +216,41 @@ pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String
     hands_off(t)?;
     pointer::glide_gentle(to.0, to.1, true);
     let saved = cursor();
+    let speed = pointer::speed();
     // SAFETY: cursor moves and SendInput.
     unsafe {
         SetCursorPos(from.0, from.1).map_err(|e| e.message())?;
-        // Let the app see the pointer over the start point and register the press before moving, as a hand would.
-        thread::sleep(pointer::speed().pacing());
-        send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
-        thread::sleep(pointer::speed().pacing());
-        // Curved like a hand, but gentle: no overshoot while holding something.
-        let path = motion::path((from.0 as f32, from.1 as f32), (to.0 as f32, to.1 as f32), 3, true);
-        for (x, y) in path.samples(pointer::speed()) {
-            let _ = SetCursorPos(x.round() as i32, y.round() as i32);
-            thread::sleep(Duration::from_millis(14));
-        }
-        send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     }
+    send(&[mouse_move_input(from.0, from.1)]);
+    // Let the app see the pointer over the start point (hover/selection handles appear) before pressing.
+    thread::sleep(speed.hover_dwell() + Duration::from_millis(120));
+    hands_off(t)?;
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+    // Press dwell: canvas apps register the grab on the press; moving instantly reads as a click.
+    thread::sleep(speed.pacing() + Duration::from_millis(140));
+    // Curved like a hand, gentle (no overshoot while holding), with real mouse-move events and a
+    // slower cadence than a glide so the app tracks the drag instead of dropping it.
+    let path = motion::path((from.0 as f32, from.1 as f32), (to.0 as f32, to.1 as f32), 3, true);
+    let step_ms = match speed {
+        pointer::Speed::Deliberate => 26,
+        pointer::Speed::Balanced => 20,
+        pointer::Speed::Fast => 14,
+    };
+    for (x, y) in path.samples(speed) {
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        // SAFETY: cursor move.
+        let _ = unsafe { SetCursorPos(x, y) };
+        send(&[mouse_move_input(x, y)]);
+        thread::sleep(Duration::from_millis(step_ms));
+    }
+    // Settle on the drop point before releasing, then dwell so the app commits the drop.
+    send(&[mouse_move_input(to.0, to.1)]);
+    thread::sleep(speed.pacing() + Duration::from_millis(120));
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    thread::sleep(speed.pacing() + Duration::from_millis(80));
     restore_cursor(saved, to);
     Ok(())
 }
-
 pub fn wheel(t: &Takeover, x: i32, y: i32, up: bool) -> Result<(), String> {
     pointer::glide_wait(x, y);
     hands_off(t)?;
@@ -249,5 +300,19 @@ mod tests {
         assert_eq!(parse_key("ctrl+a").unwrap(), vec![0x11, b'A' as u16]);
         assert!(parse_key("Hyper+A").is_err());
         assert!(parse_key("").is_err());
+    }
+
+    #[test]
+    fn window_chords_are_redirected_not_faked() {
+        assert!(window_chord("Alt+Space+n").is_some());
+        assert!(window_chord("Alt+Space").is_some());
+        assert!(window_chord("Alt+Tab").is_some());
+        assert!(window_chord("Alt+F4").is_some());
+        assert!(window_chord("Meta+ArrowDown").is_some());
+        assert!(window_chord("Win+D").is_some());
+        assert!(window_chord("Control+S").is_none());
+        assert!(window_chord("Enter").is_none());
+        assert!(window_chord("Alt+ArrowLeft").is_none());
+        assert!(window_chord("Alt+N").is_none());
     }
 }

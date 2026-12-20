@@ -35,6 +35,12 @@ pub struct ToolResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub workspace_changed: bool,
+    /// True only when a visible/state change was actually observed after the action. `success` alone
+    /// means the operation was sent/executed; never tell the user it worked when this is false.
+    pub verified: bool,
+    /// Current observation id after this call, so batched/sequential ref actions can recover without
+    /// a full re-observe when only the id moved.
+    pub observation_id: u64,
     pub observation_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -61,8 +67,8 @@ fn decl(name: &str, description: &str, parameters: Value) -> Value {
 fn target_props() -> Value {
     json!({
         "ref": { "type": "INTEGER", "description": "Element ref from the latest observe_workspace/inspect view." },
-        "x": { "type": "NUMBER", "description": "X on the 0-1000 grid over the squared latest screenshot." },
-        "y": { "type": "NUMBER", "description": "Y on the 0-1000 grid over the squared latest screenshot." },
+        "x": { "type": "NUMBER", "description": "X on the 0-1000 grid over the square-padded screenshot (black padding bottom/right is not clickable; content may end well before 1000). Prefer ref." },
+        "y": { "type": "NUMBER", "description": "Y on the 0-1000 grid over the square-padded screenshot; on wide windows content ends near y=560. Prefer ref." },
         "observation_id": { "type": "INTEGER", "description": "Observation id the ref came from; refused if stale." }
     })
 }
@@ -123,7 +129,7 @@ pub fn declarations() -> Value {
         ),
         decl(
             "press_keys",
-            "Press a key or chord, e.g. Enter, Tab, Escape, ArrowDown, Control+A, Control+S, Control+Z.",
+            "Press a key or chord, e.g. Enter, Tab, Escape, ArrowDown, Control+A, Control+S, Control+Z. Never Alt+Space/Alt+Tab/Alt+F4/Windows-key window chords (refused; use manage_window). Result may be attempted-not-verified: observe before claiming it worked.",
             obj(json!({ "keys": { "type": "STRING" } }), &["keys"])
         ),
         decl(
@@ -142,7 +148,7 @@ pub fn declarations() -> Value {
         ),
         decl(
             "drag_element",
-            "Drag from a ref or point to another ref/point or by an offset (dx/dy).",
+            "Drag from a ref or point to another ref/point or by an offset (dx/dy). In canvas apps select the object first (Paint: Select tool for committed text/pixels), drag from its center/border, then observe to verify it actually moved.",
             obj(
                 json!({
                     "from_ref": { "type": "INTEGER" }, "from_x": { "type": "NUMBER" }, "from_y": { "type": "NUMBER" },
@@ -185,8 +191,11 @@ pub fn declarations() -> Value {
         ),
         decl(
             "manage_window",
-            "Open an app/URL, focus a window/app, or ask a window to close.",
-            obj(json!({ "action": { "type": "STRING", "enum": ["open", "focus", "close"] }, "target": { "type": "STRING" } }), &["action", "target"])
+            "Open an app/URL, focus a window/app, minimize or maximize a window, or ask a window to close. Use minimize/maximize here, never Alt+Space or other window chords through press_keys.",
+            obj(
+                json!({ "action": { "type": "STRING", "enum": ["open", "focus", "minimize", "maximize", "close"] }, "target": { "type": "STRING" } }),
+                &["action", "target"]
+            )
         ),
         decl(
             "manage_files",
@@ -330,6 +339,8 @@ fn base_ws(ws: &crate::workspace::WorkspaceContext, action: &str, success: bool)
         result: None,
         message: None,
         workspace_changed: false,
+        verified: false,
+        observation_id: ws.observation_id,
         observation_available: true,
         error_code: None,
         recoverable: false,
@@ -369,7 +380,10 @@ fn stale(hands: &Hands, action: &str) -> ToolReply {
             hands,
             action,
             "STALE_OBSERVATION",
-            "That observation_id is stale after a workspace change. Call observe_workspace again before acting on refs.",
+            format!(
+                "That observation_id is stale (current observation_id is {}). Do not retry the same ref with the new id; call observe_workspace again and use the fresh refs.",
+                hands.observation_id()
+            ),
             true,
             true,
         ),
@@ -378,7 +392,10 @@ fn stale(hands: &Hands, action: &str) -> ToolReply {
 }
 
 fn check_obs(hands: &Hands, action: &str, id: Option<u64>) -> Option<ToolReply> {
-    id.filter(|id| *id != hands.observation_id()).map(|_| stale(hands, action))
+    // Accept the current counter or the last recorded view's id: an intervening non-structural
+    // action (press Tab, scroll) bumps the counter without renumbering refs, and rejecting those
+    // refs was the smoke test's stale-observation churn. A newer recorded view still stales old ids.
+    id.filter(|id| *id != hands.observation_id() && *id != hands.view_id()).map(|_| stale(hands, action))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, String> {
@@ -427,15 +444,30 @@ async fn run_cmd(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, action: &st
     let declined = lower.contains("user declined");
     let stopped = text == safety::STOPPED;
     let nothing = lower.contains("nothing changed") || lower.contains("window looks the same");
+    let unverified = lower.contains("not verified");
     let success = ok && !failed_text(&text) && !stopped && !declined;
-    let changed = success && !nothing;
+    let changed = success && !nothing && !unverified;
     {
         let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
         t.record_action(signature, signature, success, changed, &text);
     }
     let mut r = if success {
-        let mut r = ok_result(hands, action, clip(&text, 1200));
+        // Attempted is not verified: key presses and drags can be sent yet change nothing the user
+        // cares about (the fake Alt+Space+n minimize, the Paint drag that moved nothing). Only an
+        // observed change counts as verified, and unverified results say so in words.
+        // Press/drag effects are not measured by snapshot-text drift (a Paint drag "changed" the
+        // UIA text by focus drift while moving nothing), so they are verified only when the
+        // executor explicitly verified state (e.g. minimize). Other actions verify on change.
+        let measured = lower.contains("(verified");
+        let verified =
+            changed && !unverified && !matches!(action, "hover_element" | "wait_for") && (!matches!(action, "press_keys" | "drag_element") || measured);
+        let mut message = clip(&text, 1200);
+        if !verified && matches!(action, "press_keys" | "drag_element" | "type_text" | "click_element") {
+            message += " (Attempted, not verified: observe the result before telling the user it worked; if nothing visibly changed, say so honestly instead of claiming success.)";
+        }
+        let mut r = ok_result(hands, action, message);
         r.workspace_changed = changed;
+        r.verified = verified;
         r.requires_new_observation = true;
         r
     } else if stopped {
@@ -663,9 +695,9 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
 /// The view is the one current when the read starts; the scheduler orders a read queued after an action
 /// behind that action, so batched reads still see post-action state.
 pub fn execute_readonly(workspace: &Arc<Mutex<crate::workspace::WorkspaceContext>>, tasks: &Arc<Mutex<TaskManager>>, name: &str, args: Value) -> ToolReply {
-    let (view, observation_id, mut result) = {
+    let (view, observation_id, view_id, mut result) = {
         let ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
-        (ws.view_full.clone(), ws.observation_id, base_ws(&ws, name, true))
+        (ws.view_full.clone(), ws.observation_id, ws.view_id, base_ws(&ws, name, true))
     };
     let stale = |result: &mut ToolResult| {
         result.success = false;
@@ -686,7 +718,7 @@ pub fn execute_readonly(workspace: &Arc<Mutex<crate::workspace::WorkspaceContext
                     return reply(result, None);
                 }
             };
-            if a.observation_id.is_some_and(|id| id != observation_id) {
+            if a.observation_id.is_some_and(|id| id != observation_id && id != view_id) {
                 stale(&mut result);
                 return reply(result, None);
             }
@@ -718,7 +750,7 @@ pub fn execute_readonly(workspace: &Arc<Mutex<crate::workspace::WorkspaceContext
                     return reply(result, None);
                 }
             };
-            if a.observation_id.is_some_and(|id| id != observation_id) {
+            if a.observation_id.is_some_and(|id| id != observation_id && id != view_id) {
                 stale(&mut result);
                 return reply(result, None);
             }
@@ -1126,6 +1158,8 @@ pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
             let (cmd, sig) = match a.action.to_lowercase().as_str() {
                 "open" => (Cmd::Open(target.to_string()), format!("open {}", serde_json::to_string(target).unwrap_or_default())),
                 "focus" => (Cmd::Focus(target.to_string()), format!("focus {}", serde_json::to_string(target).unwrap_or_default())),
+                "minimize" | "minimise" => (Cmd::Minimize(target.to_string()), format!("minimize {}", serde_json::to_string(target).unwrap_or_default())),
+                "maximize" | "maximise" => (Cmd::Maximize(target.to_string()), format!("maximize {}", serde_json::to_string(target).unwrap_or_default())),
                 "close" => (Cmd::Close(target.to_string()), format!("close {}", serde_json::to_string(target).unwrap_or_default())),
                 other => return invalid(hands, name, format!("Unknown window action \"{other}\".")),
             };
@@ -1391,6 +1425,8 @@ pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
                 Ok(p) if p >= 0.5 => {
                     tasks.lock().unwrap_or_else(|e| e.into_inner()).mark_verified(true);
                     let mut r = ok_result(hands, name, format!("Verified against a fresh view (p={p:.2})."));
+                    r.verified = true;
+                    r.workspace_changed = true;
                     r.data = Some(data);
                     reply(r, frame)
                 }
@@ -1516,7 +1552,9 @@ mod tests {
         let old = {
             let mut ws = h.workspace.lock().unwrap();
             let old = ws.record_view("view", None);
-            ws.invalidate_observation();
+            // A newer view supersedes the old one; refs from the old id are stale.
+            // (Invalidation alone no longer stales refs, so batched actions keep working.)
+            ws.record_view("newer view", None);
             old
         };
         let r = execute(&mut h, &tasks, &abort, "inspect_element", json!({ "ref": 1, "observation_id": old })).await;

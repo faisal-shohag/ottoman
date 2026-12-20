@@ -431,10 +431,40 @@ impl Browser {
             None => {
                 let r = self.cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None, TIMEOUT).await?;
                 let sid = r["sessionId"].as_str().ok_or("Chrome did not attach to the tab.")?.to_string();
-                self.sessions.insert(target.into(), sid.clone());
+                // Activate before enabling: a background/discarded tab may not answer Page.enable
+                // until it is in front (the smoke test's 30s stalls).
+                let _ = self.cdp.send("Target.activateTarget", json!({ "targetId": target }), None, Duration::from_secs(5)).await;
+                // Short per-domain timeout with partial tolerance: one hung domain (Page.enable
+                // stalled 30s twice in the smoke test) must not freeze the whole tab switch.
+                // Page/Runtime are retried once; DOM/Accessibility degrade (snapshots may be
+                // thinner) instead of failing the attach.
                 for m in ["Page.enable", "DOM.enable", "Runtime.enable", "Accessibility.enable"] {
-                    self.cdp.send(m, json!({}), Some(&sid), TIMEOUT).await?;
+                    let essential = matches!(m, "Page.enable" | "Runtime.enable");
+                    let mut last_err = None;
+                    for attempt in 0..2 {
+                        match self.cdp.send(m, json!({}), Some(&sid), Duration::from_secs(5)).await {
+                            Ok(_) => {
+                                last_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                if !essential || attempt == 1 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = last_err {
+                        if essential {
+                            // Do not cache a half-enabled session: a retry must re-attach cleanly.
+                            self.sessions.remove(target);
+                            return Err(format!("{m} failed for this tab ({e}). The tab may be busy or hung; try another tab or reload it."));
+                        }
+                        tracing::warn!("{m} failed, continuing without it: {e}");
+                    }
                 }
+                self.sessions.insert(target.into(), sid.clone());
                 if self.perception.lock().unwrap().is_some() {
                     self.install_observer(&sid).await;
                 }

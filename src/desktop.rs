@@ -33,9 +33,9 @@ use windows::{
             Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN},
             WindowsAndMessaging::{
                 EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_CLOSE, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_KEYDOWN,
-                WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
-                WindowFromPoint,
+                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SC_CLOSE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+                SetForegroundWindow, ShowWindow, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WindowFromPoint,
             },
         },
     },
@@ -528,10 +528,16 @@ pub fn grid_to_screen(rect: (i32, i32, i32, i32), x: f64, y: f64) -> Result<(i32
     let (left, top, w, h) = rect;
     let side = w.max(h) as f64;
     let (px, py) = (x / 1000.0 * side, y / 1000.0 * side);
-    if px < 0.0 || py < 0.0 || px >= w as f64 || py >= h as f64 {
-        return Err("That point is outside the window (in the black padding of the screenshot). Look again.".into());
+    // Near-edge misses clamp onto the window instead of costing a re-observe.
+    let slack = side * 0.02;
+    if px >= -slack && px < w as f64 + slack && py >= -slack && py < h as f64 + slack {
+        return Ok((left + px.clamp(0.0, (w - 1).max(0) as f64) as i32, top + py.clamp(0.0, (h - 1).max(0) as f64) as i32));
     }
-    Ok((left + px as i32, top + py as i32))
+    Err(format!(
+        "That point is outside the window, in the black padding of the square-padded screenshot. For this window the valid grid is x 0-{:.0}, y 0-{:.0} (the content does not fill the square); pick a point inside that range, preferring a ref when one exists.",
+        w as f64 / side * 1000.0,
+        h as f64 / side * 1000.0
+    ))
 }
 
 /// Snapshot after an action: soon if the window already changed, else after a little more time; `unchanged` says
@@ -970,6 +976,37 @@ pub fn capture_screen() -> Result<image::RgbaImage, String> {
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     let m = monitors.iter().find(|m| m.is_primary().unwrap_or(false)).or(monitors.first()).ok_or("No monitor found")?;
     m.capture_image().map_err(|e| format!("Screen capture failed: {e}"))
+}
+
+/// Minimizes or maximizes one window and verifies the window actually changed state, so callers never
+/// claim success for a window that stayed put (the fake Alt+Space+n minimize in the smoke test).
+pub fn show_window(query: &str, minimize: bool) -> Result<String, String> {
+    let w = if query.trim().is_empty() {
+        // "Minimize this": the foreground window.
+        let fg = foreground();
+        windows()?.into_iter().find(|w| w.hwnd == fg).ok_or("No foreground window to minimize or maximize; name the window.")?
+    } else {
+        find_window(query)?
+    };
+    if let Some(why) = refuse(w.hwnd, &w.title) {
+        return Err(why);
+    }
+    let hwnd = hwnd_of(w.hwnd);
+    // SAFETY: Win32 window calls on a handle from EnumWindows; invalid handles just fail.
+    unsafe {
+        let _ = ShowWindow(hwnd, if minimize { SW_MINIMIZE } else { SW_MAXIMIZE });
+        thread::sleep(Duration::from_millis(180));
+        let done = if minimize { IsIconic(hwnd).as_bool() } else { IsZoomed(hwnd).as_bool() };
+        if !done {
+            return Err(format!(
+                "Tried to {} \"{}\", but the window did not {} (it may refuse resizing). Say so honestly; do not claim it worked.",
+                if minimize { "minimize" } else { "maximize" },
+                w.title,
+                if minimize { "minimize" } else { "maximize" }
+            ));
+        }
+    }
+    Ok(w.title)
 }
 
 /// Closes one window like clicking its X (SC_CLOSE), so apps still ask to save unsaved work.

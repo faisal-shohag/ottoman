@@ -170,9 +170,32 @@ fn js(src: &str) -> String {
     src.replace("ELEMENT", ELEMENT)
 }
 
+/// A plain "Share" button only opens a share sheet/dialog; nothing is shared until a later
+/// send/post step, which stays gated. Exempting the exact label stops the approval prompt for
+/// merely opening the dialog (YouTube Share in the smoke test) without weakening real sends.
+fn opens_share_dialog(label: &str) -> bool {
+    matches!(label.trim().trim_end_matches(['.', '…']).to_lowercase().as_str(), "share" | "share...")
+}
+
+/// Tab-index error that teaches instead of stranding the model guessing indices: count, valid
+/// range and titles, so it can pick by title/URL from a fresh list.
+fn no_tab(index: usize, tabs: &[crate::cdp::Tab]) -> String {
+    let list: Vec<String> =
+        tabs.iter().enumerate().map(|(i, t)| format!("{i}: {}", if t.title.is_empty() { t.url.as_str() } else { t.title.as_str() })).collect();
+    format!(
+        "No tab {index}: there are {} tab(s), indices 0-{}. Tabs: {}. Call browser_action tabs and choose by title/URL; indices shift as tabs open and close, so never guess them.",
+        tabs.len(),
+        tabs.len().saturating_sub(1),
+        list.join("; ")
+    )
+}
+
 /// Labels that affect other people or services (never automatic even in an editor).
 fn is_external(action: &str) -> bool {
     let a = action.to_lowercase();
+    if a.split('"').nth(1).is_some_and(opens_share_dialog) {
+        return false;
+    }
     [
         "send",
         "pay",
@@ -242,6 +265,7 @@ pub struct Web {
     pub show_cursor: bool,
     /// Latest page probe: an editable canvas/document surface, and whether the page is checkout/login/auth.
     editor: bool,
+    canvas_editor: bool,
     sensitive: bool,
     page_title: String,
     page_url: String,
@@ -269,6 +293,7 @@ impl Web {
             result_note: None,
             show_cursor,
             editor: false,
+            canvas_editor: false,
             sensitive: false,
             page_title: String::new(),
             page_url: String::new(),
@@ -299,7 +324,7 @@ impl Web {
           }
           const sel = window.getSelection ? window.getSelection().toString().trim() : '';
           const selected = sel ? [{ label: ('selected text "' + sel.slice(0, 80) + '"'), kind: 'text' }] : [];
-          return JSON.stringify({ title: document.title, url: location.href, editor: canvas || editable || app, focused, selected });
+          return JSON.stringify({ title: document.title, url: location.href, editor: canvas || editable || app, canvasEditor: canvas || app, focused, selected });
         })()"#;
         if let Ok(v) = self.eval(PROBE).await
             && let Some(s) = v.as_str()
@@ -308,6 +333,7 @@ impl Web {
             self.page_title = o["title"].as_str().unwrap_or("").to_string();
             self.page_url = o["url"].as_str().unwrap_or("").to_string();
             self.editor = o["editor"].as_bool().unwrap_or(false);
+            self.canvas_editor = o["canvasEditor"].as_bool().unwrap_or(false);
             self.sensitive = crate::workspace::sensitive_page(&self.page_title, &self.page_url);
             self.focused = o["focused"].as_object().map(|f| crate::workspace::ElementInfo {
                 label: f["label"].as_str().unwrap_or("").to_string(),
@@ -439,11 +465,19 @@ impl Web {
         let n: Vec<f64> = now.split(',').map(|s| s.parse().unwrap_or(0.0)).collect();
         let (w, h) = (n[0], n[1]);
         let side = w.max(h);
-        let p = (x / 1000.0 * side, y / 1000.0 * side);
-        if p.0 < 0.0 || p.1 < 0.0 || p.0 > w || p.1 > h {
-            return Err("That point is outside the page (in the black padding of the screenshot). Look again and pick a point on the page.".into());
+        let mut p = (x / 1000.0 * side, y / 1000.0 * side);
+        // Near-edge misses (within 2% of the side) clamp onto the page: bottom-of-page targets like a
+        // message box sit exactly there, and rejecting them cost a full re-observe each time.
+        let slack = side * 0.02;
+        if p.0 >= -slack && p.0 <= w + slack && p.1 >= -slack && p.1 <= h + slack {
+            p = (p.0.clamp(1.0, (w - 1.0).max(1.0)), p.1.clamp(1.0, (h - 1.0).max(1.0)));
+            return Ok(p);
         }
-        Ok(p)
+        Err(format!(
+            "That point is outside the page, in the black padding of the square-padded screenshot. For this page the valid grid is x 0-{:.0}, y 0-{:.0} (the content does not fill the square); pick a point inside that range, preferring a ref when one exists.",
+            w / side * 1000.0,
+            h / side * 1000.0
+        ))
     }
 
     async fn call(&self, r: usize, f: &str, args: Vec<Value>) -> Result<Value, String> {
@@ -728,11 +762,20 @@ impl Web {
     /// Describes what pressing Enter in the focused field would do, if that is risky: submit a form whose submit
     /// button is risky, or send from a text box outside a form (social sites post on Enter). Search boxes are exempt.
     async fn risky_enter(&self) -> Result<String, String> {
+        // In a detected canvas/document editor (Excalidraw, Docs) Enter commits the text object;
+        // it does not send anything. Asking there was pure friction. Chat/message boxes are not
+        // editors, so their Enter-to-send gate is unchanged.
+        // Only a real canvas editor (large canvas / Excalidraw), never a chat textarea: the
+        // generic editor probe also matches Messenger's message box, whose Enter must gate.
+        if self.canvas_editor && !self.sensitive {
+            return Ok(String::new());
+        }
         let r = self.eval(RISKY_ENTER).await?;
         if r.is_null() {
             return Ok(String::new());
         }
-        let label = r["label"].as_str().unwrap_or("").to_string();
+        let label = r["label"].as_str().unwrap_or("").trim().to_string();
+        let label = if label.is_empty() { "text box".to_string() } else { label };
         Ok(if r["kind"] == "box" {
             format!("Press Enter to send in \"{label}\"")
         } else if safety::is_risky(&label) {
@@ -774,14 +817,20 @@ impl Web {
         let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
         let (x, y) = (b.x + b.w * fx, b.y + b.h * fy);
         let gated = !info["isLink"].as_bool().unwrap_or(false);
-        if let Some(declined) =
-            self.approach_gated(gate, gated, &format!("Click \"{label}\""), info["risky"].as_bool().unwrap_or(false), frame, x, y, Some(b)).await?
-        {
+        let risky = (info["risky"].as_bool().unwrap_or(false) || safety::is_risky(&label)) && !opens_share_dialog(&label);
+        if let Some(declined) = self.approach_gated(gate, gated, &format!("Click \"{label}\""), risky, frame, x, y, Some(b)).await? {
             return Ok(declined);
         }
         let before_sig = self.signature().await;
-        let before_frame = if gate.vision_on() { self.frame_with_pointer().await.ok() } else { None };
-        let aim_note = self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (x, y)).await;
+        // Vision checks cost seconds per click (5.4s median in the smoke test). Ref clicks on a known,
+        // ordinary label are element-exact, so aim/change vision runs only for risky or unknown targets.
+        let check_vision = gate.vision_on() && (risky || label.trim().is_empty() || is_external(&format!("Click \"{label}\"")));
+        let before_frame = if check_vision { self.frame_with_pointer().await.ok() } else { None };
+        let aim_note = if check_vision { self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (x, y)).await } else { None };
+        if let Some(n) = &aim_note {
+            // A known-bad aim on a risky/unknown target must not click: re-observe instead.
+            return Ok(format!("Not clicked: {n} Observe again and pick the exact ref; do not claim this was clicked."));
+        }
         self.mouse_click(x, y, right, if double { 2 } else { 1 }, None).await?;
         let via = if s("overlay").is_empty() { String::new() } else { format!(" (through \"{}\" layered on top)", s("overlay")) };
         let kind = if double {
@@ -798,10 +847,6 @@ impl Web {
             && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
         {
             out += " Screen check: the screen does not visibly look as intended after this action; look again.";
-        }
-        if let Some(n) = aim_note {
-            out += " ";
-            out += &n;
         }
         Ok(out)
     }
@@ -865,12 +910,17 @@ impl Web {
             ))
             .await?;
         let label = label.as_str().unwrap_or("").to_string();
-        if let Some(declined) = self.approach_gated(gate, true, &format!("Click \"{label}\""), safety::is_risky(&label), frame, cx, cy, None).await? {
+        let risky = safety::is_risky(&label) && !opens_share_dialog(&label);
+        if let Some(declined) = self.approach_gated(gate, true, &format!("Click \"{label}\""), risky, frame, cx, cy, None).await? {
             return Ok(declined);
         }
         let before = self.signature().await;
         let before_frame = if gate.vision_on() { self.frame_with_pointer().await.ok() } else { None };
         let aim_note = self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (cx, cy)).await;
+        if let Some(n) = &aim_note {
+            // Grid points are where grounding goes wrong; a bad aim means do not click there.
+            return Ok(format!("Not clicked: {n} Observe again, prefer the element ref, and do not claim this was clicked."));
+        }
         self.mouse_click(cx, cy, right, if double { 2 } else { 1 }, None).await?;
         let mut out = self.after(format!("Clicked at {},{}.", cx.round(), cy.round()), before).await?;
         self.note_result(cx, cy).await;
@@ -879,10 +929,6 @@ impl Web {
             && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
         {
             out += " Screen check: the screen does not visibly look as intended after this action; look again.";
-        }
-        if let Some(n) = aim_note {
-            out += " ";
-            out += &n;
         }
         Ok(out)
     }
@@ -933,15 +979,19 @@ impl Web {
         };
         let before = self.signature().await;
         self.move_to(from_pt.0, from_pt.1, 0).await?;
+        // Hover dwell so selection handles/tool state register before the press.
+        tokio::time::sleep(pointer::speed().hover_dwell() + Duration::from_millis(120)).await;
         self.b
             .send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mousePressed", "x": from_pt.0, "y": from_pt.1, "button": "left", "buttons": 1, "clickCount": 1 }),
             )
             .await?;
-        tokio::time::sleep(pointer::speed().pacing()).await;
+        // Press dwell: moving instantly reads as a click and canvas apps drop the grab.
+        tokio::time::sleep(pointer::speed().pacing() + Duration::from_millis(160)).await;
         self.move_to(to_pt.0, to_pt.1, 1).await?;
-        tokio::time::sleep(pointer::speed().pacing()).await;
+        // Settle on the drop point before releasing so the app commits the drop.
+        tokio::time::sleep(pointer::speed().pacing() + Duration::from_millis(140)).await;
         self.b
             .send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": to_pt.0, "y": to_pt.1, "button": "left", "buttons": 0, "clickCount": 1 }))
             .await?;
@@ -1016,8 +1066,16 @@ impl Web {
                 return Ok(declined);
             }
         }
+        let before = self.signature().await;
         self.press_key(key).await?;
-        self.after(format!("Pressed {key}."), None).await
+        let out = self.after(format!("Pressed {key}."), None).await?;
+        // A sent key is not proof it did anything (Alt+Space+n claimed minimize eight times).
+        // Only an observed page change verifies it; otherwise say so plainly.
+        if before.is_some() && self.signature().await == before {
+            Ok(format!("{out} (Sent, not verified: the page did not visibly change. Observe before telling the user it worked.)"))
+        } else {
+            Ok(out)
+        }
     }
 
     pub async fn scroll(&mut self, r: Option<usize>, point: Option<(f64, f64)>, up: Option<bool>) -> Result<String, String> {
@@ -1210,7 +1268,8 @@ impl Web {
     }
 
     pub async fn switch_tab(&mut self, index: usize) -> Result<String, String> {
-        let tab = self.b.all_tabs().await?.into_iter().nth(index).ok_or(format!("No tab {index}."))?;
+        let tabs = self.b.all_tabs().await?;
+        let tab = tabs.get(index).cloned().ok_or_else(|| no_tab(index, &tabs))?;
         self.b.adopt(&tab.target_id).await?;
         self.pos = None;
         Ok(format!("Now working in tab {index}: {}.", tab.title))
@@ -1246,7 +1305,7 @@ impl Web {
 
     pub async fn close_tab(&mut self, gate: &Gate, index: usize) -> Result<String, String> {
         let tabs = self.b.all_tabs().await?;
-        let tab = tabs.get(index).ok_or(format!("No tab {index}."))?.clone();
+        let tab = tabs.get(index).ok_or_else(|| no_tab(index, &tabs))?.clone();
         // Closing a tab the user opened can lose their work.
         if !tab.own
             && let Some(declined) =
@@ -1293,6 +1352,19 @@ mod tests {
         assert_eq!(normalize_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
         assert_eq!(normalize_url("example.com"), "https://example.com");
         assert_eq!(normalize_url("https://x.dev/a"), "https://x.dev/a");
+    }
+
+    #[test]
+    fn share_dialog_and_no_tab_messages() {
+        assert!(opens_share_dialog("Share"));
+        assert!(opens_share_dialog(" share… "));
+        assert!(!opens_share_dialog("Share now"));
+        assert!(!opens_share_dialog("Share post"));
+        assert!(!is_external("Click \"Share\""));
+        assert!(is_external("Click \"Send\""));
+        let tabs = vec![crate::cdp::Tab { own: true, target_id: "1".into(), title: "YouTube".into(), url: "https://youtube.com".into() }];
+        let e = no_tab(17, &tabs);
+        assert!(e.contains("1 tab(s)") && e.contains("0: YouTube"), "{e}");
     }
 
     #[test]

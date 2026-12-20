@@ -33,7 +33,25 @@ static AFFIRM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(yes|yeah|y
 static KNOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:don'?t|do not) know\b").unwrap());
 
 pub fn is_risky(label: &str) -> bool {
+    // A plain "Share" button only opens a share sheet; the actual send/post step stays gated.
+    // "Share now"/"Share post" can act immediately and remain risky.
+    if matches!(label.trim().trim_end_matches(['.', '…']).to_lowercase().as_str(), "share" | "share...") {
+        return false;
+    }
     RISKY.is_match(label)
+}
+
+/// Approval summaries must never dangle ("Enter in " with an empty target in the smoke test):
+/// fill the missing object so the user knows what they are approving.
+pub fn clean_action(action: &str) -> String {
+    let a = action.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = a.to_lowercase();
+    for suffix in [" in", " on", " to", " for", " with"] {
+        if lower.ends_with(suffix) {
+            return format!("{a} the focused text box");
+        }
+    }
+    if a.is_empty() { "Do this action".into() } else { a }
 }
 
 /// How an action *feels* to the user, for presentation only — tiers never change whether a gate asks.
@@ -444,6 +462,7 @@ impl Gate {
     /// If the voice model repeats the same request right after the user said yes (it re-issues the call that the
     /// user's speech cancelled), the pending grant for that exact action is kept and the prompt is not shown again.
     pub async fn confirm(&self, summary: &str, scope: String) -> bool {
+        let summary = &clean_action(summary);
         let fp = fingerprint(&scope, summary);
         if self.approvals.approved_within(&fp, RETRY_APPROVAL) {
             let g = self.granted.lock().unwrap();
@@ -517,6 +536,7 @@ impl Gate {
     }
 
     async fn gate_tier(&self, action: &str, scope: &str, place: &str, tier: Tier) -> Option<String> {
+        let action = &clean_action(action);
         let fp = fingerprint(scope, action);
         let grant = self.granted.lock().unwrap().take();
         if grant.is_some_and(|g| Instant::now() < g.until && g.fp == fp) {
@@ -615,7 +635,10 @@ pub fn classify(c: &ActionContext) -> RiskCategory {
         "entire folder",
         ".exe",
     ];
-    if c.external || c.permanent || c.sensitive || external_words.iter().any(|w| a.contains(w)) || permanent_words.iter().any(|w| a.contains(w)) {
+    // Exact "Share" only opens a share dialog; the send/post step inside still gates.
+    let share_dialog = matches!(a.trim(), "click \"share\"" | "click \"share…\"" | "click \"share...\"");
+    let external_word = external_words.iter().any(|w| a.contains(w) && !(share_dialog && *w == "share"));
+    if c.external || c.permanent || c.sensitive || external_word || permanent_words.iter().any(|w| a.contains(w)) {
         return RiskCategory::ExplicitApproval;
     }
     let delete = a.contains("delete") || a.contains("remove") || a.contains("erase") || a.contains("clear");
@@ -698,10 +721,11 @@ pub fn classify(c: &ActionContext) -> RiskCategory {
 /// "on example.com/page" for URLs, "in <window>" for apps.
 pub fn place(scope: &str, window: &str) -> String {
     if scope.starts_with("app:") {
-        format!("in {window}")
+        if window.trim().is_empty() { "in the app".into() } else { format!("in {window}") }
     } else {
         let s = scope.trim_start_matches("https://").trim_start_matches("http://");
-        format!("on {}", s.split(['?', '#']).next().unwrap_or(s))
+        let s = s.split(['?', '#']).next().unwrap_or(s).trim();
+        if s.is_empty() { "in Chrome".into() } else { format!("on {s}") }
     }
 }
 
@@ -709,6 +733,17 @@ pub fn place(scope: &str, window: &str) -> String {
 mod tests {
     use super::*;
     use std::future::Future;
+
+    #[test]
+    fn share_opens_dialog_but_share_now_is_risky() {
+        assert!(!is_risky("Share"));
+        assert!(!is_risky(" share… "));
+        assert!(is_risky("Share now"));
+        assert!(is_risky("Share post"));
+        assert!(is_risky("Send"));
+        assert_eq!(clean_action("Press Enter to send in "), "Press Enter to send in the focused text box");
+        assert_eq!(clean_action("Click \"Send\""), "Click \"Send\"");
+    }
 
     #[test]
     fn context_policy_auto_edits_canvas_but_not_external_or_permanent() {
@@ -775,7 +810,8 @@ mod tests {
             "Comment",
             "Tweet",
             "Repost",
-            "Share",
+            "Share now",
+            "Share post",
             "Send message",
             "Delete my data",
             "Subscribe",
@@ -784,7 +820,7 @@ mod tests {
         ] {
             assert!(is_risky(l), "{l}");
         }
-        for l in ["Search", "Add to cart", "Next", "Sign in", "Save draft", "Load more comments?", "Open"] {
+        for l in ["Search", "Add to cart", "Next", "Sign in", "Save draft", "Load more comments?", "Open", "Share", "Share…"] {
             assert!(!is_risky(l), "{l}");
         }
         for l in ["Don't save", "Don’t save", "Discard changes", "Uninstall", "Empty Recycle Bin", "Sign out", "Shut down", "Send"] {

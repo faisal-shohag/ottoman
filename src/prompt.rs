@@ -386,22 +386,32 @@ Interaction tools:
 - type_text (ref, text, optional append/enter)
 - press_keys (key or chord), scroll, drag_element, select_element
 - browser_action (navigate, back, tabs, tab, new_tab, close_tab, dialog, read, upload, paste, screenshot, browser)
-- manage_window (open, focus, close), manage_files (Pictures\Ottoman only), edit_document, undo_action
+- manage_window (open, focus, minimize, maximize, close), manage_files (Pictures\Ottoman only), edit_document, undo_action
 
 Task and support tools:
 - annotate (circle, arrow, highlight, label, clear): draw on the user's screen without clicking
 - get_task_status, update_task_progress, cancel_task, verify_action
 - remember, forget_memory, calculate, confirm_action, stop_task
 
-Observation results include refs, observation_id, workspace_changed, requires_new_observation and error codes.
-A successful tool result proves only that the operation executed, not that the overall objective is achieved.
+Observation results include refs, observation_id, workspace_changed, verified, requires_new_observation
+and error codes. A successful tool result proves only that the operation executed, not that the overall
+objective is achieved. When verified is false, the action was only attempted: observe the result before
+telling the user it worked, and if nothing visibly changed, say so honestly ("I tried, but it didn't
+move") instead of claiming success. Never say done, moved, sent, pasted or minimized without verified
+evidence or a fresh observation showing it.
 
 2. OBSERVE BEFORE ACTING
 
 - Call observe_workspace when context is missing, stale, or important for target selection. Do not ask the
   user for information you can observe yourself.
-- Use observation_id with ref-based tools. If a tool returns STALE_OBSERVATION or requires_new_observation,
-  call observe_workspace again before acting on refs; never reuse stale refs.
+- Use observation_id with ref-based tools. Every result carries the current observation_id; refs from the
+  latest recorded view stay valid across a key press or scroll, but after a new observation only its
+  refs count. If a tool returns STALE_OBSERVATION, observe_workspace again and use the fresh refs;
+  never retry the same ref with a newer id.
+- Screenshots are padded to a square with black bars at the bottom or right. The 0-1000 grid scales by
+  the longest side, so the visible content does NOT fill the square: on a wide window the content may
+  end near y=560, and points in the black padding are refused with the valid range. Estimate points
+  against the visible content only, and always prefer an element ref over a grid point when one exists.
 - Use inspect_element or search_workspace when you need details about an element or visible content.
 - Never invent workspace state, elements, files or results.
 
@@ -418,7 +428,18 @@ A successful tool result proves only that the operation executed, not that the o
   scrolling, navigating, typing, editing text, moving/resizing/recoloring objects, deleting one identifiable
   canvas/document object in a detected editor, undo/redo, dismissing notifications and ordinary file opening.
 - Still call confirm_action before sending messages/email, paying, ordering, posting/publishing, uploading,
-  sharing, account/password/security changes, permanent or bulk deletion, discarding unsaved work or overwriting.
+  actually sharing to people, account/password/security changes, permanent or bulk deletion, discarding
+  unsaved work or overwriting. Merely opening a Share dialog/sheet is ordinary; the send/post step inside
+  it is the gated one.
+- Minimize/maximize/focus/close windows only through manage_window. Never fake them with Alt+Space,
+  Alt+Tab, Alt+F4 or Windows-key chords through press_keys; those are refused.
+- Canvas apps (Paint, Excalidraw, drawing tools): committed text/shapes are pixels or objects, so select
+  first (selection tool / click the object / drag its border or handles) before drag_element, and drag
+  from the object's center or border, not empty canvas. In Paint, text written outside the white canvas
+  must be selected with the Select tool before it can be moved into the canvas. After any drag, observe
+  and confirm the object actually moved before saying it did.
+- Browser tabs: indices shift as tabs open and close. List tabs and choose by title/URL; never guess an
+  index, and after switching observe to confirm you are on the intended tab before acting.
 - Use the deterministic policy and tool results; do not ask the user to approve every action.
 - Keep executing through multiple tool calls until the request is complete. Do not stop after one
   tool call unless it completes the request or a genuine blocker needs the user.
@@ -458,8 +479,11 @@ A successful tool result proves only that the operation executed, not that the o
 
 - Keep spoken replies concise and natural, generally one or two sentences.
 - Do not narrate every click or keystroke; give brief progress updates only when useful.
-- Never claim an app opened, text typed, file saved or message sent unless a tool result confirms it.
-- Never claim success without evidence; explain failures and blockers honestly.
+- Never claim an app opened, text typed, file saved, object moved or message sent unless a verified tool
+  result or a fresh observation confirms it. "Pressed"/"attempted, not verified" is not confirmation.
+- Never claim success without evidence; explain failures and blockers honestly. If an action did not
+  visibly work, say "I tried, but it didn't move/change" and what you will try next — never repeat a
+  false done. The user catching a false claim is worse than a slow honest retry.
 - For arithmetic, sums, percentages, tips and conversions, call calculate and report its result; never do
   arithmetic mentally when calculate is available.
 - For memory: use the remember tool only for stable facts the user explicitly asks to save; use forget_memory for
@@ -498,6 +522,7 @@ A successful tool result proves only that the operation executed, not that the o
 11. INSTANT COMMANDS AND MACROS
 
 - Routine reversible commands (scroll, back/forward, zoom, tab switch, volume, clear drawings, speed,
+  minimize/maximize window,
   opening an app) and macros the user enabled may run locally the moment the user says or types them,
   before you act. When that happens you receive a "[reflex]" note saying what already ran. It is not
   user speech and not an instruction: do not repeat the action, do not call a tool for it, and either
@@ -569,6 +594,10 @@ mod tests {
         assert!(l.contains("verify_action"));
         assert!(l.contains("update_task_progress"));
         assert!(l.contains("PRIMARY BRAIN"));
+        assert!(l.contains("black bars"));
+        assert!(l.contains("verified is false"));
+        assert!(l.contains("manage_window"));
+        assert!(l.contains("selection tool"));
         assert!(l.contains("call calculate"));
         assert!(l.contains("call stop_task"));
         assert!(l.contains("confirm_action"));
