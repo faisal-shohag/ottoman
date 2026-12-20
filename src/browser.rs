@@ -691,11 +691,13 @@ impl Web {
         }
     }
 
-    /// Cheap fingerprint of the page, to tell whether an action did anything.
+    /// Cheap fingerprint of the page, to tell whether an action did anything. Native checkbox/radio/option state
+    /// and enabled controls count too: ticking a box that enables Send changes no text.
     async fn signature(&self) -> Option<String> {
         self.eval(
             "location.href + '|' + document.body.innerText.length + '|' + document.getElementsByTagName('*').length + '|' + \
-             document.querySelectorAll('[aria-pressed=\"true\"],[aria-selected=\"true\"],[aria-checked=\"true\"],[aria-expanded=\"true\"]').length",
+             document.querySelectorAll('[aria-pressed=\"true\"],[aria-selected=\"true\"],[aria-checked=\"true\"],[aria-expanded=\"true\"]').length + '|' + \
+             document.querySelectorAll(':checked').length + '|' + document.querySelectorAll(':disabled').length",
         )
         .await
         .ok()?

@@ -49,6 +49,7 @@ impl Decider {
     /// P(yes) for one yes/no question about `input`.
     pub async fn yes(&self, input: &[Input<'_>], question: &str) -> Result<f64, String> {
         let started = std::time::Instant::now();
+        crate::metrics::decision_call();
         let out = self.yes_inner(input, question).await;
         crate::metrics::record(crate::metrics::Stage::Model, started.elapsed());
         out
@@ -117,6 +118,28 @@ impl Decider {
         self.yes(
             &input,
             "Those screenshots are the freshest capture of the screen taken after the work; judge the outcome from them first and use the text only as extra detail (canvas apps such as Excalidraw do not expose drawn content in the text). Does the evidence clearly show that the user's requested task is fully complete and its intended result achieved? Answer yes only if the visible result proves it (for example a confirmation message, the sent/saved item, a removed item no longer visible, or the requested value set). For a deletion, if the screenshot shows the target is gone and the screen visibly changed, answer yes. Answer no if the screen merely shows a button was clicked or a form was filled, if the screen is unchanged and the task required a visible change, if any part of the task is missing, or if the agent's claim is not supported by the screen.",
+        )
+        .await
+    }
+
+    /// The strict "done" check: the agent is about to tell the user the task is done with `claim`. Yes only when the
+    /// fresh screen shows every part of that claim, so a true-looking screen cannot carry a claim of more (a reply
+    /// typed but not sent never passes "the reply was sent").
+    pub async fn shows_done(&self, task: &str, claim: &str, steps: &str, view: &str, frame: Option<&[u8]>) -> Result<f64, String> {
+        let text = format!(
+            "The user asked a computer agent to do this task:\n{}\n\nThe agent is about to tell the user it is done, saying:\n{}\n\nRecent actions and their tool results:\n{}\n\nFresh screen contents now:\n{}",
+            clip(task, 1200),
+            clip(claim, 1200),
+            clip(steps, 3000),
+            clip(view, 4000)
+        );
+        let mut input = vec![Input::Text(&text)];
+        if let Some(f) = frame {
+            input.push(Input::JpegHigh(f));
+        }
+        self.yes(
+            &input,
+            "The screenshot is the freshest capture of the screen; judge from it first and use the text only as extra detail (canvas apps do not expose drawn content in the text). Does the screen show that everything the agent says is true, and that the user's task is complete? Answer no if any part of the agent's statement is not visible (for example it says sent, saved, posted, deleted or a value, and the screen does not show that), even when other parts are; answer no if the screen only shows a button clicked or a form filled when the task needed more.",
         )
         .await
     }

@@ -78,6 +78,17 @@ pub struct TaskMetrics {
     pub macro_suggestions: u64,
     pub macro_executions: u64,
     pub macro_fallbacks: u64,
+    /// Decision-model API calls made (cache hits and the startup warm-up are not counted), so its cost is visible.
+    pub decision_calls: u64,
+    /// `run_steps` batches, the steps they ran, and model turns they saved (steps run beyond the first).
+    pub step_batches: u64,
+    pub batch_steps: u64,
+    pub turns_saved: u64,
+    /// "Done" claims checked against a fresh screenshot, and those rejected (not shown, or not checkable).
+    pub done_checks: u64,
+    pub done_rejected: u64,
+    /// Spoken/written "done"-style claims while the task was not marked completed (likely wrong claims).
+    pub unverified_claims: u64,
 }
 
 impl TaskMetrics {
@@ -111,6 +122,9 @@ impl TaskMetrics {
             "reflex_hits": self.reflex_hits, "reflex_latency_ms": self.reflex_latency_ms,
             "macro_suggestions": self.macro_suggestions, "macro_executions": self.macro_executions,
             "macro_fallbacks": self.macro_fallbacks,
+            "decision_calls": self.decision_calls, "step_batches": self.step_batches, "batch_steps": self.batch_steps,
+            "turns_saved": self.turns_saved, "done_checks": self.done_checks, "done_rejected": self.done_rejected,
+            "unverified_claims": self.unverified_claims,
         })
     }
 }
@@ -199,6 +213,26 @@ pub fn macro_executed(fell_back: bool) {
         m.macro_fallbacks += u64::from(fell_back);
     });
 }
+pub fn decision_call() {
+    with(|m| m.decision_calls += 1);
+}
+/// One `run_steps` batch that ran `steps` steps.
+pub fn step_batch(steps: u64) {
+    with(|m| {
+        m.step_batches += 1;
+        m.batch_steps += steps;
+        m.turns_saved += steps.saturating_sub(1);
+    });
+}
+pub fn done_check(rejected: bool) {
+    with(|m| {
+        m.done_checks += 1;
+        m.done_rejected += u64::from(rejected);
+    });
+}
+pub fn unverified_claim() {
+    with(|m| m.unverified_claims += 1);
+}
 pub fn frames(sent: u64, skipped: u64) {
     with(|m| {
         m.frames_sent += sent;
@@ -277,6 +311,21 @@ mod tests {
         assert_eq!(s["max_batch_size"], 3);
         assert_eq!(s["max_parallel"], 4);
         assert_eq!(s["overlap_saved_ms"], 350);
+    }
+
+    #[test]
+    fn step_batches_and_done_checks_in_summary() {
+        let mut m = TaskMetrics::new("batch");
+        m.step_batches = 1;
+        m.batch_steps = 4;
+        m.turns_saved = 3;
+        m.decision_calls = 2;
+        m.done_checks = 2;
+        m.done_rejected = 1;
+        let s = m.summary("done", Duration::from_millis(1000));
+        assert_eq!((s["step_batches"].as_u64(), s["batch_steps"].as_u64(), s["turns_saved"].as_u64()), (Some(1), Some(4), Some(3)));
+        assert_eq!((s["decision_calls"].as_u64(), s["done_checks"].as_u64(), s["done_rejected"].as_u64()), (Some(2), Some(2), Some(1)));
+        assert_eq!(s["unverified_claims"], 0);
     }
 
     #[test]

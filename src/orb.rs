@@ -149,6 +149,7 @@ pub fn step_label(tool: &str) -> &'static str {
         "navigate" | "new_tab" | "go_back" => "Opening the page",
         "open_app" => "Opening the app",
         "verify_action" => "Checking it worked",
+        "run_steps" => "Working through the steps",
         "wait_for" => "Waiting for the page",
         "confirm_action" => "Waiting for your OK",
         "annotate" => "Showing you",
