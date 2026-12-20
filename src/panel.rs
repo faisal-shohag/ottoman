@@ -462,8 +462,8 @@ mod tests {
         // Top-left corner clamps inside.
         let (x, y, ..) = card_rect((0, 0), screen);
         assert!(x >= 8 && y >= 8);
-        // Tiny screen still clamps to the margin.
+        // Tiny screen: flips up-left, then clamps to the margin.
         let (x, y, ..) = card_rect((100, 100), (400, 300));
-        assert_eq!((x, y), (8, 108));
+        assert_eq!((x, y), (8, 8));
     }
 }
