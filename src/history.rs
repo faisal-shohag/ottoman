@@ -1,5 +1,5 @@
 //! Task history: successful tasks with their steps, kept locally in `%APPDATA%\Ottoman\history.json` (bounded).
-//! Used to show similar past step sequences to the planner and simple time-of-week routines to a fresh voice
+//! Used to show similar past step sequences to the model and simple time-of-week routines to a fresh voice
 //! session. Past steps and approvals are reference only; screens change and irreversible steps always ask again.
 
 use std::{

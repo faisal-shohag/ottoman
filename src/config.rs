@@ -12,7 +12,7 @@ pub struct Decider {
     pub risk: bool,
     /// Let the decision model read the user's spoken answer to an approval (the "no" regex still wins).
     pub approval: bool,
-    /// After each action, ask whether the screen shows it worked; the answer goes back to the planner.
+    /// After each action, ask whether the screen shows it worked; the answer goes back to the model.
     pub check: bool,
 }
 
@@ -27,7 +27,9 @@ impl Default for Decider {
 pub struct Config {
     /// Gemini Live model that talks with the user.
     pub model: String,
-    /// Model that looks at the screen and writes commands.
+    /// Deprecated: the planner model is gone (single brain). Kept so old config.toml files still load;
+    /// ignored and no longer written back.
+    #[serde(skip_serializing)]
     pub planner_model: String,
     /// Gemini Decisions API model.
     pub decision_model: String,

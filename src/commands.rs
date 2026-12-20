@@ -1,4 +1,4 @@
-//! The planner's command language: one command per line, e.g. `click #12`, `type #4 "hello" enter`,
+//! The executor's command language (structured tools build these; text lines remain for tests/benchmarks): one command per line, e.g. `click #12`, `type #4 "hello" enter`,
 //! `press Control+S`, `open "Notepad"`. Refs (`#N`) come from the latest view; `X Y` points are on the 0-1000 grid
 //! of the latest screenshot.
 

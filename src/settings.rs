@@ -54,15 +54,13 @@ pub struct ModelInfo {
 pub struct Catalog {
     /// `bidiGenerateContent` (Gemini Live).
     pub live: Vec<ModelInfo>,
-    /// `generateContent` (the planner).
-    pub planner: Vec<ModelInfo>,
     /// `createDecision` (the yes/no safety judge).
     pub decision: Vec<ModelInfo>,
 }
 
 impl Catalog {
     pub fn len(&self) -> usize {
-        self.live.len() + self.planner.len() + self.decision.len()
+        self.live.len() + self.decision.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -85,30 +83,6 @@ pub fn default_catalog() -> Catalog {
             m("gemini-2.5-flash-native-audio-latest", "Gemini 2.5 Flash Native Audio Latest"),
             m("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio Preview 12-2025"),
             m("gemini-2.5-flash-native-audio-preview-09-2025", "Gemini 2.5 Flash Native Audio Preview 09-2025"),
-        ],
-        planner: vec![
-            m("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"),
-            m("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-            m("gemini-3.8-flash", "Gemini 3.8 Flash"),
-            m("gemini-3.7-flash", "Gemini 3.7 Flash"),
-            m("gemini-3.6-flash", "Gemini 3.6 Flash"),
-            m("gemini-3.5-flash", "Gemini 3.5 Flash"),
-            m("gemini-3.1-flash-lite-preview", "Gemini 3.1 Flash Lite Preview"),
-            m("gemini-3-flash-preview", "Gemini 3 Flash Preview"),
-            m("gemini-flash-latest", "Gemini Flash Latest"),
-            m("gemini-flash-lite-latest", "Gemini Flash-Lite Latest"),
-            m("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
-            m("gemini-pro-latest", "Gemini Pro Latest"),
-            m("gemini-2.5-pro", "Gemini 2.5 Pro"),
-            m("gemini-2.5-flash", "Gemini 2.5 Flash"),
-            m("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"),
-            m("gemini-4-argon", "Gemini 4 Argon"),
-            m("gemini-4-carbon", "Gemini 4 Carbon"),
-            m("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-            m("gemini-4-neon", "Gemini 4 Neon"),
-            m("gemini-omni-flash-preview", "Gemini Omni Flash Preview"),
-            m("gemini-omni-1.1-flash", "Gemini Omni 1.1 Flash"),
-            m("gemini-omni-1.2-flash", "Gemini Omni 1.2 Flash"),
         ],
         decision: vec![m("gemini-decision-2", "Gemini Decision 2"), m("gemini-decision-1", "Gemini Decision 1")],
     }
@@ -139,7 +113,7 @@ fn supported(id: &str) -> bool {
     !SKIP.iter().any(|word| id.contains(word))
 }
 
-/// Turns a `ListModels` response into the three role lists.
+/// Turns a `ListModels` response into the two role lists.
 pub fn parse_catalog(v: &Value) -> Catalog {
     let mut c = Catalog::default();
     for model in v["models"].as_array().into_iter().flatten() {
@@ -156,9 +130,6 @@ pub fn parse_catalog(v: &Value) -> Catalog {
         };
         if methods.contains(&"bidiGenerateContent") {
             push(&mut c.live);
-        }
-        if methods.contains(&"generateContent") {
-            push(&mut c.planner);
         }
         if methods.contains(&"createDecision") {
             push(&mut c.decision);
@@ -220,7 +191,6 @@ enum Key {
     Echo,
     Voice,
     Live,
-    Planner,
     Decision,
     Pointer,
     ChromeCursor,
@@ -297,13 +267,6 @@ const ROWS: &[Row] = &[
     },
     Row { page: 1, key: Key::Voice, kind: Kind::Combo, title: "Ottoman's voice", desc: "Applies to the next conversation." },
     Row { page: 2, key: Key::Live, kind: Kind::Combo, title: "Voice model (Live)", desc: "Talks and listens to you." },
-    Row {
-        page: 2,
-        key: Key::Planner,
-        kind: Kind::Combo,
-        title: "Planner model",
-        desc: "Looks at the screen and decides each step. Fast models feel snappier.",
-    },
     Row { page: 2, key: Key::Decision, kind: Kind::Combo, title: "Safety model", desc: "Answers quick yes-or-no safety questions." },
     Row { page: 3, key: Key::Pointer, kind: Kind::Switch, title: "Ottoman's pointer", desc: "A teal pointer glides to whatever Ottoman clicks in your apps." },
     Row {
@@ -462,8 +425,8 @@ struct State {
     scale: f32,
     ctls: Vec<Ctl>,
     switches: Vec<(HWND, Key, bool)>,
-    /// Model ids behind the Live, Planner and Decision dropdowns.
-    ids: [Vec<String>; 3],
+    /// Model ids behind the Live and Decision dropdowns.
+    ids: [Vec<String>; 2],
     voices: Vec<String>,
     fonts: Vec<HFONT>,
     status: String,
@@ -626,7 +589,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
         let ctl_x = x0 + card_w - 20.0 - CTL_W;
         let mut ctls = vec![];
         let mut switches = vec![];
-        let mut ids: [Vec<String>; 3] = Default::default();
+        let mut ids: [Vec<String>; 2] = Default::default();
         let mut voices = vec![];
         for (r, row) in ROWS.iter().enumerate() {
             let top = row_top(row_index(r));
@@ -682,8 +645,7 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                             fill_combo(h, &voices, at);
                         }
                         Key::Live => ids[0] = fill_models(h, &builtin.live, &c.model),
-                        Key::Planner => ids[1] = fill_models(h, &builtin.planner, &c.planner_model),
-                        Key::Decision => ids[2] = fill_models(h, &builtin.decision, &c.decision_model),
+                        Key::Decision => ids[1] = fill_models(h, &builtin.decision, &c.decision_model),
                         _ => {}
                     }
                     h
@@ -783,7 +745,7 @@ fn ctl(st: &State, key: Key) -> HWND {
 
 /// Repopulates the model dropdowns from `cat`, keeping whatever is selected.
 fn refill(st: &mut State, cat: &Catalog) {
-    for (i, (key, list)) in [(Key::Live, &cat.live), (Key::Planner, &cat.planner), (Key::Decision, &cat.decision)].into_iter().enumerate() {
+    for (i, (key, list)) in [(Key::Live, &cat.live), (Key::Decision, &cat.decision)].into_iter().enumerate() {
         let cb = ctl(st, key);
         let pick = combo_index(cb).and_then(|j| st.ids[i].get(j).cloned()).unwrap_or_default();
         st.ids[i] = fill_models(cb, list, &pick);
@@ -823,11 +785,10 @@ fn save(st: &mut State) -> Result<(), String> {
     if let Some(v) = combo_index(ctl(st, Key::Voice)).and_then(|i| st.voices.get(i)) {
         c.voice = v.clone();
     }
-    for (i, key) in [Key::Live, Key::Planner, Key::Decision].into_iter().enumerate() {
+    for (i, key) in [Key::Live, Key::Decision].into_iter().enumerate() {
         if let Some(id) = combo_index(ctl(st, key)).and_then(|j| st.ids[i].get(j)).cloned() {
             match key {
                 Key::Live => c.model = id,
-                Key::Planner => c.planner_model = id,
                 _ => c.decision_model = id,
             }
         }
@@ -1237,9 +1198,8 @@ mod tests {
         let cat = default_catalog();
         let d = Config::default();
         assert!(cat.live.iter().any(|m| m.id == d.model));
-        assert!(cat.planner.iter().any(|m| m.id == d.planner_model));
         assert!(cat.decision.iter().any(|m| m.id == d.decision_model));
-        assert!(cat.len() > 20);
+        assert!(cat.len() > 5);
     }
 
     #[test]
@@ -1261,7 +1221,6 @@ mod tests {
         });
         let c = parse_catalog(&v);
         assert_eq!(c.live.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-3.8-live"]);
-        assert_eq!(c.planner.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-3.8-flash"]);
         assert_eq!(c.decision.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-decision-2"]);
         assert!(parse_catalog(&json!({ "models": [] })).is_empty());
         assert!(parse_catalog(&json!({})).is_empty());

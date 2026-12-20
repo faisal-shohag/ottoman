@@ -5,7 +5,7 @@
 //! its spoken words, the step it just did, or the approval it is waiting for.
 //!
 //! It is a layered window drawn in software (per-pixel alpha; text is drawn by GDI into a mask), never takes focus,
-//! and is excluded from screen captures so the planner's screenshots never show it. Transparent pixels let clicks
+//! and is excluded from screen captures so the model's screenshots never show it. Transparent pixels let clicks
 //! through. Ripples follow the live mic and speaker loudness.
 
 use std::{
@@ -251,7 +251,7 @@ pub fn show(audio: Audio, at: Option<(i32, i32)>, events: mpsc::Sender<OrbEvent>
             ..Default::default()
         };
         RegisterClassW(&class);
-        // No title: it stays out of the window list the planner sees.
+        // No title: it stays out of the window list the model sees.
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("OttomanOrb"),

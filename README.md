@@ -53,7 +53,6 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | Setting | Meaning |
 | --- | --- |
 | `model` | Live voice model (default `gemini-3.8-live`; `GEMINI_MODEL` seeds it on the first run only) |
-| `planner_model` | Model that reads the screen and writes commands (default `gemini-3.8-flash`) |
 | `decision_model` | Yes/no judge for risk, spoken answers and "did that work?" (default `gemini-decision-2`) |
 | `voice`, `user_name` | Voice and the name Ottoman calls you |
 | `show_cursor` | Draw Ottoman's pointer on pages it works on |
@@ -66,20 +65,18 @@ Screenshots and files for uploads live in **Pictures\Ottoman** (tray: **Open Pic
 
 ## 🧠 How it works
 
-Ottoman uses three models:
+Ottoman uses two models:
 
-1. **Gemini Live** talks with you. When you ask for something on the computer, it calls a single `act` tool with the whole task.
-2. **The planner** carries out the task. Each turn it sees:
-   - the task and the steps so far
-   - the open windows
-   - the current view as `[ref]` lines: a page's accessibility tree, or an app's UI Automation tree
-   - a screenshot
-
-   It replies with one command per line, such as `click #12`, `type #4 "hello" enter` or `open "Notepad"`. Each command runs as soon as its line has streamed in.
-3. **The decision model** answers yes/no questions:
+1. **Gemini Live** is the only brain. It talks with you and calls structured tools directly:
+   observe the workspace (accessibility `[ref]` lines plus a screenshot, and live frames while a task
+   runs), click, type, scroll, open apps, annotate the screen, and verify the result.
+2. **The decision model** answers yes/no questions:
    - Is this click irreversible?
    - Did the user's "sure, go on" mean yes?
    - Did that step work?
+
+Every task logs a `timing: task {...}` summary (per-stage ms, round trips, approvals asked, time waiting
+on you), and `cargo test --test benchmark -- --ignored --nocapture` runs the fixed demo-site benchmark.
 
 Safety does not depend on the models. Clicks on Pay, Send, Delete and similar labels always ask first. Password fields are never typed into, read or captured. Terminals, the Registry Editor, Task Manager, UAC prompts and admin windows are off limits.
 
@@ -114,7 +111,7 @@ pwsh scripts/release.ps1 0.3.0         # on clean main: bump, commit, tag; then 
 | --- | --- |
 | `src/main.rs`, `src/tray.rs` | Startup, tray, hotkey, notifications, message loop |
 | `src/gemini.rs`, `src/audio.rs` | Live session (raw WebSocket) and mic/speaker (cpal) |
-| `src/planner.rs`, `src/commands.rs` | Planner loop and the command language |
+| `src/tools.rs`, `src/commands.rs`, `src/metrics.rs` | Structured Live tools, the executor command language, per-task timing/experience metrics |
 | `src/hands.rs` | Builds the view and routes each command to the browser, an app or the screen |
 | `src/browser.rs`, `src/cdp.rs`, `src/snapshot.rs`, `src/chrome.rs` | Chrome over CDP |
 | `src/desktop.rs`, `src/input.rs` | UI Automation, and real input for Drive mode |

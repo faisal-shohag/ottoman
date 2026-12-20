@@ -19,7 +19,6 @@ use ottoman::{
     gemini::{self, Command},
     hands::Hands,
     hooks, orb,
-    planner::{Gemini, PlanGate, Planner},
     safety::{Abort, Approvals, Gate, Takeover},
     settings,
     task::TaskManager,
@@ -102,32 +101,10 @@ fn main() {
         let hands = Arc::new(tokio::sync::Mutex::new(
             Hands::new(cfg.clone(), gate.clone(), abort.clone(), takeover.clone()).with_workspace(workspace.clone()).with_frame_gate(frame_gate.clone()),
         ));
-        let (k, cfg2, ui2) = (key.clone(), cfg.clone(), ui.clone());
-        let mem = memory.clone();
-        let hist = history.clone();
-        let plan_gate = Arc::new(PlanGate::default());
-        let gate_for_planner = plan_gate.clone();
-        let planner = Arc::new(move || {
-            let c = cfg2.lock().unwrap().clone();
-            let ui3 = ui2.clone();
-            Planner {
-                model: Arc::new(Gemini::new(k.clone(), c.planner_model.clone())),
-                system: ottoman::prompt::planner(&c.user_name),
-                check: c.decider.check.then(|| Decider::new(k.clone(), c.decision_model.clone())),
-                progress: Arc::new(move |line: &str| {
-                    ui3.status(format!("Working · {line}"));
-                    ui3.send(UiEvent::Caption(line.to_string()));
-                }),
-                memory: Some(mem.clone()),
-                history: Some(hist.clone()),
-                plan_gate: gate_for_planner.clone(),
-            }
-        });
         gemini::start(gemini::Deps {
             key: key.clone(),
             cfg: cfg.clone(),
             hands,
-            planner,
             approvals: approvals.clone(),
             gate: gate.clone(),
             abort: abort.clone(),

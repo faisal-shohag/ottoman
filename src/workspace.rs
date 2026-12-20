@@ -72,7 +72,7 @@ impl WorkspaceContext {
     }
 
     /// A web page observation. `editor`, `sensitive` come from structural DOM probes. An empty selection or focus
-    /// keeps what was already observed for the same page (observations happen before every planner turn).
+    /// keeps what was already observed for the same page (observations happen before acting).
     pub fn observe_web(&mut self, title: &str, url: &str, editor: bool, sensitive: bool, focused: Option<ElementInfo>, selected: Vec<ElementInfo>) {
         let key = format!("web\n{url}");
         self.switch(&key);
@@ -229,7 +229,7 @@ impl WorkspaceContext {
         None
     }
 
-    /// Compact reference-only block for the Live and planner prompts.
+    /// Compact reference-only block for the Live prompt.
     pub fn prompt_block(&self) -> Option<String> {
         let mut lines: Vec<String> = vec![];
         if let Some(a) = &self.app {

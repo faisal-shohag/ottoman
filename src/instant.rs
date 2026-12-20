@@ -1,6 +1,6 @@
 //! Instant commands: a few short requests ("scroll down", "go back", "press enter", "open Notepad") become command
-//! lines without a planner turn. They run through `Hands` like any planner line, so every safety gate still applies.
-//! Anything longer, or that reads like a task ("open the settings and turn on dark mode"), goes to the planner.
+//! lines without a model turn. Currently unused by the Live path (kept for the local reflex layer);
+//! when wired in they must run through `Hands` so every safety gate still applies.
 
 use std::sync::LazyLock;
 
@@ -13,11 +13,11 @@ static EDGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:scroll|go)\
 static BACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:go\s+)?back(?:\s+a\s+page)?$").unwrap());
 static PRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:press|hit)\s+(?:the\s+)?([a-z0-9+ ]{1,30}?)(?:\s+key)?$").unwrap());
 static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:open|launch|start)\s+(?:the\s+)?([\w .'&+/:-]{1,60}?)(?:\s+app)?$").unwrap());
-// Words that make a phrase a task for the planner rather than one command.
+// Words that make a phrase a task rather than one command.
 static TASKY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(and|then|in|into|on|to|with|for|from|about|after|before|so|that|which|if)\b|[,;!?]").unwrap());
 
-/// Command lines for an instant request, or None to let the planner handle it.
+/// Command lines for an instant request, or None when it is not one.
 pub fn lines(task: &str) -> Option<Vec<String>> {
     let t = task.trim().trim_end_matches(['.', '!']).trim();
     let t = POLITE.replace(t, "");
@@ -48,7 +48,7 @@ pub fn lines(task: &str) -> Option<Vec<String>> {
     None
 }
 
-/// A spoken key chord in the planner's key names ("control shift s" -> "Control+Shift+S"), or None.
+/// A spoken key chord in the executor's key names ("control shift s" -> "Control+Shift+S"), or None.
 fn key(spoken: &str) -> Option<String> {
     let parts: Vec<String> = spoken
         .to_lowercase()
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_tasks_to_the_planner() {
+    fn leaves_tasks_alone() {
         for t in [
             "open the settings and turn on dark mode",
             "open a new tab",

@@ -367,7 +367,7 @@ impl Memory {
         Some(format!("{header}{}", lines.into_iter().collect::<String>()))
     }
 
-    /// Planner block: only facts lexically relevant to this task/context, with a clear reference-only label.
+    /// Memory block: only facts lexically relevant to this task/context, with a clear reference-only label.
     pub fn recall_block(&self, query: &str, limit: usize) -> Option<String> {
         let facts = self.recall(query, limit);
         if facts.is_empty() {

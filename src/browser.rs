@@ -227,7 +227,7 @@ pub struct BoxRect {
 pub struct Web {
     pub b: Arc<Browser>,
     refs: Refs,
-    /// Viewport size and scroll at the last frame the planner saw; a grid point is refused if it moved since.
+    /// Viewport size and scroll at the last frame the model saw; a grid point is refused if it moved since.
     shot: Option<String>,
     pos: Option<(f64, f64)>,
     pub show_cursor: bool,
@@ -388,7 +388,7 @@ impl Web {
     }
 
     /// Asks the vision model, looking at the pointer position in a fresh screenshot, whether the aim is on the
-    /// right spot. Returns a message for the planner to look again when it clearly is not.
+    /// right spot. Returns a message for the model to look again when it clearly is not.
     async fn aim_check(&mut self, gate: &Gate, action: &str, position: &str, px: (f64, f64)) -> Option<String> {
         if !gate.vision_on() || !self.show_cursor {
             return None;

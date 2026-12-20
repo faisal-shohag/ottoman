@@ -175,7 +175,7 @@ pub fn format_tree(nodes: &[Value], refs: &mut Refs, max_lines: usize, passwords
     w.lines
 }
 
-/// What changed between two views of the same surface, for the planner: lines added and removed after ignoring
+/// What changed between two views of the same surface, for the model: lines added and removed after ignoring
 /// renumbered `[ref]` prefixes and whitespace. None when nothing meaningful changed or either side is empty.
 /// Bounded to `max` lines per side. Reference data only; the current view is authoritative.
 pub fn changed(prev: &str, cur: &str, max: usize) -> Option<String> {
