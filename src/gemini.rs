@@ -997,8 +997,15 @@ impl Session {
                     // The scheduler kept computer work out, so the scope is read from settled state and
                     // the exact-action grant binds to where the work will happen.
                     let summary = args["summary"].as_str().unwrap_or("").to_string();
-                    let scope = hands.lock().await.scope_now().await;
-                    let ok = gate.confirm(&summary, scope).await;
+                    let (scope, target) = {
+                        let mut h = hands.lock().await;
+                        let target = match crate::tools::target_ref(&args["target"]) {
+                            Some(r) => h.click_target(r).await,
+                            None => None,
+                        };
+                        (h.scope_now().await, target)
+                    };
+                    let ok = gate.confirm_for(&summary, scope, target).await;
                     (
                         json!({ "approved": ok, "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }),
                         None,
@@ -1223,11 +1230,10 @@ impl Session {
                     return; // the model cancelled it; its slot already resolved silently
                 }
                 tracing::info!("tool {name} -> {response}");
-                // Light narration for reversible work: the caption says what just happened; after an edit it
-                // names the undo, so tight safety never feels like silence.
-                if response["success"] == true {
-                    let undo = matches!(name.as_str(), "edit_document" | "type_text" | "app_type");
-                    self.d.ui.send(UiEvent::Caption(format!("{} — done{}", crate::orb::step_label(&name), if undo { ". Say \"undo\" to revert" } else { "" })));
+                // The pill already shows the step and its number; after an edit the caption names the undo,
+                // so tight safety never feels like silence. No "done" caption per step: it buried speech.
+                if response["success"] == true && matches!(name.as_str(), "edit_document" | "type_text" | "app_type") {
+                    self.d.ui.send(UiEvent::Caption("Say \u{201c}undo\u{201d} to revert".into()));
                 }
                 let seq = self.batches.iter().find(|b| b.slots.iter().any(|s| s.id == id)).map(|b| b.seq);
                 if let Some(seq) = seq {

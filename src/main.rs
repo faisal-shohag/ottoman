@@ -199,7 +199,7 @@ fn main() {
         }
         settings::pump();
         // Paused-by-you: the user is holding mouse/keyboard while Ottoman wants to act.
-        orb::set(|l| l.paused = !takeover.wait_needed().is_zero());
+        orb::set(|l| l.paused = ottoman::input::held());
         while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
             if e.id == type_key.id() {
                 if e.state == HotKeyState::Pressed {

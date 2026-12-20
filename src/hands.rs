@@ -491,6 +491,19 @@ impl Hands {
         format!("app:{}", self.app.as_ref().map(|a| a.hwnd).unwrap_or(0))
     }
 
+    /// The exact gate text a click on ref `r` will be checked with, and where it is on screen, for binding a
+    /// `confirm_action` to it. None when the ref is unknown here.
+    pub async fn click_target(&mut self, r: usize) -> Option<(String, Option<(i32, i32)>)> {
+        match self.focus {
+            Focus::Web => self.web.as_mut()?.click_target(r).await.ok().map(|(a, p)| (a, Some(p))),
+            Focus::App(_) => {
+                let label = self.app.as_ref()?.labels.get(&r)?.clone();
+                Some((format!("Click \"{label}\""), self.desktop.point(r).await.ok()))
+            }
+            Focus::Screen => None,
+        }
+    }
+
     fn window_name(&self) -> String {
         self.app.as_ref().map(|a| a.window.clone()).unwrap_or_else(|| "the screen".into())
     }
