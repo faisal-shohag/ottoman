@@ -168,6 +168,38 @@ pub fn declarations() -> Value {
             )
         ),
         decl(
+            "run_steps",
+            "Run an ordered list of steps in one call when the next steps are clear from the current view (filling a form, a drawing sequence, a menu path you can see). Each step passes the same safety gates as the single tools; a gated step waits for approval and a decline stops the batch. The batch stops at the first failed step, a NOTHING CHANGED, or a structural change (new page or URL, a dialog, another window in front) and returns what ran, what did not, and a fresh observation (refs and screenshot). A step names its target by ref from the current observation, by x/y grid point, or by label (the element's visible name, resolved against the freshest view, so it works for a control that appears after an earlier step). At most 12 steps. Put a send/pay/post step last, after confirm_action, or run it on its own.",
+            obj(
+                json!({
+                    "steps": {
+                        "type": "ARRAY",
+                        "items": obj(
+                            json!({
+                                "action": { "type": "STRING", "enum": ["click", "hover", "type", "press", "scroll", "drag", "select", "navigate", "wait"] },
+                                "ref": { "type": "INTEGER", "description": "Target ref from the current observation." },
+                                "label": { "type": "STRING", "description": "Target by visible name instead of ref (resolved against the freshest view)." },
+                                "x": { "type": "NUMBER" }, "y": { "type": "NUMBER" },
+                                "right": { "type": "BOOLEAN" }, "double": { "type": "BOOLEAN" },
+                                "text": { "type": "STRING", "description": "type: the text; wait: text to wait for." },
+                                "append": { "type": "BOOLEAN" }, "enter": { "type": "BOOLEAN" },
+                                "keys": { "type": "STRING", "description": "press: key or chord." },
+                                "direction": { "type": "STRING", "enum": ["up", "down"] },
+                                "to_ref": { "type": "INTEGER" }, "to_x": { "type": "NUMBER" }, "to_y": { "type": "NUMBER" },
+                                "dx": { "type": "NUMBER" }, "dy": { "type": "NUMBER" },
+                                "values": { "type": "ARRAY", "items": { "type": "STRING" } },
+                                "url": { "type": "STRING" },
+                                "ms": { "type": "INTEGER" }
+                            }),
+                            &["action"]
+                        )
+                    },
+                    "observation_id": { "type": "INTEGER", "description": "Observation id the refs came from; refused if stale." }
+                }),
+                &["steps"]
+            )
+        ),
+        decl(
             "browser_action",
             "Browser operations: navigate (url), back, tabs, tab (index), new_tab (url), close_tab (index), dialog (accept bool, optional text), read, upload (ref, file), paste (ref, optional file image), screenshot (what, ref/target/name/copy), browser (profile).",
             obj(
@@ -221,7 +253,7 @@ pub fn declarations() -> Value {
         decl("get_task_status", "Read the current task state, limits, steps and recent results.", obj(json!({}), &[])),
         decl(
             "update_task_progress",
-            "Update the current task's objective, status or short progress note. Mark completed only after fresh observation or verification evidence.",
+            "Update the current task's objective, status or short progress note. To finish, set status completed with a note stating the concrete result the screen should show (e.g. \"Email to ana@x.com is in Sent\"): a fresh screenshot is checked against it, and if it does not show it the task is NOT done (DONE_NOT_SHOWN) and you must not tell the user it is.",
             obj(
                 json!({
                     "objective": { "type": "STRING" },
@@ -308,6 +340,7 @@ pub fn is_tool(name: &str) -> bool {
             | "scroll"
             | "drag_element"
             | "select_element"
+            | "run_steps"
             | "browser_action"
             | "manage_window"
             | "manage_files"
@@ -600,6 +633,222 @@ struct SelectArgs {
     observation_id: Option<u64>,
 }
 
+/// One step of `run_steps`. Its target is `ref`, `label` or `x`/`y`.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+struct StepArgs {
+    action: String,
+    r#ref: Option<usize>,
+    label: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    right: Option<bool>,
+    double: Option<bool>,
+    text: Option<String>,
+    append: Option<bool>,
+    enter: Option<bool>,
+    keys: Option<String>,
+    direction: Option<String>,
+    to_ref: Option<usize>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+    dx: Option<f64>,
+    dy: Option<f64>,
+    values: Option<Vec<String>>,
+    url: Option<String>,
+    ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunStepsArgs {
+    steps: Vec<StepArgs>,
+    observation_id: Option<u64>,
+}
+
+/// Most steps one `run_steps` call may carry.
+const MAX_STEPS: usize = 12;
+
+/// The single tool and arguments a step runs as, with its target ref already resolved (`r`; a label was turned
+/// into a ref). The single tool's own parsing and checks still apply when it runs.
+fn step_call(s: &StepArgs, r: Option<usize>) -> Result<(&'static str, Value), String> {
+    let mut args = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            args.insert(k.into(), v);
+        }
+    };
+    let num = |v: Option<f64>| v.map(Value::from);
+    let tool = match s.action.as_str() {
+        "click" | "hover" => {
+            check_target_args(r, s.x, s.y, &s.action)?;
+            put("ref", r.map(Value::from));
+            put("x", num(s.x));
+            put("y", num(s.y));
+            if s.action == "click" {
+                put("right", s.right.map(Value::from));
+                put("double", s.double.map(Value::from));
+                "click_element"
+            } else {
+                "hover_element"
+            }
+        }
+        "type" => {
+            put("ref", Some(r.ok_or("type needs a ref or label for the field.")?.into()));
+            put("text", Some(s.text.clone().ok_or("type needs text.")?.into()));
+            put("append", s.append.map(Value::from));
+            put("enter", s.enter.map(Value::from));
+            "type_text"
+        }
+        "press" => {
+            put("keys", Some(s.keys.clone().ok_or("press needs keys.")?.into()));
+            "press_keys"
+        }
+        "scroll" => {
+            put("ref", r.map(Value::from));
+            put("x", num(s.x));
+            put("y", num(s.y));
+            put("direction", s.direction.clone().map(Value::from));
+            "scroll"
+        }
+        "drag" => {
+            put("from_ref", r.map(Value::from));
+            put("from_x", num(s.x));
+            put("from_y", num(s.y));
+            put("to_ref", s.to_ref.map(Value::from));
+            put("to_x", num(s.to_x));
+            put("to_y", num(s.to_y));
+            put("dx", num(s.dx));
+            put("dy", num(s.dy));
+            "drag_element"
+        }
+        "select" => {
+            put("ref", Some(r.ok_or("select needs a ref or label.")?.into()));
+            put("values", Some(json!(s.values.clone().ok_or("select needs values.")?)));
+            "select_element"
+        }
+        "navigate" => {
+            put("action", Some("navigate".into()));
+            put("url", Some(s.url.clone().ok_or("navigate needs url.")?.into()));
+            "browser_action"
+        }
+        "wait" => {
+            put("ms", s.ms.map(Value::from));
+            put("text", s.text.clone().map(Value::from));
+            "wait_for"
+        }
+        other => return Err(format!("Unknown step action \"{other}\".")),
+    };
+    let args = Value::Object(args);
+    validate(tool, &args)?;
+    Ok((tool, args))
+}
+
+/// Shape checks for a whole batch at enqueue: size, one target kind per step, every step mappable.
+fn check_steps(a: &RunStepsArgs) -> Result<(), String> {
+    if a.steps.is_empty() {
+        return Err("steps is empty.".into());
+    }
+    if a.steps.len() > MAX_STEPS {
+        return Err(format!("At most {MAX_STEPS} steps per batch; split it."));
+    }
+    for (i, s) in a.steps.iter().enumerate() {
+        let n = i + 1;
+        let label = s.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
+        if s.r#ref.is_some() && label.is_some() {
+            return Err(format!("Step {n}: give ref or label, not both."));
+        }
+        if label.is_some() && (s.x.is_some() || s.y.is_some()) {
+            return Err(format!("Step {n}: give label or x/y, not both."));
+        }
+        // A label resolves to a ref at run time; check the rest of the step with a stand-in ref.
+        step_call(s, s.r#ref.or(label.map(|_| 0))).map_err(|e| format!("Step {n} ({}): {e}", s.action))?;
+    }
+    Ok(())
+}
+
+/// The `role "name"` part of a view line `[N] role "name" flags`, which identifies a control across re-reads.
+fn line_key(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix('[')?.split_once("] ")?.1;
+    match rest.find('"').and_then(|a| rest[a + 1..].find('"').map(|b| a + 1 + b)) {
+        Some(end) => Some(rest[..=end].to_string()),
+        None => Some(rest.trim().to_string()),
+    }
+}
+
+/// Ref numbers and keys of a view's `[N] ...` lines.
+fn view_refs(view: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+    view.lines().filter_map(|l| {
+        let n = l.trim_start().strip_prefix('[')?.split_once(']')?.0.parse().ok()?;
+        Some((n, line_key(l)?))
+    })
+}
+
+/// The ref whose visible name is `label`. Tiers, first non-empty wins: the exact name, the name ignoring a
+/// required-field `*`, a name starting with it, a name containing it. Within a tier a control beats a plain text
+/// caption, and for typing (`field`) a text field beats other controls.
+fn resolve_label(view: &str, label: &str, field: bool) -> Result<usize, String> {
+    fn bare(s: &str) -> String {
+        s.trim().trim_end_matches(['*', ' ']).to_lowercase()
+    }
+    fn plain(role: &str) -> bool {
+        matches!(role, "text" | "StaticText" | "heading" | "paragraph" | "label" | "LabelText")
+    }
+    fn typing(role: &str) -> bool {
+        matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton" | "edit" | "document" | "textarea" | "Edit" | "Document")
+    }
+    let (raw, want) = (label.trim().to_lowercase(), bare(label));
+    // (ref, role, lowercase name, key)
+    let mut named: Vec<(usize, String, String, String)> = view_refs(view)
+        .filter_map(|(n, key)| {
+            let (role, rest) = key.split_once('"')?;
+            Some((n, role.trim().to_string(), rest.trim_end_matches('"').to_lowercase(), key.clone()))
+        })
+        .collect();
+    // A view can list one control twice (a desktop snapshot repeats it under two parents): same ref, same control.
+    let mut seen = std::collections::HashSet::new();
+    named.retain(|f| seen.insert(f.0));
+    let tier = |t: usize, name: &str| match t {
+        0 => name == raw,
+        1 => bare(name) == want,
+        2 => bare(name).starts_with(&want),
+        _ => name.contains(&want),
+    };
+    // Typing looks for a text field through every tier before settling for another control.
+    let pools: &[bool] = if field { &[true, false] } else { &[false] };
+    let mut pick: Vec<&(usize, String, String, String)> = Vec::new();
+    'search: for &fields_only in pools {
+        for t in 0..4 {
+            let found: Vec<_> = named.iter().filter(|f| (!fields_only || typing(&f.1)) && tier(t, &f.2)).collect();
+            if !found.is_empty() {
+                pick = if found.iter().any(|f| !plain(&f.1)) { found.into_iter().filter(|f| !plain(&f.1)).collect() } else { found };
+                break 'search;
+            }
+        }
+    }
+    match pick.as_slice() {
+        [one] => Ok(one.0),
+        [] => Err(format!("No control named \"{}\" in the current view.", clip(label, 80))),
+        many => Err(format!(
+            "\"{}\" matches {} controls ({}); use a ref.",
+            clip(label, 80),
+            many.len(),
+            many.iter().take(4).map(|m| clip(&m.3, 60)).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// After a mid-batch re-read renumbered refs: the ref in `now` of the control that was `r` in `planned`.
+fn remap_ref(planned: &str, now: &str, r: usize) -> Result<usize, String> {
+    let key = view_refs(planned).find(|(n, _)| *n == r).map(|(_, k)| k).ok_or_else(|| format!("Ref {r} is not in the view these steps were planned on."))?;
+    let found: Vec<usize> = view_refs(now).filter(|(_, k)| *k == key).map(|(n, _)| n).collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(format!("The control {} is gone after the earlier steps.", clip(&key, 80))),
+        _ => Err(format!("The control {} is no longer unique after the earlier steps; use a ref from the fresh view.", clip(&key, 80))),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrowserArgs {
@@ -697,6 +946,7 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
         "update_task_progress" => parse::<ProgressArgs>(args).map(|_| ()),
         "annotate" => parse::<AnnotateArgs>(args).map(|_| ()),
         "verify_action" => parse::<VerifyArgs>(args).map(|_| ()),
+        "run_steps" => parse::<RunStepsArgs>(args).and_then(|a| check_steps(&a)),
         _ => Ok(()),
     }
 }
@@ -805,6 +1055,176 @@ pub fn execute_readonly(workspace: &Arc<Mutex<crate::workspace::WorkspaceContext
 /// Executes one structured tool against the real runtime. `tools` sees all non-model tools; memory, math,
 /// confirm and the legacy `act` fallback are handled by the Live session.
 pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: &Arc<Abort>, name: &str, args: Value) -> ToolReply {
+    if name != "run_steps" {
+        return execute_one(hands, tasks, abort, name, args).await;
+    }
+    let a: RunStepsArgs = match parse(&args).and_then(|a: RunStepsArgs| check_steps(&a).map(|_| a)) {
+        Ok(a) => a,
+        Err(e) => return invalid(hands, name, e),
+    };
+    if let Some(r) = check_obs(hands, name, a.observation_id) {
+        return r;
+    }
+    run_steps(hands, tasks, abort, a.steps).await
+}
+
+/// Runs a batch of steps through the single tools, one at a time, and stops at the first failure or structural
+/// change. Refs stay as planned until a label forces a re-read; after that, planned refs are matched to the fresh
+/// view by role and name. Ends with a fresh observation so the model never acts blind on a changed screen.
+async fn run_steps(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: &Arc<Abort>, steps: Vec<StepArgs>) -> ToolReply {
+    const NAME: &str = "run_steps";
+    let planned = hands.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_full.clone();
+    let mut current = planned.clone();
+    let mut reread = false;
+    // Something changed since the view was last read, so a label must be resolved against a fresh read.
+    let mut dirty = false;
+    let mut before = hands.shape().await;
+    let (mut ran, mut stop): (Vec<Value>, Option<(String, String)>) = (Vec::new(), None);
+    let (mut all_verified, mut any_changed) = (true, false);
+    for (i, s) in steps.iter().enumerate() {
+        let n = i + 1;
+        if abort.stopped() {
+            stop = Some(("STOPPED".into(), safety::STOPPED.into()));
+            break;
+        }
+        let label = s.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
+        let target = match (s.r#ref, label) {
+            (_, Some(label)) => {
+                if dirty || current.is_empty() {
+                    let _ = hands.observe().await;
+                    current = hands.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_full.clone();
+                    (reread, dirty) = (true, false);
+                }
+                resolve_label(&current, label, matches!(s.action.as_str(), "type" | "select")).map(Some)
+            }
+            (Some(r), None) if reread => remap_ref(&planned, &current, r).map(Some),
+            (r, None) => Ok(r),
+        };
+        let call = target.and_then(|r| step_call(s, r));
+        let (tool, args) = match call {
+            Ok(c) => c,
+            Err(e) => {
+                ran.push(json!({ "step": n, "action": s.action, "success": false, "error_code": "ELEMENT_NOT_FOUND", "message": e }));
+                stop = Some(("ELEMENT_NOT_FOUND".into(), format!("Step {n} could not find its target: {e}")));
+                break;
+            }
+        };
+        let reply = execute_one(hands, tasks, abort, tool, args).await;
+        let r = &reply.response;
+        let ok = r["success"] == true;
+        let changed = r["workspace_changed"] == true;
+        dirty |= changed || !ok;
+        any_changed |= changed;
+        all_verified &= r["verified"] == true;
+        let text = r["result"].as_str().or(r["message"].as_str()).unwrap_or("").to_string();
+        ran.push(json!({
+            "step": n, "action": s.action, "tool": tool, "success": ok, "verified": r["verified"],
+            "error_code": r["error_code"], "result": clip(&text, 300),
+        }));
+        if !ok {
+            let code = r["error_code"].as_str().unwrap_or("ACTION_FAILED").to_string();
+            stop = Some((code, format!("Step {n} ({}) did not work: {}", s.action, clip(&text, 300))));
+            break;
+        }
+        if n < steps.len() {
+            let after = hands.shape().await;
+            if let Some(why) = after.changed_from(&before) {
+                stop =
+                    Some(("STRUCTURE_CHANGED".into(), format!("Stopped after step {n}: {why}, so the remaining steps were planned on a screen that is gone.")));
+                break;
+            }
+            before = after;
+        }
+    }
+    crate::metrics::step_batch(ran.iter().filter(|r| r["success"] == true).count() as u64);
+    let done = ran.iter().filter(|r| r["success"] == true).count();
+    let not_run: Vec<Value> = steps.iter().enumerate().skip(ran.len()).map(|(i, s)| json!({ "step": i + 1, "action": s.action })).collect();
+    let stopped = stop.as_ref().is_some_and(|(code, _)| code == "STOPPED");
+    // A fresh view so the model sees where the batch left the screen (not after Stop: nothing more runs then).
+    let view = if stopped { None } else { Some(hands.observe().await) };
+    let summary = match &stop {
+        None => format!("Ran all {done} steps."),
+        Some((_, why)) => format!("Ran {done} of {} steps. {why}", steps.len()),
+    };
+    let mut r = match &stop {
+        None => ok_result(hands, NAME, summary),
+        Some((code, _)) => err_result(hands, NAME, code, summary, code != "STOPPED" && code != "USER_DECLINED", false),
+    };
+    r.workspace_changed = any_changed;
+    r.verified = stop.is_none() && all_verified;
+    let mut data = json!({ "steps": ran, "not_run": not_run });
+    let frame = view.map(|v| {
+        data["observation_id"] = json!(hands.observation_id());
+        data["observation"] = hands.workspace_json();
+        data["view_text"] = json!(clip(&v.text, 6000));
+        data["screenshot_available"] = json!(v.frame.is_some());
+        v.frame
+    });
+    r.observation_available = frame.is_some();
+    r.requires_new_observation = frame.is_none();
+    r.data = Some(data);
+    reply(r, frame.flatten())
+}
+
+/// The strict "done" check: before a task may be marked completed, a fresh screenshot is checked against the
+/// claimed result by the decision model. Returns a rejection to send back, or None to let completion proceed
+/// (verified now, verified already since the last action, or no decision model configured, in which case the
+/// task manager's own evidence rule still applies). Decider errors reject: not verified is never done.
+async fn done_check(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: &Arc<Abort>, claim: &str) -> Option<ToolReply> {
+    const NAME: &str = "update_task_progress";
+    let (task, steps, already) = {
+        let t = tasks.lock().unwrap_or_else(|e| e.into_inner());
+        (t.task_text(), t.recent_steps(12), t.verified_since_action())
+    };
+    let decider: Option<Decider> = hands.gate.vision.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let d = decider.filter(|_| !already)?;
+    let view = abort.guard(async { Ok::<_, String>(hands.observe().await) }).await.ok()?;
+    let frame = match view.frame.clone() {
+        Some(f) => Some(f),
+        None if !abort.stopped() => abort.guard(async { Ok::<_, String>(hands.capture_frame().await) }).await.unwrap_or(None),
+        None => None,
+    };
+    let (claim, shot) = (claim.to_string(), frame.clone());
+    let verdict = abort.guard(async move { d.shows_done(&task, &claim, &steps, &view.text, shot.as_deref()).await }).await;
+    let reject = |code: &str, message: String| {
+        let mut r = err_result(hands, NAME, code, message, true, false);
+        r.observation_available = true;
+        r.data = Some(json!({ "observation_id": hands.observation_id(), "observation": hands.workspace_json() }));
+        Some(reply(r, frame.clone()))
+    };
+    match verdict {
+        Ok(p) if p >= 0.5 => {
+            tracing::info!("done claim confirmed (p={p:.2})");
+            crate::metrics::done_check(false);
+            tasks.lock().unwrap_or_else(|e| e.into_inner()).mark_verified(true);
+            None
+        }
+        Ok(p) => {
+            crate::metrics::done_check(true);
+            tasks.lock().unwrap_or_else(|e| e.into_inner()).mark_verified(false);
+            tracing::info!("done claim rejected (p={p:.2})");
+            reject(
+                "DONE_NOT_SHOWN",
+                format!(
+                    "Not done: the fresh screenshot does not show that result (p={p:.2}). Do not tell the user it is done. Look at the screen, finish what is missing, or say plainly what is left."
+                ),
+            )
+        }
+        Err(e) if e == safety::STOPPED => reject("STOPPED", safety::STOPPED.into()),
+        Err(e) => {
+            crate::metrics::done_check(true);
+            reject(
+                "VERIFICATION_FAILED",
+                format!(
+                    "Could not check the result ({}), so the task is not marked done. Do not tell the user it is done; try again or say it is not confirmed.",
+                    clip(&e, 200)
+                ),
+            )
+        }
+    }
+}
+
+async fn execute_one(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: &Arc<Abort>, name: &str, args: Value) -> ToolReply {
     let task_id = tasks.lock().unwrap_or_else(|e| e.into_inner()).current_id();
     if let Some(id) = task_id {
         hands.ensure_task(id);
@@ -1270,6 +1690,13 @@ pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
             if a.objective.is_none() && a.status.is_none() && a.note.is_none() {
                 return invalid(hands, name, "Give objective, status or note.");
             }
+            let completing = a.status.as_deref().and_then(crate::task::TaskStatus::parse) == Some(crate::task::TaskStatus::Completed);
+            if completing && tasks.lock().unwrap_or_else(|e| e.into_inner()).is_active() {
+                let claim = a.note.clone().or(a.objective.clone()).unwrap_or_else(|| tasks.lock().unwrap_or_else(|e| e.into_inner()).task_text());
+                if let Some(rejected) = done_check(hands, tasks, abort, &claim).await {
+                    return rejected;
+                }
+            }
             let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
             match t.update_progress(a.objective.as_deref(), a.status.as_deref(), a.note.as_deref()) {
                 Ok(()) => {
@@ -1610,5 +2037,136 @@ mod tests {
         let r = execute(&mut h, &tasks, &abort, "cancel_task", json!({})).await;
         assert_eq!(r.response["success"], true);
         assert!(abort.stopped());
+    }
+    /// A Decisions API stand-in that answers every question with `p`; returns its URL.
+    async fn fake_decider(p: f64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/decisions", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Read the request until its body is complete (Content-Length), then answer.
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = json!({ "answers": { "q": { "type": "noul", "noul": p } } }).to_string();
+                    let res = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(res.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn done_claims_are_checked_against_a_fresh_screenshot() {
+        // (decider answer, or None for a decider that cannot be reached; expected error code, None = completed)
+        for (p, want) in [(Some(0.2), Some("DONE_NOT_SHOWN")), (Some(0.9), None), (None, Some("VERIFICATION_FAILED"))] {
+            let (mut h, tasks, abort) = hands().await;
+            let url = match p {
+                Some(p) => fake_decider(p).await,
+                None => {
+                    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+                    format!("http://127.0.0.1:{port}/decisions")
+                }
+            };
+            *h.gate.vision.lock().unwrap() = Some(Decider::with_url("k".into(), "m".into(), url));
+            tasks.lock().unwrap().record_action("click #1", "click #1", true, true, "Clicked.");
+            let r = execute(&mut h, &tasks, &abort, "update_task_progress", json!({ "status": "completed", "note": "The email is in Sent" })).await;
+            let status = tasks.lock().unwrap().status_json()["status"].clone();
+            match want {
+                Some(code) => {
+                    assert_eq!(r.response["error_code"], code, "{p:?}: {}", r.response);
+                    assert_ne!(status, "completed", "{p:?}: rejected or unchecked is never done");
+                }
+                None => {
+                    assert_eq!(r.response["success"], true, "{}", r.response);
+                    assert_eq!(status, "completed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steps_map_to_single_tools_and_bad_batches_fail_at_enqueue() {
+        let step = |v: Value| serde_json::from_value::<StepArgs>(v).unwrap();
+        let (tool, args) = step_call(&step(json!({ "action": "click", "ref": 4, "double": true })), Some(4)).unwrap();
+        assert_eq!((tool, args), ("click_element", json!({ "ref": 4, "double": true })));
+        let (tool, args) = step_call(&step(json!({ "action": "type", "text": "hi", "enter": true })), Some(2)).unwrap();
+        assert_eq!((tool, args), ("type_text", json!({ "ref": 2, "text": "hi", "enter": true })));
+        assert_eq!(step_call(&step(json!({ "action": "drag", "x": 1.0, "y": 2.0, "dx": 5.0, "dy": 0.0 })), None).unwrap().0, "drag_element");
+        assert_eq!(step_call(&step(json!({ "action": "navigate", "url": "https://a.test" })), None).unwrap().1["action"], "navigate");
+        assert!(step_call(&step(json!({ "action": "type", "text": "hi" })), None).is_err(), "type needs a target");
+        assert!(step_call(&step(json!({ "action": "click" })), None).is_err(), "click needs a target");
+        assert!(step_call(&step(json!({ "action": "fly" })), None).is_err());
+        assert!(validate("run_steps", &json!({ "steps": [{ "action": "click", "label": "Save" }, { "action": "press", "keys": "Enter" }] })).is_ok());
+        assert!(validate("run_steps", &json!({ "steps": [] })).is_err());
+        assert!(validate("run_steps", &json!({ "steps": [{ "action": "click", "ref": 1, "label": "Save" }] })).is_err(), "ref and label");
+        assert!(validate("run_steps", &json!({ "steps": [{ "action": "click", "ref": 1, "bogus": 1 }] })).is_err());
+        let many: Vec<Value> = (0..13).map(|_| json!({ "action": "press", "keys": "Tab" })).collect();
+        assert!(validate("run_steps", &json!({ "steps": many })).is_err(), "too many steps");
+    }
+
+    #[test]
+    fn labels_resolve_and_planned_refs_follow_their_control() {
+        let view = "Chrome tab:\n[2] text \"To recipients\"\n[3] button \"Send\" focused\n[4] textbox \"To recipients\"\n[5] button \"Send later\"\n[6] link \"Send\"\n[7] heading \"Inbox\"";
+        assert_eq!(line_key("[4] textbox \"To recipients\" focused").as_deref(), Some("textbox \"To recipients\""));
+        assert_eq!(resolve_label(view, "to", false), Ok(4), "unique partial match, the field over its caption");
+        assert_eq!(resolve_label(view, "inbox", false), Ok(7), "plain text still matches when nothing else does");
+        assert_eq!(resolve_label(view, "send later", false), Ok(5), "exact, case-insensitive");
+        assert_eq!(resolve_label("[1] textbox \"Message *\"\n[2] button \"Send message\"", "Message", false), Ok(1), "starts-with beats contains; * ignored");
+        let form = "[1] textbox \"Email *\"\n[2] radio \"Email\"";
+        assert_eq!(resolve_label(form, "Email *", false), Ok(1), "the exact name with its * first");
+        assert_eq!(resolve_label(form, "Email", false), Ok(2));
+        assert_eq!(resolve_label(form, "Email", true), Ok(1), "typing wants the text field");
+        assert!(resolve_label(view, "Send", false).unwrap_err().contains("matches 2"), "two exact matches are ambiguous");
+        assert!(resolve_label(view, "Archive", false).is_err());
+        assert_eq!(
+            resolve_label("[164] edit \"Text edit box\" focused\n  [164] edit \"Text edit box\" fo…", "Text edit box", true),
+            Ok(164),
+            "one control listed twice"
+        );
+        // After a re-read renumbered the page, ref 4 still means the To field.
+        let now = "[1] button \"Compose\"\n[9] textbox \"To recipients\"\n[10] button \"Send\"";
+        assert_eq!(remap_ref(view, now, 4), Ok(9));
+        assert!(remap_ref(view, now, 5).is_err(), "the control is gone");
+        assert!(remap_ref(view, now, 77).is_err(), "never in the planned view");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_steps_reports_what_ran_and_what_did_not() {
+        let (mut h, tasks, abort) = hands().await;
+        h.workspace.lock().unwrap().record_view("[2] button \"Save\"", None);
+        // The mock page has no such control: the first step fails, the second never runs, and the
+        // result carries both lists plus a fresh observation.
+        let r =
+            execute(&mut h, &tasks, &abort, "run_steps", json!({ "steps": [{ "action": "click", "label": "Nope" }, { "action": "press", "keys": "Tab" }] }))
+                .await;
+        assert_eq!(r.response["success"], false, "{}", r.response);
+        assert_eq!(r.response["error_code"], "ELEMENT_NOT_FOUND");
+        assert_eq!(r.response["data"]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(r.response["data"]["not_run"][0]["step"], 2);
+        assert!(r.response["data"]["observation"].is_object(), "fresh observation: {}", r.response);
+        abort.abort();
+        let r = execute(&mut h, &tasks, &abort, "run_steps", json!({ "steps": [{ "action": "press", "keys": "Tab" }] })).await;
+        assert_eq!(r.response["error_code"], "STOPPED");
+        assert_eq!(r.response["data"]["not_run"].as_array().unwrap().len(), 1);
     }
 }

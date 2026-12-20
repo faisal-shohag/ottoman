@@ -420,6 +420,17 @@ impl TaskManager {
         self.observed_after_action = false;
     }
 
+    /// Whether the model's words claim the task finished while it is still open after real work (a likely wrong
+    /// "done" the user heard): for the `unverified_claims` metric, not for decisions.
+    pub fn unverified_claim(&self, said: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.steps > 0 && !s.status.terminal()) && claims_done(said)
+    }
+
+    /// Whether an independent check verified the outcome since the last action (nothing has changed since).
+    pub fn verified_since_action(&self) -> bool {
+        self.last_verified == Some(true)
+    }
+
     pub fn mark_verified(&mut self, ok: bool) {
         self.last_verified = Some(ok);
         // A rejected verification is not completion evidence.
@@ -506,9 +517,37 @@ impl TaskManager {
     }
 }
 
+/// Whether text says the work is finished ("Done", "I've sent it", "all set"), and not that it is not.
+pub fn claims_done(said: &str) -> bool {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(done|all set|finished|completed|(i've|i have|has been|is|was) (sent|replied|posted|saved))\b").unwrap()
+    });
+    static NOT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(n't\b|\b(not|never|once|when|after|until|if)\b)").unwrap());
+    CLAIM.is_match(said) && !NOT.is_match(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_claims_are_spotted_but_not_hedges() {
+        for yes in ["Done!", "All set, I've sent it.", "The email has been sent.", "Finished."] {
+            assert!(claims_done(yes), "{yes}");
+        }
+        for no in ["It's not done yet.", "I couldn't send it.", "I haven't sent it, it's done loading.", "Once that's done I'll reply.", "Opening Gmail now."] {
+            assert!(!claims_done(no), "{no}");
+        }
+        let mut m = TaskManager::default();
+        m.begin("send it", false);
+        assert!(!m.unverified_claim("Done!"), "no work yet");
+        m.record_action("click #1", "click #1", true, true, "Clicked.");
+        assert!(m.unverified_claim("Done!"));
+        m.note_observation("k", "page");
+        m.update_progress(None, Some("completed"), None).unwrap();
+        assert!(!m.unverified_claim("Done!"), "completed tasks may say done");
+    }
 
     #[test]
     fn session_transitions_and_terminal_lock() {

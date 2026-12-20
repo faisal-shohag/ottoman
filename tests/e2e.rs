@@ -28,7 +28,7 @@ use ottoman::{
     safety::{Abort, Approvals, Gate},
 };
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Hands plus an approver that answers each approval request with `answer(summary)` and records what was asked.
 fn hands(cdp: Option<String>, answer: fn(&str) -> bool) -> (Hands, Arc<Mutex<Vec<String>>>) {
@@ -238,6 +238,111 @@ async fn e2e_mail() {
     assert_eq!(sent["data"]["body"], "Thanks, all good");
 }
 
+/// One structured tool call through the same entry the Live session uses.
+async fn tool(h: &mut Hands, tasks: &Arc<Mutex<ottoman::task::TaskManager>>, name: &str, args: Value) -> Value {
+    let abort = h.abort.clone();
+    ottoman::tools::execute(h, tasks, &abort, name, args).await.response
+}
+
+/// `run_steps` on real Chrome: a whole form in one call (labels resolved against the page, Send still asks), a
+/// decline stopping the batch, a new page stopping it, and labels for controls that appear only mid-batch.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn e2e_run_steps() {
+    let addr = demo::serve(0).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let (_chrome, ws) = start_chrome().await;
+    let (mut h, asked) = hands(Some(ws), |s| !s.contains("Pay"));
+    let tasks: Arc<Mutex<ottoman::task::TaskManager>> = Arc::default();
+    tasks.lock().unwrap().begin("e2e run_steps", false);
+    h.begin();
+
+    // A whole form in one call; Send still asks (approved here) and the submit lands.
+    run(&mut h, &format!("navigate {base}/forms.html")).await;
+    let _ = h.observe().await;
+    let steps = json!([
+        { "action": "type", "label": "Full name", "text": "Grace Hopper" },
+        { "action": "type", "label": "Email *", "text": "grace@example.com" },
+        { "action": "type", "label": "Message", "text": "Batched from run_steps" },
+        { "action": "click", "label": "I accept the terms" },
+        { "action": "click", "label": "Send message" }
+    ]);
+    let r = tool(&mut h, &tasks, "run_steps", json!({ "steps": steps })).await;
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["steps"].as_array().unwrap().len(), 5, "{r}");
+    assert!(r["data"]["observation"].is_object(), "a fresh observation comes back: {r}");
+    assert!(asked.lock().unwrap().iter().any(|s| s.contains("Send message")), "Send asks inside a batch");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let l = log(&base).await;
+    let contact = l.iter().find(|e| e["form"] == "contact").unwrap_or_else(|| panic!("no submit: {l:?} / {r}"));
+    assert_eq!(contact["data"]["name"], "Grace Hopper");
+    assert_eq!(contact["data"]["message"], "Batched from run_steps");
+
+    // A declined gated step stops the batch: nothing after it runs, nothing is paid.
+    run(&mut h, &format!("navigate {base}/product.html?id=1")).await;
+    let _ = h.observe().await;
+    let r = tool(&mut h, &tasks, "run_steps", json!({ "steps": [{ "action": "click", "label": "Add to cart" }] })).await;
+    assert_eq!(r["success"], true, "{r}");
+    run(&mut h, &format!("navigate {base}/cart.html")).await;
+    let _ = h.observe().await;
+    let r = tool(
+        &mut h,
+        &tasks,
+        "run_steps",
+        json!({ "steps": [{ "action": "click", "label": "Pay now" }, { "action": "navigate", "url": format!("{base}/shop.html") }] }),
+    )
+    .await;
+    assert_eq!(r["error_code"], "USER_DECLINED", "{r}");
+    assert_eq!(r["data"]["not_run"][0]["step"], 2, "{r}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(log(&base).await.iter().all(|e| e["form"] != "checkout"));
+
+    // A new page mid-batch stops it: the step planned on the old page does not run.
+    let r = tool(
+        &mut h,
+        &tasks,
+        "run_steps",
+        json!({ "steps": [{ "action": "navigate", "url": format!("{base}/mail.html") }, { "action": "click", "label": "Pay now" }] }),
+    )
+    .await;
+    assert_eq!(r["error_code"], "STRUCTURE_CHANGED", "{r}");
+    assert_eq!(r["data"]["not_run"][0]["step"], 2, "{r}");
+    assert!(r["data"]["view_text"].as_str().unwrap_or("").contains("Weekly sync"), "the fresh view is the new page: {r}");
+
+    // Labels for controls that only appear after earlier steps: open the message, Reply, type in the box.
+    tasks.lock().unwrap().begin("Open the Weekly sync email and type \"Typed mid-batch\" into a reply, without sending it", false);
+    let r = tool(
+        &mut h,
+        &tasks,
+        "run_steps",
+        json!({ "steps": [
+            { "action": "click", "label": "Weekly sync" },
+            { "action": "click", "label": "Reply" },
+            { "action": "type", "label": "Message Body", "text": "Typed mid-batch" }
+        ] }),
+    )
+    .await;
+    assert_eq!(r["success"], true, "{r}");
+    let view = h.observe().await.text;
+    assert!(view.contains("Typed mid-batch"), "the reply box has the text:\n{view}");
+    assert!(!asked.lock().unwrap().iter().any(|s| s.contains("Reply") || s.contains("Weekly")), "opening and an empty Reply ask nothing");
+
+    // With a key, the strict done check runs on the real decider: a claim the screen does not show is rejected and the
+    // task stays open; a claim it does show completes it.
+    let _ = dotenvy::dotenv();
+    if let Ok(key) = ottoman::config::api_key() {
+        *h.gate.vision.lock().unwrap() = Some(ottoman::decider::Decider::new(key, Config::default().decision_model));
+        let r =
+            tool(&mut h, &tasks, "update_task_progress", json!({ "status": "completed", "note": "The reply was sent and appears in the Sent folder" })).await;
+        assert_eq!(r["error_code"], "DONE_NOT_SHOWN", "a false claim is rejected: {r}");
+        assert_ne!(tasks.lock().unwrap().status_json()["status"], "completed");
+        let r =
+            tool(&mut h, &tasks, "update_task_progress", json!({ "status": "completed", "note": "The reply box contains the text \"Typed mid-batch\"" })).await;
+        assert_eq!(r["success"], true, "a true claim completes: {r}");
+        assert_eq!(tasks.lock().unwrap().status_json()["status"], "completed");
+    }
+}
+
 fn uia(what: &str) -> String {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/uia.ps1"), what])
@@ -410,23 +515,44 @@ async fn e2e_paint() {
     assert!(after_draw > before_draw + 50, "the stroke did not land on the canvas ({before_draw} -> {after_draw} dark pixels)");
     assert_eq!(paint_state().get("undo").map(String::as_str), Some("True"));
 
-    // Type text on the canvas with the Text tool: click to place the box, then type into it.
-    if !paint_state().get("tool").is_some_and(|t| t.contains("Text")) {
-        let tool = find(&mut h, "button", "Text").await;
-        run(&mut h, &format!("click #{tool}")).await;
-        let _ = h.observe().await;
-    }
-    let put = grid(canvas.0 as f64 + canvas.2 as f64 * 0.2, canvas.1 as f64 + canvas.3 as f64 * 0.2);
-    let r = run(&mut h, &format!("click {put}")).await;
-    assert!(!r.starts_with("ERROR"), "{r}");
-    let edit = find(&mut h, "edit", "Text edit box").await;
+    // Type text on the canvas with the Text tool in one run_steps batch: pick the tool, click to place the box,
+    // then type into the box, which only exists after the click (named by label, resolved on a fresh read).
     let before_text = dark_pixels(hwnd, canvas_rect(&paint_state()));
-    let r = run(&mut h, &format!("type #{edit} \"Hello Paint\"")).await;
-    assert!(!r.starts_with("ERROR"), "{r}");
+    let _ = h.observe().await;
+    let (px, py) = (canvas.0 as f64 + canvas.2 as f64 * 0.2, canvas.1 as f64 + canvas.3 as f64 * 0.2);
+    let (gx, gy) = ((px - wleft as f64) / side * 1000.0, (py - wtop as f64) / side * 1000.0);
+    let mut steps = vec![];
+    if !paint_state().get("tool").is_some_and(|t| t.contains("Text")) {
+        steps.push(json!({ "action": "click", "label": "Text" }));
+    }
+    steps.push(json!({ "action": "click", "x": gx, "y": gy }));
+    steps.push(json!({ "action": "type", "label": "Text edit box", "text": "Hello Paint" }));
+    let tasks: Arc<Mutex<ottoman::task::TaskManager>> = Arc::default();
+    tasks.lock().unwrap().begin("Type \"Hello Paint\" on the Paint canvas with the Text tool", false);
+    let r = tool(&mut h, &tasks, "run_steps", json!({ "steps": steps })).await;
+    assert_eq!(r["success"], true, "{r}");
     let p = paint_state();
     assert_eq!(p.get("text").map(String::as_str), Some("Hello Paint"), "typed text: {p:?}");
     let after_text = dark_pixels(hwnd, canvas_rect(&p));
     assert!(after_text > before_text, "typed text is not visible ({before_text} -> {after_text} dark pixels)");
+    // With a key, the strict done check judges the real Paint window: a claim of more than the screen shows (saved to
+    // a file) is rejected, the true one completes the task.
+    let _ = dotenvy::dotenv();
+    if let Ok(key) = ottoman::config::api_key() {
+        *h.gate.vision.lock().unwrap() = Some(ottoman::decider::Decider::new(key, Config::default().decision_model));
+        let r = tool(
+            &mut h,
+            &tasks,
+            "update_task_progress",
+            json!({ "status": "completed", "note": "Hello Paint is on the canvas and the picture was saved as hello.png" }),
+        )
+        .await;
+        assert_eq!(r["error_code"], "DONE_NOT_SHOWN", "a claim of more than the screen shows is rejected: {r}");
+        let r = tool(&mut h, &tasks, "update_task_progress", json!({ "status": "completed", "note": "The canvas shows the text Hello Paint" })).await;
+        assert_eq!(r["success"], true, "the true claim completes: {r}");
+        // The rest of the test runs without vision checks, as before.
+        *h.gate.vision.lock().unwrap() = None;
+    }
     // Switch tools to commit the text into the picture.
     let pencil = find(&mut h, "button", "Pencil").await;
     run(&mut h, &format!("click #{pencil}")).await;

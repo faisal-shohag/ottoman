@@ -241,6 +241,14 @@ fn describe(el: &IUIAutomationElement) -> Option<String> {
             if v.CurrentIsReadOnly().is_ok_and(|r| r.as_bool()) {
                 line += " readonly";
             }
+        } else if ty == UIA_EditControlTypeId
+            && let Ok(t) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        {
+            // Some edits (Paint's text box) expose their text only through TextPattern; without it typing looks like a no-op.
+            let value = t.DocumentRange().and_then(|r| r.GetText(201)).map(|b| b.to_string()).unwrap_or_default();
+            if !value.trim().is_empty() && value != name {
+                line += &format!(" value=\"{}\"", clip(value.trim(), 200));
+            }
         }
         if !el.CurrentIsEnabled().unwrap_or(BOOL(1)).as_bool() {
             line += " disabled";
@@ -898,6 +906,16 @@ pub fn windows() -> Result<Vec<Win>, String> {
 pub fn foreground() -> isize {
     // SAFETY: plain query.
     unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// The foreground window, or 0 when it is one of Ottoman's own (pill, panel, approval card): those come and go
+/// during a task while the user's app stays the same.
+pub fn foreground_other() -> isize {
+    let h = foreground();
+    let mut pid = 0u32;
+    // SAFETY: plain query on a window handle (a stale one just yields pid 0).
+    unsafe { GetWindowThreadProcessId(hwnd_of(h), Some(&mut pid)) };
+    if pid == std::process::id() { 0 } else { h }
 }
 
 /// Whether the foreground window is off limits (blocked app, elevated, or Ottoman itself): the live frame

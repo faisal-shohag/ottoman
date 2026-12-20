@@ -1655,6 +1655,10 @@ impl Session {
         }
         if p.turn_complete {
             self.suggest_macros();
+            if self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).unverified_claim(&self.transcript.model) {
+                tracing::info!("unverified done claim: {}", crate::memory::clip_chars(&self.transcript.model, 200));
+                crate::metrics::unverified_claim();
+            }
         }
         if p.turn_complete || p.interrupted {
             self.transcript.flush();

@@ -47,6 +47,30 @@ pub enum Step {
     Done(String),
 }
 
+/// What is structurally on screen (see [`Hands::shape`]). `front` 0 means "not tracked" or one of Ottoman's own
+/// windows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    pub place: String,
+    pub dialog: bool,
+    pub front: isize,
+}
+
+impl Shape {
+    /// Why the screen is structurally different from `before`, if it is: a batch planned on `before` must stop.
+    pub fn changed_from(&self, before: &Shape) -> Option<&'static str> {
+        if self.place != before.place {
+            Some("the page or window changed")
+        } else if self.dialog && !before.dialog {
+            Some("a dialog opened")
+        } else if self.front != 0 && before.front != 0 && self.front != before.front {
+            Some("another window came to the front")
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Hands {
     pub cfg: Arc<Mutex<Config>>,
     pub gate: Arc<Gate>,
@@ -324,6 +348,20 @@ impl Hands {
     /// Id of the last recorded view; refs carrying it are still current until a new view is recorded.
     pub fn view_id(&self) -> u64 {
         self.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_id
+    }
+
+    /// A cheap fingerprint of what is structurally in front, without re-reading the page or window (which would
+    /// renumber web refs): the page URL and whether a page dialog is open, or the app and the foreground window.
+    pub async fn shape(&self) -> Shape {
+        match self.focus {
+            Focus::Web => match &self.web {
+                Some(w) => Shape { place: format!("web {}", w.b.url().await), dialog: w.b.dialog().is_some(), front: 0 },
+                None => Shape { place: "web".into(), dialog: false, front: 0 },
+            },
+            // CDP drives a page whatever is in front, so the front window only counts for apps and the screen.
+            Focus::App(h) => Shape { place: format!("app {h}"), dialog: false, front: desktop::foreground_other() },
+            Focus::Screen => Shape { place: "screen".into(), dialog: false, front: desktop::foreground_other() },
+        }
     }
 
     pub fn has_view(&self) -> bool {
@@ -1071,6 +1109,18 @@ async fn password_focused(w: &Web) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_changes_that_stop_a_batch() {
+        let page = |url: &str, dialog: bool, front: isize| Shape { place: format!("web {url}"), dialog, front };
+        let base = page("https://mail/#inbox", false, 7);
+        assert_eq!(page("https://mail/#inbox", false, 7).changed_from(&base), None);
+        assert!(page("https://mail/#inbox/abc", false, 7).changed_from(&base).is_some(), "new page");
+        assert!(page("https://mail/#inbox", true, 7).changed_from(&base).is_some(), "dialog opened");
+        assert!(page("https://mail/#inbox", false, 9).changed_from(&base).is_some(), "another window in front");
+        assert_eq!(page("https://mail/#inbox", false, 0).changed_from(&base), None, "Ottoman's own window in front is not a change");
+        assert_eq!(base.changed_from(&page("https://mail/#inbox", true, 7)), None, "a dialog closing is not a stop");
+    }
 
     #[test]
     fn failure_words() {
