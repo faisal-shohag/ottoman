@@ -1,4 +1,4 @@
-//! The planner's hands: builds the current view (windows list, [ref] lines, screenshot) and runs one command at a
+//! The executor's hands: builds the current view (windows list, [ref] lines, screenshot) and runs one command at a
 //! time on the right surface: a Chrome tab over CDP, a desktop app window over UI Automation, or the whole screen.
 //! Every action passes the safety gates first; real mouse and keyboard need the user's one-time consent.
 
@@ -21,7 +21,7 @@ use crate::{
     safety::{self, Abort, Gate, Takeover},
 };
 
-/// What the planner is looking at.
+/// What the model is looking at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
     Web,
@@ -30,7 +30,7 @@ pub enum Focus {
     Screen,
 }
 
-/// One look at the screen for the planner.
+/// One look at the screen for the model.
 pub struct View {
     pub text: String,
     pub frame: Option<Vec<u8>>,
@@ -212,7 +212,7 @@ impl Hands {
         Ok(w)
     }
 
-    /// Builds the planner's view of the current focus. Never fails: problems become text.
+    /// Builds the model's view of the current focus. Never fails: problems become text.
     pub async fn observe(&mut self) -> View {
         let mut text = String::new();
         if let Ok(list) = tokio::task::spawn_blocking(desktop::windows).await.map_err(|e| e.to_string()).and_then(|r| r) {
@@ -685,7 +685,7 @@ impl Hands {
                         }
                     }
                 };
-                let _ = jpeg; // the planner sees the screen in its next view anyway
+                let _ = jpeg; // the model sees the screen in its next view anyway
                 ok(text)
             }
             Cmd::Wait { ms: Some(ms), .. } => {

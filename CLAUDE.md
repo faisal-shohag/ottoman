@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Ottoman: Windows voice companion. One native Rust program (`windows-rs`, tray app, no window). Gemini Live talks with the user; a planner model drives the user's Chrome over the Chrome DevTools Protocol (CDP) and desktop apps over UI Automation; a decision model answers yes/no safety questions.
+Ottoman: Windows voice companion. One native Rust program (`windows-rs`, tray app, no window). Gemini Live is the only brain: it talks with the user and calls structured tools that drive the user's Chrome over the Chrome DevTools Protocol (CDP) and desktop apps over UI Automation; a decision model answers yes/no safety questions.
 
 ## Commands
 
@@ -21,12 +21,12 @@ pwsh scripts/release.ps1 0.3.0  # on clean main: bump Cargo.toml/lock, commit, t
 
 The demo site records every submit: `GET /api/log` shows what the agent sent, and `DELETE /api/log` clears it.
 
-`tests/e2e.rs` has five tests, all `#[ignore]`. They run scripted planner commands through `Hands`, with no models in the loop except in `e2e_gemini`, and check results independently.
+`tests/e2e.rs` has five tests, all `#[ignore]`. They run scripted executor commands through `Hands`, with no models in the loop except in `e2e_gemini`, and check results independently. `tests/benchmark.rs` (also ignored) is the fixed latency/experience benchmark over the demo site; per-task `timing: task {...}` JSON summaries come from `metrics.rs`.
 - `e2e_demo`: demo log.
 - `e2e_calculator`: `tests/uia.ps1`. It refuses to run if Calculator is already open, because it closes Calculator at the end.
 - `e2e_paint`: `tests/uia.ps1` (and a window capture for pixels). Resizes Paint's canvas, draws with the pencil, types text with the Text tool and confirms Ottoman's pointer stays visible at rest. It refuses to run if Paint is already open, because it closes Paint at the end.
 - `e2e_excalidraw`: no models; draws a "How an LLM works" flow diagram on excalidraw.com with rectangles, bound arrows and text through browser commands, then checks the saved scene and a screenshot over a second CDP connection. Needs internet.
-- `e2e_gemini`: real Decision, planner and Live APIs.
+- `e2e_gemini`: real Decision and Live APIs.
 
 ## Versions and releases
 
@@ -51,21 +51,16 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
 2. **`gemini.rs`**: Live session over a raw WebSocket. One actor task owns the state; events carry an `epoch` so a replaced session's messages are ignored.
    - Tools (`tools.rs`): focused structured tools for the primary brain — observation (`observe_workspace`, `inspect_element`, `search_workspace`, `observe_changes`), interaction (`click_element`, `type_text`, `press_keys`, `scroll`, `drag_element`, `select_element`, `browser_action`, `manage_window`, `manage_files`, `edit_document`, `undo_action`), task/verification (`get_task_status`, `update_task_progress`, `cancel_task`, `verify_action`), `annotate` (draw on screen: circle/arrow/highlight/label/clear, guide mode), plus `remember`, `forget_memory`, `confirm_action`, `calculate`, `stop_task`.
    - Structured tool calls run in arrival order through a serial worker; multiple calls per response are supported. Results are structured JSON; screenshots are sent back to Live as input context when available.
-   - `act` is a temporary legacy fallback to the old planner model during the Single Brain migration; it must not be used as a permanent second orchestration path.
    - Handles resumption, goAway, cancellation and `muted` after Stop.
-   - Live frames (`frames.rs`): while a structured tool or `act` task runs and `live_frames` is on, a streamer captures the primary screen once a second and sends diff-gated JPEGs (max side 1280) as `realtimeInput.video`. Capture is refused when idle/stopped, when `Hands` has published a password-field/dialog block into the shared `FrameGate` (updated on every observe/capture/command), when a blocked/elevated app is in front, or when UIA says a password field is focused (checked fresh per frame). The actor re-checks before sending, so frames never go out while idle. Observation screenshots still go through `send_frame` (clientContent) because they carry the ref grid.
+   - Live frames (`frames.rs`): while a structured tool runs and `live_frames` is on, a streamer captures the primary screen once a second and sends diff-gated JPEGs (max side 1280) as `realtimeInput.video`. Capture is refused when idle/stopped, when `Hands` has published a password-field/dialog block into the shared `FrameGate` (updated on every observe/capture/command), when a blocked/elevated app is in front, or when UIA says a password field is focused (checked fresh per frame). The actor re-checks before sending, so frames never go out while idle. Observation screenshots still go through `send_frame` (clientContent) because they carry the ref grid.
    - The user's transcript goes to `Approvals::hear` and clears the abort.
    - `audio.rs` (cpal): mic 16 kHz PCM16 in 100 ms chunks; speaker 24 kHz queue with flush. With `echo_cancel`, the mic is read from the Windows Voice Capture DSP (`aec.rs`) so the user can talk over Ottoman. Otherwise, or if the DSP fails, it is half duplex (mic gated while speaking). The DSP's loopback only produces audio while something renders, so the speaker stream stays open.
-   - `act` first tries `instant.rs` (regex matches for short requests such as "scroll down"), then runs the planner.
-3. **`planner.rs`**: temporary legacy fallback (removed in migration Phase 5). Loop of observe → stream `streamGenerateContent` (SSE) → `LineBuf` → `commands::parse` → `Hands::run` per line. Live-driven work now uses `tools.rs` and `task::TaskManager`, not this planner.
-   - A batch stops at the first failure; after that, the model gets a fresh view.
-   - Ends on `done` or `ask`, Stop, 40 steps or 25 turns; `task.rs` tracks a `TaskSession` (`TaskStatus`) and builds the bounded `TaskContext` (handoff, constraints, recalled facts, past tasks) for the prompt. A `done` claim is checked by `Decider::verified` against a fresh view; rejected claims return to the planner, after 3 unverified claims the report is `failed`. Tasks time out after 10 minutes.
-   - `Model` is a trait, so tests use a scripted fake.
-   - `thinking()` asks for the lowest thinking level each model allows. The done-check runs concurrently with the next turn. `timing:` lines go to the log.
-4. **`commands.rs`**: the command language (`click #N`, `click X Y` on a 0–1000 grid over the squared screenshot, `type #N "text" enter`, ...). Adding a verb means:
+   - `instant.rs` (regex short requests) is currently unused by the Live path; kept for the local reflex layer.
+3. **`task.rs` / `metrics.rs`**: `TaskManager` owns Live task state (status, step/time budgets, repeated-action guard, verification evidence; completion needs fresh observation/verification). `metrics.rs` accumulates per-task stage time (perception/model/safety/action/verification), round trips, approvals + wait time, interruptions and live-frame counts, logging one `timing: task {...}` JSON line when a task ends.
+4. **`commands.rs`**: the executor command language (`click #N`, `click X Y` on a 0–1000 grid over the squared screenshot, `type #N "text" enter`, ...). Structured tools build `Cmd`s directly; text parsing remains for tests/benchmarks. Adding a verb means:
    - `Cmd` + `parse_verb` here
    - execution in `hands.rs`
-   - the reference in `prompt.rs` (`PLAN_WORK`)
+   - a structured tool in `tools.rs` + guidance in `prompt.rs` (`LIVE_WORK`)
 5. **`hands.rs`**: the executor. `Focus` is `Web`, `App(hwnd)` or `Screen`. `observe()` builds the view: the window list, a bounded "what changed" diff since the last view of the same focus (`snapshot::changed`), `[ref]` lines, and a JPEG (left out while a password field is focused).
    - Routes each command to `browser.rs` (Web), `desktop.rs` (App) or `input.rs` (Screen).
    - Refuses a command line that has already failed twice.
@@ -104,7 +99,7 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
 
 Pure logic, plus fakes:
 - `cdp::mock` (WebSocket CDP server)
-- the scripted planner `Model`
+- metrics aggregation/table formatting
 - the safety timing tests (abort under 200 ms, purchase waits for approval)
 
-Real behaviour is covered by `tests/e2e.rs` against `demo/public/` pages, Calculator and the Gemini APIs.
+Real behaviour is covered by `tests/e2e.rs` against `demo/public/` pages, Calculator and the Gemini APIs; `tests/benchmark.rs` is the repeatable latency/experience benchmark.

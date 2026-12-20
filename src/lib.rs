@@ -1,7 +1,7 @@
 //! Ottoman: a voice companion that drives the user's Chrome and Windows apps.
 //!
-//! Gemini Live (`gemini`) talks with the user and hands work to the planner (`planner`), which looks at the screen
-//! (`hands`) and writes one-line commands (`commands`) run by the browser (`browser`, over `cdp`) or desktop
+//! Gemini Live (`gemini`) is the only brain: it talks with the user and calls structured tools (`tools`)
+//! that look at the screen (`hands`) and run commands (`commands`) through the browser (`browser`, over `cdp`) or desktop
 //! (`desktop`, UI Automation; `input` for real mouse and keys) executors, behind the safety gates (`safety`).
 
 pub mod aec;
@@ -25,9 +25,9 @@ pub mod hooks;
 pub mod input;
 pub mod instant;
 pub mod memory;
+pub mod metrics;
 pub mod orb;
 pub mod overlay;
-pub mod planner;
 pub mod pointer;
 pub mod prompt;
 pub mod safety;

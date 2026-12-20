@@ -217,6 +217,7 @@ impl Approvals {
         if let Some(old) = self.pending.lock().unwrap().replace(Pending { id, summary: summary.into(), heard: String::new(), fp, tx }) {
             let _ = old.tx.send(false);
         }
+        let asked_at = Instant::now();
         tracing::info!("approval asked: {summary}");
         self.ui.send(UiEvent::Approval(Some(summary.into())));
         let ok = tokio::select! {
@@ -233,6 +234,7 @@ impl Approvals {
         if !superseded {
             self.ui.send(UiEvent::Approval(None));
         }
+        crate::metrics::approval(asked_at.elapsed(), ok);
         tracing::info!("approval {}: {summary}", if ok { "given" } else { "declined" });
         ok
     }

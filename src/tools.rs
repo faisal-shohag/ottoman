@@ -1,6 +1,6 @@
 //! Focused structured tools for Gemini Live (the Single Brain). Tool calls validate structured arguments,
 //! route computer work through the existing `Hands`/`Cmd` execution and safety gates, update workspace/task
-//! state, and return a structured result. No planner model is called from this path.
+//! state, and return a structured result. Gemini Live is the only brain.
 
 use std::sync::{Arc, Mutex};
 
@@ -100,6 +100,12 @@ pub fn declarations() -> Value {
             "click_element",
             "Click an element by ref or by X Y grid point. Ordinary clicks in apps/pages are automatic; send/pay/delete/publish style controls still pass through the safety gate.",
             obj(props, &[])
+        ),
+        decl("hover_element", "Move the pointer over an element by ref or X Y grid point without clicking (menus, tooltips).", obj(target_props(), &[])),
+        decl(
+            "wait_for",
+            "Wait briefly for the screen to settle: give ms (max 10000) or text to wait until it appears in the view.",
+            obj(json!({ "ms": { "type": "INTEGER" }, "text": { "type": "STRING" } }), &[])
         ),
         decl(
             "type_text",
@@ -263,21 +269,10 @@ pub fn declarations() -> Value {
             obj(json!({ "expression": { "type": "STRING" } }), &["expression"])
         ),
         decl("stop_task", "Stop the task that is running on the computer.", obj(json!({}), &[])),
-        decl(
-            "act",
-            "LEGACY FALLBACK ONLY (temporary during migration): delegate a whole task to the old planner model. Prefer observe_workspace and the structured interaction tools for all computer work; use act only when the structured tools cannot complete the task.",
-            obj(
-                json!({
-                    "task": { "type": "STRING" },
-                    "context": { "type": "STRING", "description": "Optional concrete details from the conversation." }
-                }),
-                &["task"]
-            )
-        ),
     ])
 }
 
-/// Whether `name` is one of the runtime-executed structured tools (not memory/math/confirm/legacy act).
+/// Whether `name` is one of the runtime-executed structured tools (not memory/math/confirm).
 pub fn is_tool(name: &str) -> bool {
     matches!(
         name,
@@ -286,6 +281,8 @@ pub fn is_tool(name: &str) -> bool {
             | "search_workspace"
             | "observe_changes"
             | "click_element"
+            | "hover_element"
+            | "wait_for"
             | "type_text"
             | "press_keys"
             | "scroll"
@@ -503,6 +500,12 @@ struct ClickArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WaitArgs {
+    ms: Option<i64>,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TypeArgs {
     r#ref: usize,
     text: String,
@@ -753,6 +756,34 @@ pub async fn execute(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
             let sig = format!("click {}{}{}", target_label(&target), if right { " right" } else { "" }, if double { " double" } else { "" });
             let target_id = target_id(&target);
             run_cmd(hands, tasks, name, &sig, Cmd::Click { target, right, double }, target_id).await
+        }
+        "hover_element" => {
+            let a: ClickArgs = match parse(&args) {
+                Ok(a) => a,
+                Err(e) => return invalid(hands, name, e),
+            };
+            if let Some(r) = check_obs(hands, name, a.observation_id) {
+                return r;
+            }
+            let target = match check_target_args(a.r#ref, a.x, a.y, name) {
+                Ok(t) => t,
+                Err(e) => return invalid(hands, name, e),
+            };
+            let sig = format!("hover {}", target_label(&target));
+            let target_id = target_id(&target);
+            run_cmd(hands, tasks, name, &sig, Cmd::Hover(target), target_id).await
+        }
+        "wait_for" => {
+            let a: WaitArgs = match parse(&args) {
+                Ok(a) => a,
+                Err(e) => return invalid(hands, name, e),
+            };
+            let (ms, text) = (a.ms.map(|m| m.clamp(0, 10_000) as u64), a.text.filter(|s| !s.trim().is_empty()));
+            if ms.is_none() && text.is_none() {
+                return invalid(hands, name, "Give ms or text to wait for.");
+            }
+            let sig = format!("wait {}", text.as_deref().unwrap_or("ms"));
+            run_cmd(hands, tasks, name, &sig, Cmd::Wait { ms, text }, None).await
         }
         "type_text" => {
             let a: TypeArgs = match parse(&args) {
@@ -1326,14 +1357,14 @@ mod tests {
             "confirm_action",
             "calculate",
             "stop_task",
-            "act",
+            "hover_element",
+            "wait_for",
         ] {
             assert!(names.contains(&want), "missing {want}: {names:?}");
         }
         assert!(tools.iter().all(|t| t["behavior"] == "NON_BLOCKING"));
         assert_eq!(tools[0]["name"], "observe_workspace");
-        let act = tools.iter().find(|t| t["name"] == "act").unwrap();
-        assert!(act["parameters"]["properties"].get("context").is_some());
+        assert!(!names.contains(&"act"), "legacy act must be gone: {names:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

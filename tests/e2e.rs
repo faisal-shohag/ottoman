@@ -1,4 +1,4 @@
-//! End-to-end checks of the executor on a real Chrome and real Windows apps, without the models: scripted planner
+//! End-to-end checks of the executor on a real Chrome and real Windows apps, without the models: scripted executor
 //! commands, results checked independently (the demo server's log, UI Automation through tests/uia.ps1).
 //!
 //!   cargo test --test e2e -- --ignored --test-threads=1
@@ -608,12 +608,12 @@ async fn e2e_excalidraw() {
     }
 }
 
-/// The real Gemini APIs with the configured models: Decision answers, planner commands, a Live session that speaks.
+/// The real Gemini APIs with the configured models: Decision answers and a Live session that speaks.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "calls Gemini (needs GEMINI_API_KEY in .env); run with --ignored"]
 async fn e2e_gemini() {
     use futures_util::{SinkExt, StreamExt};
-    use ottoman::{decider::Decider, gemini, planner::Model};
+    use ottoman::{decider::Decider, gemini};
     use tokio_tungstenite::tungstenite::Message;
 
     let _ = dotenvy::dotenv();
@@ -627,16 +627,6 @@ async fn e2e_gemini() {
     let yes = d.approves("Pay $27.99 for a wireless mouse?", "yeah go ahead").await.unwrap();
     let no = d.approves("Pay $27.99 for a wireless mouse?", "wait, not yet").await.unwrap();
     assert!(yes > 0.8 && no < 0.5, "yes {yes:.2}, no {no:.2}");
-
-    let planner = ottoman::planner::Gemini::new(key.clone(), cfg.planner_model.clone());
-    let view = "Task: open the shop page\n\nSteps so far:\n(none yet)\n\nCurrent view:\nChrome tab:\nPage: \"Demo\" http://localhost:5555/\n[1] link \"Shop\"\n[2] link \"Cart (0)\"\n\nReply with commands only.";
-    let mut rx = planner.stream(ottoman::prompt::planner(""), view.into(), None, ottoman::planner::Effort::Fast);
-    let mut reply = String::new();
-    while let Some(c) = rx.recv().await {
-        reply += &c.expect("planner reply");
-    }
-    let cmds: Vec<_> = reply.lines().filter_map(parse).collect();
-    assert!(!cmds.is_empty() && cmds.iter().all(Result::is_ok), "planner wrote: {reply}");
 
     let url = format!("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}");
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.expect("Live connects");

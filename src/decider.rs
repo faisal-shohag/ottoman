@@ -35,6 +35,13 @@ impl Decider {
 
     /// P(yes) for one yes/no question about `input`.
     pub async fn yes(&self, input: &[Input<'_>], question: &str) -> Result<f64, String> {
+        let started = std::time::Instant::now();
+        let out = self.yes_inner(input, question).await;
+        crate::metrics::record(crate::metrics::Stage::Model, started.elapsed());
+        out
+    }
+
+    async fn yes_inner(&self, input: &[Input<'_>], question: &str) -> Result<f64, String> {
         let body = request(&self.model, input, question);
         let res = self.http.post(&self.url).header("x-goog-api-key", &self.key).json(&body).send().await.map_err(|e| e.to_string())?;
         let status = res.status();

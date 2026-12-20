@@ -6,6 +6,8 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 ## Unreleased
 
 ### Added
+- Per-task latency and experience metrics: every task logs one `timing: task {...}` JSON summary with per-stage time (perception, model, safety, action, verification), model round trips, tool calls, live frames sent/skipped, approvals asked/declined, time spent waiting on your approval, and interruptions — so "faster" and "feels human" are numbers. New fixed benchmark (`cargo test --test benchmark -- --ignored --nocapture --test-threads=1`): 10 scripted demo-site tasks plus desktop open/close rows, printing and saving a summary table.
+- `hover_element` and `wait_for` tools (the last two planner-only capabilities), so menus/tooltips and waiting for a page to settle work in the single-brain path.
 - Live frames: while a task runs, Ottoman streams the screen to the Gemini Live model about once a second (`realtimeInput.video`, diff-gated so an unchanged screen sends nothing, capped at 1280px), so it watches pages load, dialogs appear and actions land instead of waiting for the next observation. It never captures while a password field is focused, a dialog is open, a blocked app is in front, no task is running, or after Stop; the orb and annotation overlay are excluded from capture. Switch it off under Settings → Control → "Watch while working" (`live_frames`).
 - Annotation overlay and guide mode: Ottoman can draw on your screen — circle a control, arrow to it, highlight a region, or put a short label next to it — to show or teach without clicking ("where is…?", "show me how"). Drawings are click-through (they never block your mouse), fade out on their own, clear instantly on Stop/Esc twice, and are excluded from Ottoman's own screenshots and live frames so it never reads its own marks. New `annotate` tool; switch it off under Settings → Control → "Draw on screen" (`annotations`).
 - Pointer aim and visible-change checks (when "Check each step worked" is on): before clicks, Ottoman screenshots the screen with its pointer on the target and asks the vision model whether the aim is on the right control/object; after clicks, it screenshots again and compares before/after to catch wrong-target or no-op actions. Results go back to the planner as Aim check / Screen check notes.
@@ -24,6 +26,9 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Instant commands: short requests such as "scroll down", "go back", "press enter" or "open Notepad" run without the planner.
 - Redesigned Settings window with General, Voice, Models, Control and Safety pages.
 - Ottoman's text uses the Inter typeface, bundled in the exe (SIL Open Font License).
+
+### Removed
+- The legacy planner model and its `act` fallback are gone: Gemini Live with structured tools is now the only orchestration path (single brain). The `planner_model` setting is ignored (old `config.toml` files still load; it is no longer written back or shown in Settings). Short instant commands ("scroll down") now go through the voice model like everything else until the local reflex layer lands.
 
 ### Changed
 - Everyday, reversible actions no longer ask for approval: dismissing notifications, closing/minimizing windows or apps, opening/focusing, scrolling, selecting, navigation, typing/searching, safe keys, and media controls are automatic; destructive/external actions (discard unsaved work, delete account, cancel subscription, send/pay/post/upload) still require explicit approval.
