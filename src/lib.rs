@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod orb;
 pub mod overlay;
 pub mod perception;
+pub mod pipeline;
 pub mod pointer;
 pub mod prompt;
 pub mod safety;

@@ -61,6 +61,9 @@ pub struct WorkspaceContext {
     pub observation_id: u64,
     /// Bounded latest observation text and the last meaningful change description.
     pub last_view: String,
+    /// Full latest observation text (bounded at 64k), published here so snapshot reads
+    /// (inspect/search) can run without locking the executor while computer work is in flight.
+    pub view_full: String,
     pub last_change: Option<String>,
     /// A short key for the active surface (app hwnd + url/window). Changes invalidate selections/references.
     key: String,
@@ -126,6 +129,7 @@ impl WorkspaceContext {
     pub fn record_view(&mut self, view: &str, change: Option<String>) -> u64 {
         self.observation_id = self.observation_id.wrapping_add(1).max(1);
         self.last_view = clip_chars(view, 6000);
+        self.view_full = clip_chars(view, 64_000);
         self.last_change = change.map(|c| clip_chars(&c, 1200));
         self.last_observed = Some(Instant::now());
         self.observation_id

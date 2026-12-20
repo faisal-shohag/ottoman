@@ -1,10 +1,11 @@
 //! Gemini Live session over a raw WebSocket: mic audio in, speech out, transcripts, and the primary brain's tools.
 //! Session rules carried over from the old live.ts: resumption handles, "already connected" retries, at most three
 //! failures in a row, goAway reconnects, tool-call cancellation, a generation counter so a replaced session's events
-//! are ignored, and `muted` after Stop. Structured tools run through a serial queue; Gemini Live is the only brain.
+//! are ignored, and `muted` after Stop. Structured tools run through the pipeline scheduler (`pipeline.rs`): computer work stays serial and
+//! ordered, independent/read-only/memory work and approval waits overlap it. Gemini Live is the only brain.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,7 @@ use crate::{
     hands::Hands,
     history::History,
     memory::{self, Memory},
+    pipeline::{Class, Scheduler},
     safety::{Abort, Approvals, Gate},
 };
 
@@ -180,7 +182,7 @@ enum Event {
     Opened(u64, mpsc::UnboundedSender<Message>),
     OpenFailed(u64, String),
     Mic(Vec<i16>),
-    ToolDone(u64, String, String, Value, Option<Vec<u8>>),
+    ToolDone(u64, String, String, Value, Option<Vec<u8>>, Duration),
     /// One live frame (JPEG) from the streamer, to send as `realtimeInput.video` if still allowed.
     LiveFrame(Vec<u8>),
     /// One formatted perception batch from the bus consumer, to inject if still allowed.
@@ -228,8 +230,11 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
             answer_heard: None,
             spoken: String::new(),
             transcript: Transcript::default(),
-            tool_queue: VecDeque::new(),
-            active_tool: None,
+            scheduler: Scheduler::default(),
+            calls: HashMap::new(),
+            handles: HashMap::new(),
+            batches: VecDeque::new(),
+            next_batch: 0,
             turn_begun: false,
             task_active,
             perception_active,
@@ -239,6 +244,38 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
         }
     });
     cmd_tx
+}
+
+/// One queued or running tool call.
+struct Call {
+    name: String,
+    args: Value,
+    class: Class,
+    batch: usize,
+}
+
+enum SlotState {
+    Pending,
+    Done(Value, Option<Vec<u8>>),
+    /// Cancelled by the model; resolved without a response.
+    Cancelled,
+    Sent,
+}
+
+struct Slot {
+    id: String,
+    name: String,
+    state: SlotState,
+}
+
+/// The calls from one model response, answered in their original order.
+struct Batch {
+    seq: usize,
+    slots: Vec<Slot>,
+    started: Option<Instant>,
+    durations: Duration,
+    resolved: usize,
+    counted: bool,
 }
 
 struct Session {
@@ -263,10 +300,14 @@ struct Session {
     answer_heard: Option<Instant>,
     /// Recent conversation; persists across reconnects, cleared by New conversation.
     transcript: Transcript,
-    /// Structured tool calls waiting to run in order (one session worker; multiple calls per response supported).
-    tool_queue: VecDeque<(String, String, Value)>,
-    /// Currently running structured tool: (call id, tool name, task handle).
-    active_tool: Option<(String, String, tokio::task::JoinHandle<()>)>,
+    /// Pipeline scheduler deciding which queued calls may start (see `pipeline.rs`).
+    scheduler: Scheduler,
+    /// Queued/running calls by id, and their task handles while running.
+    calls: HashMap<String, Call>,
+    handles: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Tool-call batches in arrival order; responses flush in call order (longest finished prefix first).
+    batches: VecDeque<Batch>,
+    next_batch: usize,
     /// Whether a task was already begun for the current user turn.
     turn_begun: bool,
     /// Shared with the frame streamer: true while a structured tool is running.
@@ -527,14 +568,14 @@ impl Session {
     /// Publishes whether computer work is running, for the frame streamer. Call after anything that starts or
     /// ends a tool.
     fn refresh_active(&self) {
-        self.task_active.store(self.active_tool.is_some() || !self.tool_queue.is_empty(), Ordering::SeqCst);
+        self.task_active.store(!self.scheduler.is_empty(), Ordering::SeqCst);
         self.refresh_perception();
     }
 
     /// Opens the perception bus only while a task/turn is active in a live, unmuted, unstopped session
     /// with the setting on. Call after anything that changes turn/tool/mute/setup state.
     fn refresh_perception(&self) {
-        let active = self.setup && (self.turn_begun || self.active_tool.is_some() || !self.tool_queue.is_empty());
+        let active = self.setup && (self.turn_begun || !self.scheduler.is_empty());
         let enabled = self.d.cfg.lock().map(|c| c.perception_updates).unwrap_or(false);
         let open = crate::perception::may_emit(enabled, active, self.d.abort.stopped(), self.muted);
         self.perception_active.store(open, Ordering::SeqCst);
@@ -651,88 +692,318 @@ impl Session {
         self.epoch += 1; // ignore the old session's events
     }
 
-    /// Aborts queued/active structured tools without sending responses (session replacement / Clear).
+    /// Aborts queued/running structured tools without sending responses (session replacement / Clear).
     fn discard_tools(&mut self) {
-        if let Some((_, _, handle)) = self.active_tool.take() {
+        for (_, handle) in self.handles.drain() {
             handle.abort();
         }
-        self.tool_queue.clear();
+        self.scheduler.clear();
+        self.calls.clear();
+        self.batches.clear();
         self.refresh_active();
     }
 
-    /// Stops queued/active structured tools and answers their calls with an error.
+    /// Stops queued/running structured tools and answers their calls with an error, in call order.
+    /// Already-finished calls in the same batches keep their real results.
     fn stop_active_tools(&mut self, reason: &str) {
-        let mut answers: Vec<(String, String)> = vec![];
-        if let Some((id, name, handle)) = self.active_tool.take() {
+        for (_, handle) in self.handles.drain() {
             handle.abort();
-            answers.push((id, name));
         }
-        while let Some((id, name, _)) = self.tool_queue.pop_front() {
-            if !self.cancelled.contains(&id) {
-                answers.push((id, name));
+        self.scheduler.clear();
+        self.calls.clear();
+        let mut resolved: Vec<(usize, String)> = vec![];
+        for batch in &mut self.batches {
+            for slot in &mut batch.slots {
+                if matches!(slot.state, SlotState::Pending) && self.cancelled.contains(&slot.id) {
+                    slot.state = SlotState::Cancelled;
+                    resolved.push((batch.seq, slot.id.clone()));
+                } else if matches!(slot.state, SlotState::Pending) {
+                    slot.state = SlotState::Done(
+                        json!({ "success": false, "action": slot.name, "error_code": "STOPPED", "message": reason, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }),
+                        None,
+                    );
+                    resolved.push((batch.seq, slot.id.clone()));
+                }
             }
         }
-        for (id, name) in answers {
-            self.cancelled.insert(id.clone());
-            self.send(json!({
-                "toolResponse": { "functionResponses": [{
-                    "id": id, "name": name.clone(),
-                    "response": { "success": false, "action": name, "error_code": "STOPPED", "message": reason, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }
-                }] }
-            }));
+        for (seq, id) in resolved {
+            self.note_resolved(seq, &id, Duration::ZERO);
         }
+        self.flush_responses();
         self.d.ui.send(UiEvent::Working(false));
         self.refresh_active();
     }
 
-    /// Starts the next queued structured tool when the serial worker is free.
-    fn pump_tools(&mut self) {
-        if self.active_tool.is_some() {
-            self.refresh_active();
-            return;
+    /// Records one resolved slot; when a batch fully resolves, logs its pipelining metrics.
+    fn note_resolved(&mut self, seq: usize, _id: &str, duration: Duration) {
+        let peak = self.scheduler.peak() as u64;
+        if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == seq) {
+            batch.resolved += 1;
+            batch.durations += duration;
+            if batch.resolved >= batch.slots.len() && !batch.counted {
+                batch.counted = true;
+                let wall = batch.started.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                let saved = if batch.slots.len() > 1 { batch.durations.saturating_sub(wall) } else { Duration::ZERO };
+                crate::metrics::batch(batch.slots.len() as u64, peak, saved);
+                if batch.slots.len() > 1 {
+                    tracing::info!(
+                        "timing: batch {} calls, wall {} ms, summed {} ms, overlap saved ~{} ms",
+                        batch.slots.len(),
+                        wall.as_millis(),
+                        batch.durations.as_millis(),
+                        saved.as_millis()
+                    );
+                }
+            }
         }
+    }
+
+    /// Completes one slot with a result (used for validation errors, skips and stops).
+    fn complete_slot(&mut self, seq: usize, id: &str, response: Value) {
+        if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == seq)
+            && let Some(slot) = batch.slots.iter_mut().find(|s| s.id == id)
+            && matches!(slot.state, SlotState::Pending)
+        {
+            slot.state = SlotState::Done(response, None);
+            self.note_resolved(seq, id, Duration::ZERO);
+        }
+    }
+
+    /// Sends finished responses in original call order: the longest finished prefix of the oldest batch,
+    /// then on into later batches. Cancelled slots resolve silently. Frames go out just before the
+    /// response that produced them, in the same order.
+    fn flush_responses(&mut self) {
         loop {
-            let Some((id, name, args)) = self.tool_queue.pop_front() else {
-                self.refresh_active();
+            let Some(batch) = self.batches.front_mut() else { return };
+            let mut responses: Vec<Value> = vec![];
+            let mut frames: Vec<Vec<u8>> = vec![];
+            for slot in &mut batch.slots {
+                match std::mem::replace(&mut slot.state, SlotState::Sent) {
+                    SlotState::Done(response, frame) => {
+                        if let Some(f) = frame {
+                            frames.push(f);
+                        }
+                        responses.push(json!({ "id": slot.id, "name": slot.name, "response": response }));
+                    }
+                    SlotState::Cancelled | SlotState::Sent => {}
+                    SlotState::Pending => {
+                        slot.state = SlotState::Pending;
+                        break;
+                    }
+                }
+            }
+            let drained = batch.slots.iter().all(|s| matches!(s.state, SlotState::Sent));
+            if drained {
+                self.batches.pop_front();
+            }
+            if responses.is_empty() && !drained {
                 return;
-            };
-            if self.cancelled.remove(&id) {
-                continue;
             }
-            if self.d.abort.stopped() {
-                self.send(json!({
-                    "toolResponse": { "functionResponses": [{
-                        "id": id, "name": name.clone(),
-                        "response": { "success": false, "action": name, "error_code": "STOPPED", "message": crate::safety::STOPPED, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }
-                    }] }
-                }));
-                continue;
+            for frame in &frames {
+                self.send_frame(frame);
             }
-            let epoch = self.epoch;
-            let ev = self.ev.clone();
-            let hands = self.d.hands.clone();
-            let tasks = self.d.tasks.clone();
-            let abort = self.d.abort.clone();
-            let ui = self.d.ui.clone();
-            let call_id = id.clone();
-            let call_name = name.clone();
-            ui.send(UiEvent::Working(true));
-            ui.status(format!("Working: {name}"));
-            let handle = tokio::spawn(async move {
-                let started = Instant::now();
-                let mut h = hands.lock().await;
-                let reply = crate::tools::execute(&mut h, &tasks, &abort, &call_name, args).await;
-                drop(h);
-                crate::metrics::record(crate::metrics::Stage::of_tool(&call_name), started.elapsed());
-                crate::metrics::tool_call();
-                tracing::info!("timing: tool {call_name} {} ms", started.elapsed().as_millis());
-                tracing::info!("tool {call_name} -> {}", reply.response);
-                let _ = ev.send(Event::ToolDone(epoch, call_id, call_name, reply.response, reply.frame));
-            });
-            self.active_tool = Some((id, name, handle));
-            self.refresh_active();
-            return;
+            if !responses.is_empty() {
+                self.send(json!({ "toolResponse": { "functionResponses": responses } }));
+            }
+            if !drained {
+                return;
+            }
         }
+    }
+
+    /// Cancels later computer-work slots in a batch after a failure or a declined approval: the model
+    /// batched them assuming the earlier call succeeded, so running them could act on a wrong state
+    /// (or, after a decline, do the very thing the user just refused). Independent, read-only and
+    /// memory calls in the batch still run; their results stay in order.
+    fn cancel_batch_rest(&mut self, seq: usize, after_id: &str, code: &str, message: &str) {
+        let mut targets: Vec<String> = vec![];
+        if let Some(batch) = self.batches.iter().find(|b| b.seq == seq) {
+            let mut past = false;
+            for slot in &batch.slots {
+                if past
+                    && matches!(slot.state, SlotState::Pending)
+                    && self.calls.get(&slot.id).is_some_and(|c| matches!(c.class, Class::Hands | Class::Approval))
+                {
+                    targets.push(slot.id.clone());
+                }
+                if slot.id == after_id {
+                    past = true;
+                }
+            }
+        }
+        for id in targets {
+            self.scheduler.cancel(&id);
+            self.calls.remove(&id);
+            self.complete_slot(
+                seq,
+                &id,
+                json!({ "success": false, "action": self.batches.iter().find(|b| b.seq == seq).and_then(|b| b.slots.iter().find(|s| s.id == id)).map(|s| s.name.clone()).unwrap_or_default(), "error_code": code, "message": message, "workspace_changed": false, "observation_available": false, "recoverable": true, "requires_new_observation": true }),
+            );
+        }
+    }
+
+    /// Starts every queued call the scheduler allows, overlapping independent work around computer work.
+    fn pump_tools(&mut self) {
+        loop {
+            let startable = self.scheduler.startable();
+            if startable.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for id in startable {
+                let Some(call) = self.calls.get(&id) else { continue };
+                if self.cancelled.remove(&id) {
+                    let seq = call.batch;
+                    self.scheduler.cancel(&id);
+                    self.calls.remove(&id);
+                    if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == seq)
+                        && let Some(slot) = batch.slots.iter_mut().find(|s| s.id == id)
+                    {
+                        slot.state = SlotState::Cancelled;
+                    }
+                    self.note_resolved(seq, &id, Duration::ZERO);
+                    progressed = true;
+                    continue;
+                }
+                // After Stop, queued computer work answers STOPPED instead of running. Arithmetic and
+                // memory writes are harmless and keep their old immediate behaviour.
+                if self.d.abort.stopped() && matches!(call.class, Class::Hands | Class::Approval | Class::ReadOnly) {
+                    let (seq, name) = (call.batch, call.name.clone());
+                    self.scheduler.cancel(&id);
+                    self.calls.remove(&id);
+                    self.complete_slot(
+                        seq,
+                        &id,
+                        json!({ "success": false, "action": name, "error_code": "STOPPED", "message": crate::safety::STOPPED, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }),
+                    );
+                    progressed = true;
+                    continue;
+                }
+                self.spawn_call(&id);
+                progressed = true;
+            }
+            self.flush_responses();
+            if !progressed {
+                break;
+            }
+        }
+        if self.scheduler.is_empty() {
+            self.d.ui.send(UiEvent::Working(false));
+        }
+        self.refresh_active();
+    }
+
+    /// Spawns one scheduled call. Computer work locks `Hands` (the scheduler guarantees it is alone);
+    /// snapshot reads, arithmetic, memory and approvals run without that lock, overlapping it.
+    fn spawn_call(&mut self, id: &str) {
+        let Some(call) = self.calls.remove(id) else { return };
+        self.scheduler.started(id);
+        if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == call.batch)
+            && batch.started.is_none()
+        {
+            batch.started = Some(Instant::now());
+        }
+        let epoch = self.epoch;
+        let ev = self.ev.clone();
+        let call_id = id.to_string();
+        let name = call.name.clone();
+        let args = call.args;
+        let class = call.class;
+        self.d.ui.send(UiEvent::Working(true));
+        self.d.ui.status(format!("Working: {name}"));
+        let hands = self.d.hands.clone();
+        let tasks = self.d.tasks.clone();
+        let abort = self.d.abort.clone();
+        let gate = self.d.gate.clone();
+        let memory = self.d.memory.clone();
+        let workspace = self.d.workspace.clone();
+        let remember = self.d.cfg.lock().map(|c| c.remember).unwrap_or(false);
+        let handle = tokio::spawn(async move {
+            let started = Instant::now();
+            let (response, frame) = match class {
+                Class::Hands => {
+                    let mut h = hands.lock().await;
+                    let reply = crate::tools::execute(&mut h, &tasks, &abort, &name, args).await;
+                    (reply.response, reply.frame)
+                }
+                Class::ReadOnly => {
+                    let reply = crate::tools::execute_readonly(&workspace, &tasks, &name, args);
+                    (reply.response, reply.frame)
+                }
+                Class::Approval => {
+                    // The scheduler kept computer work out, so the scope is read from settled state and
+                    // the exact-action grant binds to where the work will happen.
+                    let summary = args["summary"].as_str().unwrap_or("").to_string();
+                    let scope = hands.lock().await.scope_now().await;
+                    let ok = gate.confirm(&summary, scope).await;
+                    (
+                        json!({ "approved": ok, "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }),
+                        None,
+                    )
+                }
+                Class::Memory if name == "remember" => {
+                    if !remember {
+                        (json!({ "error": "Remembering is turned off in Settings." }), None)
+                    } else {
+                        let fact = args["fact"].as_str().unwrap_or("");
+                        (
+                            match memory.add(fact) {
+                                Ok(saved) => json!({ "output": format!("Saved for future conversations: {saved}") }),
+                                Err(e) => json!({ "error": e }),
+                            },
+                            None,
+                        )
+                    }
+                }
+                Class::Memory => {
+                    if !remember {
+                        (json!({ "error": "Remembering is turned off in Settings." }), None)
+                    } else {
+                        let query = args["query"].as_str().unwrap_or("").trim();
+                        if is_clear_all(query) {
+                            (
+                                match memory.clear() {
+                                    Ok(()) => json!({ "output": "Forgot everything Ottoman remembered." }),
+                                    Err(e) => json!({ "error": e }),
+                                },
+                                None,
+                            )
+                        } else {
+                            (
+                                match memory.forget(query) {
+                                    Ok(r) if r.is_empty() => json!({ "output": "No remembered fact matched that." }),
+                                    Ok(r) => json!({ "output": format!("Forgot: {}", r.join("; ")) }),
+                                    Err(e) => json!({ "error": e }),
+                                },
+                                None,
+                            )
+                        }
+                    }
+                }
+                Class::Independent if name == "annotate" => {
+                    crate::overlay::clear();
+                    (
+                        json!({ "success": true, "action": "annotate", "result": "Cleared the on-screen drawings.", "workspace_changed": false, "observation_available": true, "recoverable": false, "requires_new_observation": false }),
+                        None,
+                    )
+                }
+                Class::Independent => {
+                    let e = args["expression"].as_str().unwrap_or("");
+                    (
+                        match calc::calculate(e) {
+                            Ok(v) => json!({ "output": format!("{e} = {}", calc::format(v)) }),
+                            Err(err) => json!({ "error": err }),
+                        },
+                        None,
+                    )
+                }
+            };
+            crate::metrics::record(crate::metrics::Stage::of_tool(&name), started.elapsed());
+            crate::metrics::tool_call();
+            tracing::info!("timing: tool {name} {} ms", started.elapsed().as_millis());
+            let _ = ev.send(Event::ToolDone(epoch, call_id, name, response, frame, started.elapsed()));
+        });
+        self.handles.insert(id.to_string(), handle);
     }
 
     /// Sends a screenshot from an observation tool back to the Live session as input context.
@@ -790,7 +1061,7 @@ impl Session {
                 // Re-check at inject time: never while idle, stopped, muted, or without a live session.
                 // turnComplete stays false so the note informs the current turn instead of starting one.
                 let enabled = self.d.cfg.lock().map(|c| c.perception_updates).unwrap_or(false);
-                let active = self.turn_begun || self.active_tool.is_some() || !self.tool_queue.is_empty();
+                let active = self.turn_begun || !self.scheduler.is_empty();
                 if self.setup && self.out.is_some() && crate::perception::may_emit(enabled, active, self.d.abort.stopped(), self.muted) {
                     self.send(json!({
                         "clientContent": {
@@ -801,7 +1072,7 @@ impl Session {
                 }
             }
             Event::Reconnect => {
-                if self.out.is_none() && (self.d.audio.mic_active() || self.active_tool.is_some()) {
+                if self.out.is_none() && (self.d.audio.mic_active() || !self.scheduler.is_empty()) {
                     self.connect();
                 }
             }
@@ -812,30 +1083,50 @@ impl Session {
                         o.send(Message::Text(json!({ "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } } }).to_string().into()));
                 }
             }
-            Event::ToolDone(epoch, id, name, response, frame) => {
-                let was_active = self.active_tool.as_ref().is_some_and(|(a, _, _)| *a == id);
-                if was_active {
-                    self.active_tool = None;
-                }
-                if self.cancelled.remove(&id) {
-                    self.pump_tools();
-                    self.refresh_active();
-                    return; // the user interrupted; the model no longer waits for it
-                }
-                // Tool calls belong to the session that sent them; answering an old call in a new session makes the
-                // server close it.
+            Event::ToolDone(epoch, id, name, response, frame, duration) => {
+                self.handles.remove(&id);
+                self.scheduler.finished(&id);
+                // Tool calls belong to the session that sent them; answering an old call in a new session
+                // makes the server close it. A replaced session already discarded its batches.
                 if epoch != self.epoch {
                     self.refresh_active();
                     return;
                 }
-                if let Some(frame) = frame {
-                    self.send_frame(&frame);
+                if self.cancelled.remove(&id) {
+                    self.pump_tools();
+                    self.refresh_active();
+                    return; // the model cancelled it; its slot already resolved silently
                 }
                 tracing::info!("tool {name} -> {response}");
-                self.send(json!({ "toolResponse": { "functionResponses": [{ "id": id, "name": name, "response": response }] } }));
-                if self.active_tool.is_none() && self.tool_queue.is_empty() {
-                    self.d.ui.send(UiEvent::Working(false));
+                let seq = self.batches.iter().find(|b| b.slots.iter().any(|s| s.id == id)).map(|b| b.seq);
+                if let Some(seq) = seq {
+                    let args = Value::Null;
+                    let declined = name == "confirm_action" && response["approved"] == false;
+                    let failed = response["success"] == false && crate::pipeline::failure_cancels_batch(&name, &args);
+                    if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == seq)
+                        && let Some(slot) = batch.slots.iter_mut().find(|s| s.id == id)
+                        && matches!(slot.state, SlotState::Pending)
+                    {
+                        slot.state = SlotState::Done(response, frame);
+                    }
+                    self.note_resolved(seq, &id, duration);
+                    if declined {
+                        self.cancel_batch_rest(
+                            seq,
+                            &id,
+                            "USER_DECLINED",
+                            "Skipped: the user declined the approval earlier in this batch. Do not do it; ask what to do instead.",
+                        );
+                    } else if failed {
+                        self.cancel_batch_rest(
+                            seq,
+                            &id,
+                            "SKIPPED_AFTER_FAILURE",
+                            "Skipped: an earlier call in this batch failed, so this was not run. Observe again and retry only what still applies.",
+                        );
+                    }
                 }
+                self.flush_responses();
                 self.pump_tools();
             }
         }
@@ -966,7 +1257,7 @@ impl Session {
                 self.answer_heard = None;
                 if !self.turn_begun {
                     self.turn_begun = true;
-                    if self.active_tool.is_some() || !self.tool_queue.is_empty() {
+                    if !self.scheduler.is_empty() {
                         crate::metrics::interruption();
                         self.d.abort.abort();
                         self.stop_active_tools("Superseded by a newer user request; ignore the previous task.");
@@ -1009,112 +1300,95 @@ impl Session {
             self.turn_begun = false;
         }
         for id in p.cancelled {
-            let mut active_cancelled = false;
-            if self.active_tool.as_ref().is_some_and(|(a, _, _)| *a == id)
-                && let Some((_, _, handle)) = self.active_tool.take()
-            {
-                handle.abort();
-                active_cancelled = true;
-            }
-            self.tool_queue.retain(|(i, _, _)| i != &id);
-            if active_cancelled {
-                self.d.abort.abort();
-                self.d.ui.send(UiEvent::Working(false));
+            if let Some((class, running)) = self.scheduler.cancel(&id) {
+                self.calls.remove(&id);
+                if running && let Some(handle) = self.handles.remove(&id) {
+                    handle.abort();
+                }
+                // Cancelling computer work or an approval stops the underlying action too, as before;
+                // cancelling arithmetic/a snapshot read leaves everything else running.
+                if matches!(class, Class::Hands | Class::Approval) {
+                    self.d.abort.abort();
+                    if class == Class::Approval {
+                        self.d.approvals.resolve(false);
+                    }
+                }
+                let seq = self.batches.iter().find(|b| b.slots.iter().any(|s| s.id == id)).map(|b| b.seq);
+                if let Some(seq) = seq {
+                    if let Some(batch) = self.batches.iter_mut().find(|b| b.seq == seq)
+                        && let Some(slot) = batch.slots.iter_mut().find(|s| s.id == id)
+                        && matches!(slot.state, SlotState::Pending)
+                    {
+                        slot.state = SlotState::Cancelled;
+                    }
+                    self.note_resolved(seq, &id, Duration::ZERO);
+                }
             }
             self.cancelled.insert(id);
         }
         if !p.calls.is_empty() {
             crate::metrics::round_trip();
-        }
-        for (id, name, args) in p.calls {
-            self.tool(id, name, args);
+            self.enqueue_batch(p.calls);
         }
         self.pump_tools();
         self.refresh_perception();
     }
 
-    fn tool(&mut self, id: String, name: String, args: Value) {
-        let epoch = self.epoch;
-        let ev = self.ev.clone();
-        let call_name = name.clone();
-        let ev_done = ev.clone();
-        let id_done = id.clone();
-        let name_done = name.clone();
-        let done = move |r: Value| drop(ev_done.send(Event::ToolDone(epoch, id_done.clone(), name_done.clone(), r, None)));
-        match call_name.as_str() {
-            "calculate" => {
-                let e = args["expression"].as_str().unwrap_or("");
-                done(match calc::calculate(e) {
-                    Ok(v) => json!({ "output": format!("{e} = {}", calc::format(v)) }),
-                    Err(err) => json!({ "error": err }),
-                });
-            }
-            "stop_task" => {
-                self.d.abort.abort();
-                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
-                self.turn_begun = false;
-                self.stop_active_tools(crate::safety::STOPPED);
-                done(json!({ "output": "Stopped." }));
-            }
-            "cancel_task" => {
-                self.d.abort.abort();
-                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
-                self.turn_begun = false;
-                self.stop_active_tools(crate::safety::STOPPED);
-                done(json!({ "success": true, "action": "cancel_task", "result": "Task cancelled." }));
-            }
-            "confirm_action" => {
-                let summary = args["summary"].as_str().unwrap_or("").to_string();
-                let gate = self.d.gate.clone();
-                let hands = self.d.hands.clone();
-                tokio::spawn(async move {
-                    // Valid once, for a minute, where the work happens now; anything else makes the tools ask again.
-                    let scope = match hands.try_lock() {
-                        Ok(h) => h.scope_now().await,
-                        Err(_) => String::new(),
-                    };
-                    let ok = gate.confirm(&summary, scope).await;
-                    done(json!({ "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }));
-                });
-            }
-            "remember" => {
-                let enabled = self.d.cfg.lock().unwrap().remember;
-                if !enabled {
-                    done(json!({ "error": "Remembering is turned off in Settings." }));
-                } else {
-                    let fact = args["fact"].as_str().unwrap_or("");
-                    done(match self.d.memory.add(fact) {
-                        Ok(saved) => json!({ "output": format!("Saved for future conversations: {saved}") }),
-                        Err(e) => json!({ "error": e }),
-                    });
-                }
-            }
-            "forget_memory" => {
-                let enabled = self.d.cfg.lock().unwrap().remember;
-                if !enabled {
-                    done(json!({ "error": "Remembering is turned off in Settings." }));
-                } else {
-                    let query = args["query"].as_str().unwrap_or("").trim();
-                    if is_clear_all(query) {
-                        done(match self.d.memory.clear() {
-                            Ok(()) => json!({ "output": "Forgot everything Ottoman remembered." }),
-                            Err(e) => json!({ "error": e }),
-                        });
-                    } else {
-                        done(match self.d.memory.forget(query) {
-                            Ok(r) if r.is_empty() => json!({ "output": "No remembered fact matched that." }),
-                            Ok(r) => json!({ "output": format!("Forgot: {}", r.join("; ")) }),
-                            Err(e) => json!({ "error": e }),
-                        });
+    /// Enqueues one model response's calls as a batch: validated at once (malformed calls fail without
+    /// queueing behind a long action), classified for the scheduler, answered in original order.
+    /// `stop_task`/`cancel_task` preempt everything queued or running, including their own batch.
+    fn enqueue_batch(&mut self, calls: Vec<(String, String, Value)>) {
+        let seq = self.next_batch;
+        self.next_batch += 1;
+        self.batches.push_back(Batch {
+            seq,
+            slots: calls.iter().map(|(id, name, _)| Slot { id: id.clone(), name: name.clone(), state: SlotState::Pending }).collect(),
+            started: None,
+            durations: Duration::ZERO,
+            resolved: 0,
+            counted: false,
+        });
+        let mut stop: Option<(String, String)> = None;
+        for (id, name, args) in calls {
+            match name.as_str() {
+                "stop_task" | "cancel_task" => stop = Some((id, name)),
+                _ if crate::tools::is_tool(&name) || matches!(name.as_str(), "calculate" | "remember" | "forget_memory" | "confirm_action") => {
+                    if let Err(e) = crate::tools::validate(&name, &args) {
+                        self.complete_slot(
+                            seq,
+                            &id,
+                            json!({ "success": false, "action": name, "error_code": "INVALID_ARGUMENTS", "message": e, "workspace_changed": false, "observation_available": true, "recoverable": true, "requires_new_observation": false }),
+                        );
+                        continue;
                     }
+                    let class = crate::pipeline::classify(&name, &args);
+                    self.scheduler.enqueue(&id, class);
+                    self.calls.insert(id, Call { name, args, class, batch: seq });
+                }
+                other => {
+                    let other = other.to_string();
+                    self.complete_slot(seq, &id, json!({ "error": format!("Unknown tool {other}") }));
                 }
             }
-            other if crate::tools::is_tool(other) => {
-                self.tool_queue.push_back((id, name, args));
-                self.pump_tools();
-            }
-            other => done(json!({ "error": format!("Unknown tool {other}") })),
         }
+        if let Some((id, name)) = stop {
+            self.complete_slot(
+                seq,
+                &id,
+                if name == "stop_task" {
+                    json!({ "output": "Stopped." })
+                } else {
+                    json!({ "success": true, "action": "cancel_task", "result": "Task cancelled." })
+                },
+            );
+            self.d.abort.abort();
+            self.d.approvals.resolve(false);
+            self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+            self.turn_begun = false;
+            self.stop_active_tools(crate::safety::STOPPED);
+        }
+        self.flush_responses();
+        self.pump_tools();
     }
 
     fn closed(&mut self, epoch: u64, reason: Option<(u16, String)>) {

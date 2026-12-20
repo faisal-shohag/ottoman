@@ -317,6 +317,10 @@ fn failed_text(text: &str) -> bool {
 
 fn base(hands: &Hands, action: &str, success: bool) -> ToolResult {
     let ws = hands.workspace.lock().unwrap_or_else(|e| e.into_inner());
+    base_ws(&ws, action, success)
+}
+
+fn base_ws(ws: &crate::workspace::WorkspaceContext, action: &str, success: bool) -> ToolResult {
     ToolResult {
         success,
         action: action.to_string(),
@@ -626,6 +630,132 @@ struct VerifyArgs {
     claim: String,
     task: Option<String>,
     observation_id: Option<u64>,
+}
+
+/// Argument-shape validation only, run when a call is enqueued so a malformed call fails at once instead
+/// of after queueing behind a long action. Semantic checks still happen in `execute`.
+pub fn validate(name: &str, args: &Value) -> Result<(), String> {
+    match name {
+        "observe_workspace" | "observe_changes" => parse::<ObserveArgs>(args).map(|_| ()),
+        "inspect_element" => parse::<InspectArgs>(args).map(|_| ()),
+        "search_workspace" => parse::<SearchArgs>(args).map(|_| ()),
+        "click_element" | "hover_element" => parse::<ClickArgs>(args).map(|_| ()),
+        "wait_for" => parse::<WaitArgs>(args).map(|_| ()),
+        "type_text" => parse::<TypeArgs>(args).map(|_| ()),
+        "press_keys" => parse::<KeysArgs>(args).map(|_| ()),
+        "scroll" => parse::<ScrollArgs>(args).map(|_| ()),
+        "drag_element" => parse::<DragArgs>(args).map(|_| ()),
+        "select_element" => parse::<SelectArgs>(args).map(|_| ()),
+        "browser_action" => parse::<BrowserArgs>(args).map(|_| ()),
+        "manage_window" => parse::<WindowArgs>(args).map(|_| ()),
+        "manage_files" => parse::<FilesArgs>(args).map(|_| ()),
+        "edit_document" => parse::<EditArgs>(args).map(|_| ()),
+        "update_task_progress" => parse::<ProgressArgs>(args).map(|_| ()),
+        "annotate" => parse::<AnnotateArgs>(args).map(|_| ()),
+        "verify_action" => parse::<VerifyArgs>(args).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Snapshot reads (`inspect_element`, `search_workspace`, `get_task_status`) against the last published
+/// view and task state, without locking the executor: they may run while computer work is in flight.
+/// The view is the one current when the read starts; the scheduler orders a read queued after an action
+/// behind that action, so batched reads still see post-action state.
+pub fn execute_readonly(workspace: &Arc<Mutex<crate::workspace::WorkspaceContext>>, tasks: &Arc<Mutex<TaskManager>>, name: &str, args: Value) -> ToolReply {
+    let (view, observation_id, mut result) = {
+        let ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+        (ws.view_full.clone(), ws.observation_id, base_ws(&ws, name, true))
+    };
+    let stale = |result: &mut ToolResult| {
+        result.success = false;
+        result.error_code = Some("STALE_OBSERVATION".into());
+        result.message = Some("That observation_id is stale after a workspace change. Call observe_workspace again before acting on refs.".into());
+        result.recoverable = true;
+        result.requires_new_observation = true;
+    };
+    match name {
+        "inspect_element" => {
+            let a: InspectArgs = match parse(&args) {
+                Ok(a) => a,
+                Err(e) => {
+                    result.success = false;
+                    result.error_code = Some("INVALID_ARGUMENTS".into());
+                    result.message = Some(e);
+                    result.recoverable = true;
+                    return reply(result, None);
+                }
+            };
+            if a.observation_id.is_some_and(|id| id != observation_id) {
+                stale(&mut result);
+                return reply(result, None);
+            }
+            let prefix = format!("[{}] ", a.r#ref);
+            match view.lines().find(|l| l.trim_start().starts_with(&prefix)).map(|l| l.trim().to_string()) {
+                Some(line) => {
+                    result.result = Some(clip(&line, 600));
+                    result.target_id = Some(format!("element_{}", a.r#ref));
+                    result.data = Some(json!({ "ref": a.r#ref, "line": line, "observation_id": observation_id }));
+                }
+                None => {
+                    result.success = false;
+                    result.error_code = Some("ELEMENT_NOT_FOUND".into());
+                    result.message = Some(format!("Ref #{} is not in the current observation. Call observe_workspace again.", a.r#ref));
+                    result.recoverable = true;
+                    result.requires_new_observation = true;
+                }
+            }
+            reply(result, None)
+        }
+        "search_workspace" => {
+            let a: SearchArgs = match parse(&args) {
+                Ok(a) => a,
+                Err(e) => {
+                    result.success = false;
+                    result.error_code = Some("INVALID_ARGUMENTS".into());
+                    result.message = Some(e);
+                    result.recoverable = true;
+                    return reply(result, None);
+                }
+            };
+            if a.observation_id.is_some_and(|id| id != observation_id) {
+                stale(&mut result);
+                return reply(result, None);
+            }
+            if view.is_empty() {
+                result.success = false;
+                result.error_code = Some("NO_OBSERVATION".into());
+                result.message = Some("No observation yet. Call observe_workspace first.".into());
+                result.recoverable = true;
+                result.requires_new_observation = true;
+                return reply(result, None);
+            }
+            let q = a.query.trim().to_lowercase();
+            let matches: Vec<String> = if q.is_empty() {
+                vec![]
+            } else {
+                view.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && l.to_lowercase().contains(&q))
+                    .take(a.max_results.unwrap_or(12).clamp(1, 40))
+                    .map(|l| crate::memory::clip_chars(l, 200))
+                    .collect()
+            };
+            result.result = Some(if matches.is_empty() {
+                format!("No matching lines for \"{}\" in the latest view.", clip(a.query.trim(), 80))
+            } else {
+                format!("{} matching line(s).", matches.len())
+            });
+            result.data = Some(json!({ "query": a.query, "matches": matches, "observation_id": observation_id }));
+            reply(result, None)
+        }
+        _ => {
+            // get_task_status
+            result.result = Some("Task status read.".into());
+            result.data = Some(tasks.lock().unwrap_or_else(|e| e.into_inner()).status_json());
+            result.observation_available = false;
+            reply(result, None)
+        }
+    }
 }
 
 /// Executes one structured tool against the real runtime. `tools` sees all non-model tools; memory, math,
@@ -1391,6 +1521,29 @@ mod tests {
         let r = execute(&mut h, &tasks, &abort, "inspect_element", json!({ "ref": 1, "observation_id": old })).await;
         assert_eq!(r.response["error_code"], "STALE_OBSERVATION");
         assert_eq!(r.response["requires_new_observation"], true);
+    }
+
+    #[test]
+    fn validate_catches_malformed_arguments_at_enqueue() {
+        assert!(validate("click_element", &json!({ "ref": 3 })).is_ok());
+        assert!(validate("click_element", &json!({ "ref": "three" })).is_err());
+        assert!(validate("type_text", &json!({ "ref": 1 })).is_err());
+        assert!(validate("calculate", &json!({ "expression": "1+1" })).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readonly_tools_read_the_published_view() {
+        let (h, tasks, _abort) = hands().await;
+        let id = h.workspace.lock().unwrap().record_view("Header\n[7] button \"Save\"\nFooter", None);
+        let r = execute_readonly(&h.workspace, &tasks, "inspect_element", json!({ "ref": 7, "observation_id": id }));
+        assert_eq!(r.response["success"], true, "{}", r.response);
+        assert!(r.response["result"].as_str().unwrap().contains("Save"));
+        let r = execute_readonly(&h.workspace, &tasks, "search_workspace", json!({ "query": "save" }));
+        assert_eq!(r.response["data"]["matches"].as_array().unwrap().len(), 1);
+        let r = execute_readonly(&h.workspace, &tasks, "inspect_element", json!({ "ref": 7, "observation_id": id + 99 }));
+        assert_eq!(r.response["error_code"], "STALE_OBSERVATION");
+        let r = execute_readonly(&h.workspace, &tasks, "get_task_status", json!({}));
+        assert_eq!(r.response["data"]["task"], "test task");
     }
 
     #[tokio::test(flavor = "multi_thread")]

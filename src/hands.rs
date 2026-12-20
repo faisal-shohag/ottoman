@@ -66,8 +66,6 @@ pub struct Hands {
     fruitless: HashMap<String, u8>,
     /// Last observed view text and focus, for the bounded "what changed" diff in the next view.
     last_view: Option<(Focus, String)>,
-    /// Full text of the most recent view, for inspect/search tools.
-    last_view_text: String,
     /// Task id this Hands focus was begun for (structured tools call `ensure_task` per task).
     tool_task_id: Option<u64>,
     /// Workspace picture (app, page, editor kind, selection, recent actions) used for context-aware policy
@@ -104,7 +102,6 @@ impl Hands {
             cdp_url: std::env::var("OTTOMAN_CDP_URL").ok().filter(|s| !s.is_empty()),
             fruitless: HashMap::new(),
             last_view: None,
-            last_view_text: String::new(),
             tool_task_id: None,
             workspace: Arc::new(Mutex::new(crate::workspace::WorkspaceContext::new())),
             frame_gate: FrameGate::new(),
@@ -287,7 +284,6 @@ impl Hands {
             text += &format!("\n{d}\n");
         }
         text += &format!("\nCurrent view:\n{view}");
-        self.last_view_text = text.clone();
         self.workspace.lock().unwrap_or_else(|e| e.into_inner()).record_view(&text, change_for_ws);
         self.last_frame = frame.clone();
         View { text, frame }
@@ -296,7 +292,8 @@ impl Hands {
     /// The `[ref]` line from the latest view, if it still exists in the current observation.
     pub fn inspect_ref(&self, r: usize) -> Option<String> {
         let prefix = format!("[{r}] ");
-        self.last_view_text.lines().find(|l| l.trim_start().starts_with(&prefix)).map(|l| l.trim().to_string())
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        ws.view_full.lines().find(|l| l.trim_start().starts_with(&prefix)).map(|l| l.trim().to_string())
     }
 
     /// Visible view lines matching `query`, bounded.
@@ -305,7 +302,8 @@ impl Hands {
         if q.is_empty() {
             return vec![];
         }
-        self.last_view_text
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        ws.view_full
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && l.to_lowercase().contains(&q))
@@ -323,7 +321,7 @@ impl Hands {
     }
 
     pub fn has_view(&self) -> bool {
-        !self.last_view_text.is_empty()
+        !self.workspace.lock().unwrap_or_else(|e| e.into_inner()).view_full.is_empty()
     }
 
     async fn observe_web(&mut self) -> (String, Option<Vec<u8>>) {
