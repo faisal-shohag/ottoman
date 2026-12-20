@@ -171,6 +171,8 @@ pub struct Deps {
     /// Perception bus: sources push change deltas; the session opens it only while a task/turn is active.
     pub perception: crate::perception::Bus,
     pub perception_rx: Option<mpsc::Receiver<crate::perception::Delta>>,
+    /// User-confirmed macros for the local reflex layer.
+    pub macros: Arc<crate::reflex::Macros>,
     /// Test hook: connect here instead of Google.
     pub url: Option<String>,
 }
@@ -187,6 +189,10 @@ enum Event {
     LiveFrame(Vec<u8>),
     /// One formatted perception batch from the bus consumer, to inject if still allowed.
     Perception(String),
+    /// Speech transcript stopped growing: check whether the complete utterance is a reflex command.
+    ReflexCheck(u64),
+    /// A reflex/macro finished running through Hands.
+    ReflexDone(Box<ReflexDone>),
     Reconnect,
 }
 
@@ -236,6 +242,10 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
             batches: VecDeque::new(),
             next_batch: 0,
             turn_begun: false,
+            dedupe: crate::reflex::Dedupe::default(),
+            reflex_gen: 0,
+            reflex_busy: false,
+            started: Instant::now(),
             task_active,
             perception_active,
         };
@@ -244,6 +254,18 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
         }
     });
     cmd_tx
+}
+
+/// Outcome of one reflex/macro execution.
+struct ReflexDone {
+    label: String,
+    ok: bool,
+    text: String,
+    suppress: Option<crate::reflex::Suppress>,
+    /// The original typed text, when the reflex came from typing (fallback goes to the model).
+    typed: Option<String>,
+    macro_phrase: Option<String>,
+    started: Instant,
 }
 
 /// One queued or running tool call.
@@ -310,6 +332,14 @@ struct Session {
     next_batch: usize,
     /// Whether a task was already begun for the current user turn.
     turn_begun: bool,
+    /// Double-act suppression tokens minted by successful reflexes.
+    dedupe: crate::reflex::Dedupe,
+    /// Generation counter invalidating stale speech-reflex debounce checks.
+    reflex_gen: u64,
+    /// A reflex/macro is currently executing through Hands.
+    reflex_busy: bool,
+    /// Session start, the dedupe clock's epoch.
+    started: Instant,
     /// Shared with the frame streamer: true while a structured tool is running.
     task_active: Arc<AtomicBool>,
     /// Shared with the frame streamer: true while perception deltas may flow (task/turn active).
@@ -1081,6 +1111,29 @@ impl Session {
                     }));
                 }
             }
+            Event::ReflexCheck(generation) => {
+                // The transcript stopped growing, so the utterance is complete. Speech already reached
+                // the model, so a successful reflex also mints a dedupe token and sends a [reflex]
+                // note; if the model already started tools, the reflex stands down entirely.
+                if generation == self.reflex_gen && !self.reflex_busy {
+                    let enabled = self.d.cfg.lock().map(|c| c.reflexes).unwrap_or(false);
+                    let may = crate::reflex::may_fire(
+                        enabled,
+                        true,
+                        !self.scheduler.is_empty(),
+                        self.d.approvals.pending().is_some(),
+                        self.d.abort.stopped(),
+                        self.muted,
+                    );
+                    if may {
+                        let text = self.transcript.user.clone();
+                        if let Some(hit) = self.reflex_match(&text) {
+                            self.spawn_reflex(hit, None);
+                        }
+                    }
+                }
+            }
+            Event::ReflexDone(done) => self.reflex_done(*done),
             Event::Reconnect => {
                 if self.out.is_none() && (self.d.audio.mic_active() || !self.scheduler.is_empty()) {
                     self.connect();
@@ -1201,24 +1254,195 @@ impl Session {
                     self.d.approvals.hear(&t);
                     return;
                 }
-                self.muted = false;
-                if !self.scheduler.is_empty() {
-                    crate::metrics::interruption();
-                    self.d.abort.abort();
-                    self.stop_active_tools("Superseded by a newer user request; ignore the previous task.");
+                // Typed text is a complete utterance before the model sees it, so a routine command
+                // can run locally and the model only gets a [reflex] note. While a task is running
+                // the turn is a redirect and stays with the model.
+                let enabled = self.d.cfg.lock().map(|c| c.reflexes).unwrap_or(false);
+                if crate::reflex::may_fire(enabled, true, !self.scheduler.is_empty() || self.reflex_busy, false, false, false)
+                    && let Some(hit) = self.reflex_match(&t)
+                {
+                    self.muted = false;
+                    self.d.abort.reset();
+                    self.answer_heard = None;
+                    self.transcript.user(&t);
+                    crate::metrics::begin(&t);
+                    self.spawn_reflex(hit, Some(t));
+                    self.refresh_perception();
+                    return;
                 }
-                self.d.abort.reset();
-                self.answer_heard = None;
-                self.transcript.user(&t);
-                self.turn_begun = true;
-                self.d.ui.send(UiEvent::State(crate::orb::OrbState::Thinking));
-                let remember = self.d.cfg.lock().unwrap().remember;
-                crate::metrics::begin(&t);
-                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).begin(&t, remember);
-                self.send(json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true } }));
+                self.typed_turn(t);
             }
         }
         self.refresh_perception();
+    }
+
+    /// A typed user turn to the model (also the fallback when a typed reflex fails).
+    fn typed_turn(&mut self, t: String) {
+        self.muted = false;
+        if !self.scheduler.is_empty() {
+            crate::metrics::interruption();
+            self.d.abort.abort();
+            self.stop_active_tools("Superseded by a newer user request; ignore the previous task.");
+        }
+        self.d.abort.reset();
+        self.answer_heard = None;
+        self.transcript.user(&t);
+        self.turn_begun = true;
+        self.d.ui.send(UiEvent::State(crate::orb::OrbState::Thinking));
+        let remember = self.d.cfg.lock().unwrap().remember;
+        crate::metrics::begin(&t);
+        self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).begin(&t, remember);
+        self.send(json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true } }));
+    }
+
+    /// A built-in reflex or an enabled macro for this complete utterance, if any.
+    fn reflex_match(&self, text: &str) -> Option<crate::reflex::Hit> {
+        if let Some(hit) = crate::reflex::match_builtin(text) {
+            return Some(hit);
+        }
+        self.d.macros.find_enabled(text).map(|m| crate::reflex::Hit {
+            label: format!("Macro: {}", m.phrase),
+            action: crate::reflex::Action::Macro { phrase: m.phrase, steps: m.steps },
+            suppress: None,
+        })
+    }
+
+    /// Runs a reflex: drawings/speed instantly, command lines/macros through Hands (every gate
+    /// applies) on a spawned task so the actor never blocks.
+    fn spawn_reflex(&mut self, hit: crate::reflex::Hit, typed: Option<String>) {
+        use crate::reflex::Action;
+        let started = Instant::now();
+        let macro_phrase = match &hit.action {
+            Action::Macro { phrase, .. } => Some(phrase.clone()),
+            _ => None,
+        };
+        let steps = match hit.action {
+            Action::ClearDrawings => {
+                crate::overlay::clear();
+                return self.reflex_done(ReflexDone {
+                    label: hit.label,
+                    ok: true,
+                    text: "Drawings cleared.".into(),
+                    suppress: hit.suppress,
+                    typed,
+                    macro_phrase,
+                    started,
+                });
+            }
+            Action::Speed(speed) => {
+                {
+                    let mut c = self.d.cfg.lock().unwrap_or_else(|e| e.into_inner());
+                    c.speed = speed;
+                    let _ = c.save();
+                }
+                crate::pointer::set_speed(speed);
+                crate::orb::set(|l| l.speed = speed);
+                return self.reflex_done(ReflexDone {
+                    label: hit.label,
+                    ok: true,
+                    text: format!("Speed is now {}.", speed.label()),
+                    suppress: hit.suppress,
+                    typed,
+                    macro_phrase,
+                    started,
+                });
+            }
+            Action::Lines(lines) => lines,
+            Action::Macro { steps, .. } => steps,
+        };
+        self.reflex_busy = true;
+        let hands = self.d.hands.clone();
+        let ev = self.ev.clone();
+        let (label, suppress) = (hit.label, hit.suppress);
+        tokio::spawn(async move {
+            let mut h = hands.lock().await;
+            h.begin();
+            let mut ok = true;
+            let mut text = String::new();
+            for line in &steps {
+                // Replay aborts on the first step that does not succeed; the model takes over from
+                // there instead of the macro ploughing on against a changed screen.
+                let step = match crate::commands::parse(line) {
+                    Some(Ok(cmd)) => h.run(line, cmd).await,
+                    _ => crate::hands::Step::Did { ok: false, text: format!("Cannot run `{line}`.") },
+                };
+                match step {
+                    crate::hands::Step::Did { ok: step_ok, text: t } => {
+                        text = t;
+                        if !step_ok {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        text = "Unexpected result.".into();
+                        break;
+                    }
+                }
+            }
+            let _ = ev.send(Event::ReflexDone(Box::new(ReflexDone { label, ok, text, suppress, typed, macro_phrase, started })));
+        });
+    }
+
+    fn reflex_done(&mut self, done: ReflexDone) {
+        self.reflex_busy = false;
+        crate::metrics::reflex(done.started.elapsed());
+        if let Some(phrase) = &done.macro_phrase {
+            crate::metrics::macro_executed(!done.ok);
+            self.d.macros.record_use(phrase, done.ok);
+        }
+        tracing::info!("reflex {} -> {} ({} ms)", done.label, if done.ok { "done" } else { "failed" }, done.started.elapsed().as_millis());
+        if done.ok {
+            self.d.ui.send(UiEvent::Caption(done.label.clone()));
+            if let Some(suppress) = done.suppress {
+                self.dedupe.mint(suppress, self.started.elapsed().as_millis() as u64);
+            }
+            // Keep the single brain coherent: it learns what already ran and must not repeat it.
+            // turnComplete stays false so the note itself never starts a model turn.
+            self.send(json!({
+                "clientContent": {
+                    "turns": [{ "role": "user", "parts": [{ "text": format!("[reflex] Already done locally: {}. Do not repeat it; acknowledge briefly or stay silent.", done.label) }] }],
+                    "turnComplete": false
+                }
+            }));
+            if done.typed.is_some() {
+                crate::metrics::finish("reflex");
+                self.turn_begun = false;
+            }
+        } else if let Some(t) = done.typed {
+            // Typed reflex failed: the model gets the original request, exactly as if no reflex ran.
+            crate::metrics::finish("reflex_failed");
+            self.typed_turn(t);
+        } else if done.macro_phrase.is_some() {
+            // Spoken macro stopped partway: the model already has the request; tell it what remains.
+            self.send(json!({
+                "clientContent": {
+                    "turns": [{ "role": "user", "parts": [{ "text": format!("[reflex] Macro stopped partway: {}. The remaining work is yours; observe before acting.", done.text) }] }],
+                    "turnComplete": false
+                }
+            }));
+        }
+        self.refresh_perception();
+    }
+
+    /// After a turn, check history for repeated successful phrases worth suggesting as macros.
+    /// Suggestions are disabled until the user enables them in Settings; told once via toast.
+    fn suggest_macros(&mut self) {
+        let (enabled, remember) = self.d.cfg.lock().map(|c| (c.reflexes, c.remember)).unwrap_or((false, false));
+        if !enabled || !remember {
+            return;
+        }
+        let fresh = self.d.macros.suggest_from(&self.d.history.entries());
+        if !fresh.is_empty() {
+            crate::metrics::macro_suggested(fresh.len() as u64);
+            for m in &fresh {
+                self.d.ui.toast(format!(
+                    "You've asked \"{}\" {} times. Enable it as an instant macro in Settings → Macros if you'd like it to run locally.",
+                    m.phrase, m.seen
+                ));
+            }
+        }
     }
 
     fn mic(&mut self, on: bool) {
@@ -1317,6 +1541,16 @@ impl Session {
             }
             self.d.approvals.hear(t);
             self.d.abort.reset();
+            // Reflex debounce: if no more transcript fragments arrive shortly, the utterance is
+            // complete and may be a routine command. Each fragment invalidates the previous check,
+            // so a command that grows into a task ("scroll down... and open the third") never fires.
+            self.reflex_gen += 1;
+            let generation = self.reflex_gen;
+            let ev = self.ev.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let _ = ev.send(Event::ReflexCheck(generation));
+            });
         }
         if !self.muted {
             if let Some(t) = &p.model_text {
@@ -1328,6 +1562,9 @@ impl Session {
             for a in &p.audio {
                 self.d.audio.play(a);
             }
+        }
+        if p.turn_complete {
+            self.suggest_macros();
         }
         if p.turn_complete || p.interrupted {
             self.transcript.flush();
@@ -1389,6 +1626,16 @@ impl Session {
             match name.as_str() {
                 "stop_task" | "cancel_task" => stop = Some((id, name)),
                 _ if crate::tools::is_tool(&name) || matches!(name.as_str(), "calculate" | "remember" | "forget_memory" | "confirm_action") => {
+                    // A reflex already did this exact thing locally (speech reached the model first);
+                    // answer without running it again.
+                    if self.dedupe.consume(&name, &args, self.started.elapsed().as_millis() as u64) {
+                        self.complete_slot(
+                            seq,
+                            &id,
+                            json!({ "success": true, "action": name, "result": "Already done locally by an instant command; do not repeat it.", "workspace_changed": true, "observation_available": true, "recoverable": true, "requires_new_observation": true }),
+                        );
+                        continue;
+                    }
                     if let Err(e) = crate::tools::validate(&name, &args) {
                         self.complete_slot(
                             seq,

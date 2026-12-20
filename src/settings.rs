@@ -157,6 +157,8 @@ const ID_SAVE: usize = 1; // IDOK: Enter saves
 const ID_CANCEL: usize = 2; // IDCANCEL: Escape closes
 const ID_REFRESH: usize = 3;
 const ID_ROW: usize = 100;
+const ID_MACRO: usize = 500;
+const ID_MACRO_DEL: usize = 600;
 
 // Layout at 96 DPI.
 const W: f32 = 880.0;
@@ -205,6 +207,7 @@ enum Key {
     Annotations,
     Perception,
     Speed,
+    Reflexes,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -222,12 +225,13 @@ struct Row {
     desc: &'static str,
 }
 
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 6] = [
     ("General", "The basics of how Ottoman works with you."),
     ("Voice", "How you talk to Ottoman, and how it sounds."),
     ("Models", "The Gemini models behind Ottoman. Changes apply to the next conversation."),
     ("Control", "How Ottoman uses your apps, mouse and keyboard."),
     ("Safety", "Extra checks on top of the rules that are always on."),
+    ("Macros", "Repeated requests you can let Ottoman run instantly, without the model. Off until you turn one on."),
 ];
 
 const ROWS: &[Row] = &[
@@ -252,6 +256,13 @@ const ROWS: &[Row] = &[
         kind: Kind::Switch,
         title: "Remember what I'm working on",
         desc: "Tracks the front app and window title (no screenshots, no audio) so Ottoman can pick up where you left off.",
+    },
+    Row {
+        page: 0,
+        key: Key::Reflexes,
+        kind: Kind::Switch,
+        title: "Instant commands",
+        desc: "\"Scroll down\", \"go back\", \"open Notepad\" and enabled macros run locally at once. Only reversible actions, still through every safety check.",
     },
     Row {
         page: 1,
@@ -401,6 +412,7 @@ fn switch_get(c: &Config, k: Key) -> bool {
         Key::LiveFrames => c.live_frames,
         Key::Annotations => c.annotations,
         Key::Perception => c.perception_updates,
+        Key::Reflexes => c.reflexes,
         _ => false,
     }
 }
@@ -421,6 +433,7 @@ fn switch_set(c: &mut Config, k: Key, v: bool) {
         Key::LiveFrames => c.live_frames = v,
         Key::Annotations => c.annotations = v,
         Key::Perception => c.perception_updates = v,
+        Key::Reflexes => c.reflexes = v,
         _ => {}
     }
 }
@@ -449,6 +462,10 @@ struct State {
     scale: f32,
     ctls: Vec<Ctl>,
     switches: Vec<(HWND, Key, bool)>,
+    /// Macro rows on the Macros page: (phrase, description, deleted in this window).
+    macro_rows: Vec<(String, String, bool)>,
+    macro_switches: Vec<(HWND, String, bool)>,
+    macro_deletes: Vec<(HWND, String)>,
     /// Model ids behind the Live and Decision dropdowns.
     ids: [Vec<String>; 2],
     voices: Vec<String>,
@@ -684,6 +701,43 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             };
             ctls.push(Ctl { hwnd: hwnd_c, page: Some(row.page), key: Some(row.key) });
         }
+        // Macros page: one switch + Delete per suggested/enabled macro (first eight; the store caps at 24).
+        let macros = crate::reflex::Macros::open().list();
+        let mut macro_rows = vec![];
+        let mut macro_switches = vec![];
+        let mut macro_deletes = vec![];
+        for (i, m) in macros.iter().take(8).enumerate() {
+            let top = row_top(i);
+            let desc = format!(
+                "{} step{}: {}{}",
+                m.steps.len(),
+                if m.steps.len() == 1 { "" } else { "s" },
+                m.steps.join(" ; "),
+                if m.enabled { "" } else { "  (suggested — off until you enable it)" }
+            );
+            macro_rows.push((format!("\"{}\"", m.phrase), desc, false));
+            let (sw, sh) = (56.0, 32.0);
+            let h = control(
+                hwnd,
+                w!("BUTTON"),
+                &m.phrase,
+                WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
+                [sc(x0 + card_w - 20.0 - sw), sc(top + (ROW_H - sh) / 2.0), sc(sw), sc(sh)],
+                ID_MACRO + i,
+            );
+            macro_switches.push((h, m.phrase.clone(), m.enabled));
+            ctls.push(Ctl { hwnd: h, page: Some(5), key: None });
+            let del = control(
+                hwnd,
+                w!("BUTTON"),
+                "Delete",
+                WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
+                [sc(x0 + card_w - 20.0 - sw - 12.0 - 84.0), sc(top + (ROW_H - 36.0) / 2.0), sc(84.0), sc(36.0)],
+                ID_MACRO_DEL + i,
+            );
+            macro_deletes.push((del, m.phrase.clone()));
+            ctls.push(Ctl { hwnd: del, page: Some(5), key: None });
+        }
         let button = |text: &str, x: f32, y: f32, w: f32, id: usize| -> HWND {
             control(hwnd, w!("BUTTON"), text, WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32), [sc(x), sc(y), sc(w), sc(36.0)], id)
         };
@@ -700,6 +754,9 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
             scale,
             ctls,
             switches,
+            macro_rows,
+            macro_switches,
+            macro_deletes,
             ids,
             voices,
             fonts,
@@ -830,6 +887,16 @@ fn save(st: &mut State) -> Result<(), String> {
     for (_, key, on) in &st.switches {
         switch_set(&mut c, *key, *on);
     }
+    {
+        let macros = crate::reflex::Macros::open();
+        for (i, (_, phrase, on)) in st.macro_switches.iter().enumerate() {
+            if st.macro_rows.get(i).is_some_and(|r| r.2) {
+                let _ = macros.delete(phrase);
+            } else {
+                let _ = macros.set_enabled(phrase, *on);
+            }
+        }
+    }
     crate::pointer::set_enabled(c.pointer);
     crate::pointer::set_speed(c.speed);
     crate::orb::set(|l| l.speed = c.speed);
@@ -866,6 +933,33 @@ fn command(hwnd: HWND, id: usize) {
         }
         ID_REFRESH => {
             with(start_fetch);
+        }
+        id if (ID_MACRO..ID_MACRO + 8).contains(&id) => {
+            with(|st| {
+                if let Some(sw) = st.macro_switches.get_mut(id - ID_MACRO) {
+                    sw.2 = !sw.2;
+                    // SAFETY: redraws our own switch.
+                    unsafe {
+                        let _ = InvalidateRect(Some(sw.0), None, false);
+                    }
+                }
+            });
+        }
+        id if (ID_MACRO_DEL..ID_MACRO_DEL + 8).contains(&id) => {
+            with(|st| {
+                let i = id - ID_MACRO_DEL;
+                if let Some(row) = st.macro_rows.get_mut(i) {
+                    row.2 = true;
+                    row.1 = "Deleted — press Save to confirm.".into();
+                }
+                for h in [st.macro_switches.get(i).map(|s| s.0), st.macro_deletes.get(i).map(|s| s.0)].into_iter().flatten() {
+                    // SAFETY: hides our own controls.
+                    unsafe {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+                repaint(st.hwnd);
+            });
         }
         _ => {
             with(|st| {
@@ -1006,6 +1100,12 @@ fn paint(st: &State, dc: HDC) {
             let y = NAV_TOP + st.page as f32 * (NAV_H + 4.0);
             p.rrect(14.0 * s, y * s, (SIDEBAR - 28.0) * s, NAV_H * s, 10.0 * s, TEAL, 0.16);
             p.rrect(14.0 * s, (y + 11.0) * s, 3.0 * s, (NAV_H - 22.0) * s, 1.5 * s, TEAL, 1.0);
+            let macro_cards = if st.page == 5 { st.macro_rows.len() } else { 0 };
+            for i in 0..macro_cards {
+                let top = row_top(i);
+                p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 12.0 * s, LINE, 1.0);
+                p.rrect((x0 + 1.0) * s, (top + 1.0) * s, (card_w - 2.0) * s, (ROW_H - 2.0) * s, 11.0 * s, CARD, 1.0);
+            }
             for (i, _) in &rows {
                 let top = row_top(*i);
                 p.rrect(x0 * s, top * s, card_w * s, ROW_H * s, 12.0 * s, LINE, 1.0);
@@ -1044,6 +1144,24 @@ fn paint(st: &State, dc: HDC) {
                 text(m, row.title, f[F_TITLE], INK, [px(x0 + 20.0), px(top + 13.0), px(right), px(top + 35.0)], one);
                 text(m, row.desc, f[F_SMALL], MUTED, [px(x0 + 20.0), px(top + 36.0), px(right), px(top + ROW_H - 6.0)], DT_WORDBREAK.0 | DT_LEFT.0);
             }
+            if st.page == 5 {
+                if st.macro_rows.is_empty() {
+                    text(
+                        m,
+                        "No macros yet. When you ask for the same reversible thing three times, Ottoman suggests it here — nothing runs instantly until you turn it on.",
+                        f[F_BODY],
+                        MUTED,
+                        [px(x0), px(ROWS_TOP), px(x0 + card_w), px(ROWS_TOP + 60.0)],
+                        DT_WORDBREAK.0 | DT_LEFT.0,
+                    );
+                }
+                for (i, (title, desc, _)) in st.macro_rows.iter().enumerate() {
+                    let top = row_top(i);
+                    let right = x0 + card_w - 20.0 - 56.0 - 12.0 - 84.0 - 20.0;
+                    text(m, title, f[F_TITLE], INK, [px(x0 + 20.0), px(top + 13.0), px(right), px(top + 35.0)], one);
+                    text(m, desc, f[F_SMALL], MUTED, [px(x0 + 20.0), px(top + 36.0), px(right), px(top + ROW_H - 6.0)], DT_WORDBREAK.0 | DT_LEFT.0);
+                }
+            }
             if st.page == 4 {
                 let top = row_top(rows.len());
                 text(m, "Always on", f[F_TITLE], TEAL_DARK, [px(x0 + 20.0), px(top + 14.0), px(x0 + card_w - 20.0), px(top + 36.0)], one);
@@ -1062,7 +1180,8 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
     let focus = di.itemState.0 & ODS_FOCUS.0 != 0;
     let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
     let id = di.CtlID as usize;
-    if let Some(&(_, _, on)) = st.switches.iter().find(|x| x.0 == di.hwndItem) {
+    let switch_on = st.switches.iter().find(|x| x.0 == di.hwndItem).map(|x| x.2).or_else(|| st.macro_switches.iter().find(|x| x.0 == di.hwndItem).map(|x| x.2));
+    if let Some(on) = switch_on {
         blit(
             di.hDC,
             r.left,
@@ -1090,6 +1209,7 @@ fn draw_item(st: &State, di: &DRAWITEMSTRUCT) {
     let label = match id {
         ID_SAVE => "Save",
         ID_CANCEL => "Cancel",
+        id if (ID_MACRO_DEL..ID_MACRO_DEL + 8).contains(&id) => "Delete",
         _ => "Refresh from Google",
     };
     blit(
