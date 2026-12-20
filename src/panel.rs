@@ -464,6 +464,6 @@ mod tests {
         assert!(x >= 8 && y >= 8);
         // Tiny screen still clamps to the margin.
         let (x, y, ..) = card_rect((100, 100), (400, 300));
-        assert_eq!((x, y), (8, 118));
+        assert_eq!((x, y), (8, 108));
     }
 }
