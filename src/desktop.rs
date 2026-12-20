@@ -1042,6 +1042,209 @@ pub fn open_app(name: &str) -> Result<String, String> {
     Ok(app.name.clone())
 }
 
+// ---- Perception watcher: UIA focus/structure events + foreground switches -> perception bus ----
+
+use crate::perception::{Bus, Delta, Kind, Source};
+
+/// Short word for a UIA control type, for focus deltas ("focus moved to button \"Save\"").
+fn control_word(ty: UIA_CONTROLTYPE_ID) -> &'static str {
+    if ty == UIA_ButtonControlTypeId {
+        "button"
+    } else if ty == UIA_EditControlTypeId {
+        "text box"
+    } else if ty == UIA_DocumentControlTypeId {
+        "document"
+    } else if ty == UIA_ComboBoxControlTypeId {
+        "combo box"
+    } else if ty == UIA_CheckBoxControlTypeId {
+        "checkbox"
+    } else if ty == UIA_RadioButtonControlTypeId {
+        "radio button"
+    } else if ty == UIA_MenuItemControlTypeId {
+        "menu item"
+    } else if ty == UIA_ListItemControlTypeId {
+        "list item"
+    } else if ty == UIA_TabItemControlTypeId {
+        "tab"
+    } else if ty == UIA_TreeItemControlTypeId {
+        "tree item"
+    } else if ty == UIA_HyperlinkControlTypeId {
+        "link"
+    } else if ty == UIA_WindowControlTypeId {
+        "window"
+    } else if ty == UIA_PaneControlTypeId {
+        "pane"
+    } else {
+        "control"
+    }
+}
+
+/// Whether perception may describe this foreground window at all: never blocked/elevated apps, never
+/// Ottoman's own windows. Chrome is described by the CDP source instead, so it is skipped here.
+fn perceivable(h: isize) -> Option<(String, String)> {
+    if h == 0 {
+        return None;
+    }
+    let title = window_title(h);
+    if refuse(h, &title).is_some() {
+        return None;
+    }
+    let (exe, _, _) = exe_and_elevation(h);
+    if exe.eq_ignore_ascii_case("chrome.exe") {
+        return None;
+    }
+    Some((exe, title))
+}
+
+#[windows::core::implement(IUIAutomationFocusChangedEventHandler)]
+struct FocusHandler {
+    bus: Bus,
+}
+
+impl IUIAutomationFocusChangedEventHandler_Impl for FocusHandler_Impl {
+    fn HandleFocusChangedEvent(&self, sender: windows::core::Ref<'_, IUIAutomationElement>) -> windows::core::Result<()> {
+        if !self.bus.is_open() {
+            return Ok(());
+        }
+        // Only describe focus in a perceivable foreground app (not Chrome, not blocked/elevated/own).
+        if perceivable(foreground()).is_none() {
+            return Ok(());
+        }
+        let Some(el) = sender.as_ref() else { return Ok(()) };
+        // SAFETY: UIA property reads on the event thread; the handler only emits a clipped label.
+        let text = unsafe {
+            if is_password(el) {
+                // Never the name or value of a password field; the fact alone is the useful signal.
+                "focus moved to a password field".to_string()
+            } else {
+                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let ty = el.CurrentControlType().unwrap_or_default();
+                if name.trim().is_empty() {
+                    format!("focus moved to a {}", control_word(ty))
+                } else {
+                    format!("focus moved to {} \"{}\"", control_word(ty), crate::perception::clip(&name, 80))
+                }
+            }
+        };
+        self.bus.emit(Delta::new(Source::Desktop, Kind::FocusChanged, text));
+        Ok(())
+    }
+}
+
+#[windows::core::implement(IUIAutomationStructureChangedEventHandler)]
+struct StructureHandler {
+    bus: Bus,
+}
+
+impl IUIAutomationStructureChangedEventHandler_Impl for StructureHandler_Impl {
+    fn HandleStructureChangedEvent(
+        &self,
+        _sender: windows::core::Ref<'_, IUIAutomationElement>,
+        change_type: StructureChangeType,
+        _runtime_id: *const windows::Win32::System::Com::SAFEARRAY,
+    ) -> windows::core::Result<()> {
+        if self.bus.is_open() {
+            let what = if change_type == StructureChangeType_ChildAdded {
+                "controls were added"
+            } else if change_type == StructureChangeType_ChildRemoved {
+                "controls were removed"
+            } else if change_type == StructureChangeType_ChildrenInvalidated {
+                "the control tree changed"
+            } else if change_type == StructureChangeType_ChildrenBulkAdded {
+                "many controls were added"
+            } else if change_type == StructureChangeType_ChildrenBulkRemoved {
+                "many controls were removed"
+            } else if change_type == StructureChangeType_ChildrenReordered {
+                "controls were reordered"
+            } else {
+                "the app structure changed"
+            };
+            self.bus.emit(Delta::new(Source::Desktop, Kind::StructureChanged, what));
+        }
+        Ok(())
+    }
+}
+
+/// Starts the desktop perception watcher on its own thread: a UIA focus-changed handler, a structure-changed
+/// handler re-attached to each new foreground window, and a 500 ms foreground poll for app switches. Every
+/// registration is best effort — if UIA events are unavailable the poll still reports app switches, and if
+/// that fails too the bus simply has no desktop deltas. Emits only while the bus is open (task active).
+pub fn start_perception_watcher(bus: Bus) {
+    std::thread::Builder::new()
+        .name("ottoman-perception".into())
+        .spawn(move || {
+            // SAFETY: COM init and UIA object creation on this thread, which owns them for its lifetime.
+            let uia: Option<IUIAutomation> = unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+                    Ok(u) => Some(u),
+                    Err(e) => {
+                        tracing::warn!("perception: UI Automation unavailable, desktop deltas off: {e}");
+                        None
+                    }
+                }
+            };
+            let _focus_handler: Option<IUIAutomationFocusChangedEventHandler> = uia.as_ref().and_then(|u| {
+                let handler: IUIAutomationFocusChangedEventHandler = FocusHandler { bus: bus.clone() }.into();
+                // SAFETY: handler registration on the watcher thread; failure degrades to polling only.
+                match unsafe { u.AddFocusChangedEventHandler(None, &handler) } {
+                    Ok(()) => Some(handler),
+                    Err(e) => {
+                        tracing::warn!("perception: focus events unavailable: {e}");
+                        None
+                    }
+                }
+            });
+            let structure_handler: Option<IUIAutomationStructureChangedEventHandler> = Some(StructureHandler { bus: bus.clone() }.into());
+            let mut watched: Option<(isize, IUIAutomationElement)> = None;
+            let mut last_foreground = 0isize;
+            let mut last_label = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let fg = foreground();
+                if fg == last_foreground {
+                    continue;
+                }
+                last_foreground = fg;
+                // Move the structure handler to the new foreground window (perceivable apps only).
+                if let (Some(u), Some(handler)) = (&uia, &structure_handler) {
+                    if let Some((_, el)) = watched.take() {
+                        // SAFETY: removing our own handler from the previous window element.
+                        let _ = unsafe { u.RemoveStructureChangedEventHandler(&el, handler) };
+                    }
+                    if perceivable(fg).is_some() {
+                        // SAFETY: element lookup + handler registration on the watcher thread.
+                        if let Ok(el) = unsafe { u.ElementFromHandle(hwnd_of(fg)) }
+                            && unsafe { u.AddStructureChangedEventHandler(&el, TreeScope_Subtree, None, handler) }.is_ok()
+                        {
+                            watched = Some((fg, el));
+                        }
+                    }
+                }
+                if !bus.is_open() {
+                    last_label.clear();
+                    continue;
+                }
+                // App-switch delta. Blocked/elevated windows are named generically, never by title;
+                // Ottoman's own windows and Chrome (covered by CDP) stay silent.
+                let (exe, _, pid) = exe_and_elevation(fg);
+                if pid == std::process::id() || exe.eq_ignore_ascii_case("chrome.exe") {
+                    last_label.clear();
+                    continue;
+                }
+                let label = match perceivable(fg) {
+                    Some((exe, title)) => format!("foreground app: \"{}\" ({exe})", crate::perception::clip(&title, 100)),
+                    None => "foreground switched to an off-limits app; perception is paused there".to_string(),
+                };
+                if label != last_label {
+                    last_label = label.clone();
+                    bus.emit(Delta::new(Source::Desktop, Kind::ForegroundChanged, label));
+                }
+            }
+        })
+        .ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

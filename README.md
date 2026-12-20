@@ -58,6 +58,7 @@ The tray menu's **Settings…** opens a model picker with the free Gemini models
 | `show_cursor` | Draw Ottoman's pointer on pages it works on |
 | `live_frames` | Stream the screen to the voice model while a task runs (default on) |
 | `annotations` | Let Ottoman draw circles, arrows and labels on screen to show/teach (default on) |
+| `perception_updates` | Tell the voice model when the page, dialog, focus or app changes during a task (default on) |
 | `drive_consent` | Set once you allow real mouse and keyboard input |
 | `[decider] risk / approval / check` | Turn each use of the decision model on or off |
 
@@ -68,8 +69,9 @@ Screenshots and files for uploads live in **Pictures\Ottoman** (tray: **Open Pic
 Ottoman uses two models:
 
 1. **Gemini Live** is the only brain. It talks with you and calls structured tools directly:
-   observe the workspace (accessibility `[ref]` lines plus a screenshot, and live frames while a task
-   runs), click, type, scroll, open apps, annotate the screen, and verify the result.
+   observe the workspace (accessibility `[ref]` lines plus a screenshot, live frames while a task
+   runs, and pushed perception updates when the page/dialog/focus/app changes), click, type, scroll,
+   open apps, annotate the screen, and verify the result.
 2. **The decision model** answers yes/no questions:
    - Is this click irreversible?
    - Did the user's "sure, go on" mean yes?
@@ -116,7 +118,7 @@ pwsh scripts/release.ps1 0.3.0         # on clean main: bump, commit, tag; then 
 | `src/browser.rs`, `src/cdp.rs`, `src/snapshot.rs`, `src/chrome.rs` | Chrome over CDP |
 | `src/desktop.rs`, `src/input.rs` | UI Automation, and real input for Drive mode |
 | `src/safety.rs`, `src/decider.rs`, `src/hooks.rs` | Approval gates, decision model, Esc twice and hands-off detection |
-| `src/frames.rs`, `src/overlay.rs` | Live frame streaming during tasks (diff-gated), and the click-through annotation overlay |
+| `src/frames.rs`, `src/overlay.rs`, `src/perception.rs` | Live frame streaming (diff-gated), the annotation overlay, and the event-driven perception bus (CDP/UIA/frame-diff deltas) |
 | `src/prompt.rs` | Instructions for both models (safety rules first) |
 
 ## Ported from Tauri: what changed

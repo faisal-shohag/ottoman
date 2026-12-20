@@ -166,6 +166,9 @@ pub struct Deps {
     pub tasks: Arc<std::sync::Mutex<crate::task::TaskManager>>,
     /// Capture permission for live frames, published by `Hands` (password field focused / dialog open).
     pub frame_gate: crate::frames::FrameGate,
+    /// Perception bus: sources push change deltas; the session opens it only while a task/turn is active.
+    pub perception: crate::perception::Bus,
+    pub perception_rx: Option<mpsc::Receiver<crate::perception::Delta>>,
     /// Test hook: connect here instead of Google.
     pub url: Option<String>,
 }
@@ -180,11 +183,13 @@ enum Event {
     ToolDone(u64, String, String, Value, Option<Vec<u8>>),
     /// One live frame (JPEG) from the streamer, to send as `realtimeInput.video` if still allowed.
     LiveFrame(Vec<u8>),
+    /// One formatted perception batch from the bus consumer, to inject if still allowed.
+    Perception(String),
     Reconnect,
 }
 
 /// Starts the session actor; send it `Command`s.
-pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
+pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let fwd = ev_tx.clone();
@@ -197,7 +202,13 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
     });
     // Live frames: while a task runs, stream diff-gated screen frames so the model watches actions land.
     let task_active = Arc::new(AtomicBool::new(false));
-    spawn_frame_streamer(&d, ev_tx.clone(), task_active.clone());
+    let perception_active = Arc::new(AtomicBool::new(false));
+    spawn_frame_streamer(&d, ev_tx.clone(), task_active.clone(), perception_active.clone());
+    // Perception bus: desktop watcher thread + coalescing consumer feeding the actor.
+    crate::desktop::start_perception_watcher(d.perception.clone());
+    if let Some(perception_rx) = d.perception_rx.take() {
+        spawn_perception_consumer(&d, perception_rx, ev_tx.clone());
+    }
     tokio::spawn(async move {
         let mut s = Session {
             d,
@@ -221,6 +232,7 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             active_tool: None,
             turn_begun: false,
             task_active,
+            perception_active,
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -259,19 +271,87 @@ struct Session {
     turn_begun: bool,
     /// Shared with the frame streamer: true while a structured tool is running.
     task_active: Arc<AtomicBool>,
+    /// Shared with the frame streamer: true while perception deltas may flow (task/turn active).
+    perception_active: Arc<AtomicBool>,
+}
+
+/// Consumes perception deltas: coalesces/rate-limits them, re-checks safety per batch (content-bearing
+/// deltas drop while a password field is focused, a dialog is open, or a blocked app is in front), and
+/// hands formatted batches to the actor, which re-checks session state before injecting. While the bus is
+/// closed (idle/stopped) pending deltas are discarded so nothing stale leaks into the next task.
+fn spawn_perception_consumer(d: &Deps, mut rx: mpsc::Receiver<crate::perception::Delta>, ev: mpsc::UnboundedSender<Event>) {
+    let cfg = d.cfg.clone();
+    let abort = d.abort.clone();
+    let gate = d.frame_gate.clone();
+    let bus = d.perception.clone();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let now_ms = |started: Instant| started.elapsed().as_millis() as u64;
+        let mut coalescer = crate::perception::Coalescer::new();
+        loop {
+            let batch = tokio::select! {
+                delta = rx.recv() => match delta {
+                    Some(delta) => coalescer.push(delta, now_ms(started)),
+                    None => break,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if !bus.is_open() {
+                        coalescer.clear();
+                        while rx.try_recv().is_ok() {}
+                        vec![]
+                    } else {
+                        coalescer.tick(now_ms(started))
+                    }
+                }
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            let enabled = cfg.lock().map(|c| c.perception_updates).unwrap_or(false);
+            if !enabled || abort.stopped() || !bus.is_open() {
+                let (coalesced, dropped) = coalescer.take_stats();
+                crate::metrics::perception(0, coalesced, dropped + bus.take_dropped() + batch.iter().map(|b| b.count).sum::<u64>());
+                continue;
+            }
+            // Fresh safety check off the async threads, like the frame streamer. Content-free batches
+            // (dialog/foreground notices) skip it: they carry no page or app content.
+            let needs_check = batch.iter().any(|b| {
+                !matches!(b.kind, crate::perception::Kind::DialogOpened | crate::perception::Kind::DialogClosed | crate::perception::Kind::ForegroundChanged)
+            });
+            let (fg_blocked, password) = if needs_check {
+                tokio::task::spawn_blocking(|| (crate::desktop::foreground_blocked(), crate::desktop::focused_is_password())).await.unwrap_or((true, true))
+            } else {
+                (false, false)
+            };
+            let (kept, safety_dropped) = crate::perception::filter_batch(batch, gate.blocked(), fg_blocked, password);
+            let (coalesced, dropped) = coalescer.take_stats();
+            crate::metrics::perception(kept.len() as u64, coalesced, dropped + safety_dropped + bus.take_dropped());
+            if kept.is_empty() {
+                continue;
+            }
+            let text = crate::perception::format_batch(&kept);
+            tracing::debug!("timing: perception batch {} deltas, {} chars", kept.len(), text.len());
+            if ev.send(Event::Perception(text)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Streams live screen frames to the session actor while a task is active: one capture per second, sent only
 /// when the screen changed meaningfully. Every safety rule is re-checked before each capture (setting, task
 /// active, not stopped, no password field or dialog, no blocked app in front); the actor re-checks before
 /// sending, so a frame captured as the task ended is dropped rather than sent while idle.
-fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active: Arc<AtomicBool>) {
+fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active: Arc<AtomicBool>, perception_active: Arc<AtomicBool>) {
     let cfg = d.cfg.clone();
     let abort = d.abort.clone();
     let gate = d.frame_gate.clone();
+    let bus = d.perception.clone();
     tokio::spawn(async move {
         let mut diff = crate::frames::DiffGate::new();
+        let mut screen_diff = crate::frames::DiffGate::new();
         let mut was_active = false;
+        let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(crate::frames::FRAME_INTERVAL_MS)).await;
             let active = task_active.load(Ordering::SeqCst);
@@ -281,8 +361,17 @@ fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active:
                 diff.reset();
             }
             was_active = active;
-            let enabled = cfg.lock().map(|c| c.live_frames).unwrap_or(false);
-            if !crate::frames::may_capture(enabled, active, abort.stopped(), gate.blocked(), false) {
+            tick += 1;
+            let (enabled, perception_on) = cfg.lock().map(|c| (c.live_frames, c.perception_updates)).unwrap_or((false, false));
+            // Screen-change deltas cover the gap when live frames are off: same safety rules, half the
+            // rate, and only a text summary (magnitude + region) leaves the machine, never pixels.
+            let screen_delta = !enabled && perception_on && perception_active.load(Ordering::SeqCst) && tick.is_multiple_of(2);
+            if !crate::frames::may_capture(enabled, active, abort.stopped(), gate.blocked(), false)
+                && !crate::frames::may_capture(screen_delta, true, abort.stopped(), gate.blocked(), false)
+            {
+                if !perception_active.load(Ordering::SeqCst) {
+                    screen_diff.reset();
+                }
                 continue;
             }
             let started = Instant::now();
@@ -300,6 +389,23 @@ fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active:
             .ok()
             .flatten();
             let Some((thumb, img)) = captured else { continue };
+            if screen_delta {
+                let prev = screen_diff.last().cloned();
+                if screen_diff.should_send(&thumb)
+                    && let Some(prev) = prev
+                {
+                    let magnitude = crate::frames::difference(&prev, &thumb);
+                    let region = crate::frames::changed_region(&prev, &thumb)
+                        .map(|(x0, y0, x1, y1)| format!(", mostly x {x0}-{x1}, y {y0}-{y1} on the 0-1000 grid"))
+                        .unwrap_or_default();
+                    bus.emit(crate::perception::Delta::new(
+                        crate::perception::Source::Screen,
+                        crate::perception::Kind::ScreenChanged,
+                        format!("screen changed significantly (magnitude {magnitude:.1}{region})"),
+                    ));
+                }
+                continue;
+            }
             if !diff.should_send(&thumb) {
                 tracing::debug!("timing: live frame skipped (unchanged) capture {} ms", started.elapsed().as_millis());
                 continue;
@@ -422,6 +528,17 @@ impl Session {
     /// ends a tool.
     fn refresh_active(&self) {
         self.task_active.store(self.active_tool.is_some() || !self.tool_queue.is_empty(), Ordering::SeqCst);
+        self.refresh_perception();
+    }
+
+    /// Opens the perception bus only while a task/turn is active in a live, unmuted, unstopped session
+    /// with the setting on. Call after anything that changes turn/tool/mute/setup state.
+    fn refresh_perception(&self) {
+        let active = self.setup && (self.turn_begun || self.active_tool.is_some() || !self.tool_queue.is_empty());
+        let enabled = self.d.cfg.lock().map(|c| c.perception_updates).unwrap_or(false);
+        let open = crate::perception::may_emit(enabled, active, self.d.abort.stopped(), self.muted);
+        self.perception_active.store(open, Ordering::SeqCst);
+        self.d.perception.set_open(open);
     }
 
     fn send(&mut self, v: Value) {
@@ -669,6 +786,20 @@ impl Session {
                     self.send(json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } }));
                 }
             }
+            Event::Perception(text) => {
+                // Re-check at inject time: never while idle, stopped, muted, or without a live session.
+                // turnComplete stays false so the note informs the current turn instead of starting one.
+                let enabled = self.d.cfg.lock().map(|c| c.perception_updates).unwrap_or(false);
+                let active = self.turn_begun || self.active_tool.is_some() || !self.tool_queue.is_empty();
+                if self.setup && self.out.is_some() && crate::perception::may_emit(enabled, active, self.d.abort.stopped(), self.muted) {
+                    self.send(json!({
+                        "clientContent": {
+                            "turns": [{ "role": "user", "parts": [{ "text": text }] }],
+                            "turnComplete": false
+                        }
+                    }));
+                }
+            }
             Event::Reconnect => {
                 if self.out.is_none() && (self.d.audio.mic_active() || self.active_tool.is_some()) {
                     self.connect();
@@ -762,6 +893,7 @@ impl Session {
                 self.send(json!({ "realtimeInput": { "text": t } }));
             }
         }
+        self.refresh_perception();
     }
 
     fn mic(&mut self, on: bool) {
@@ -898,6 +1030,7 @@ impl Session {
             self.tool(id, name, args);
         }
         self.pump_tools();
+        self.refresh_perception();
     }
 
     fn tool(&mut self, id: String, name: String, args: Value) {

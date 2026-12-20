@@ -10,6 +10,8 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
+
+use crate::perception::{self, Bus, Delta, Kind, Source};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -32,6 +34,50 @@ pub struct Cdp {
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runtime binding the injected observer calls with its coalesced mutation summary.
+const BINDING: &str = "__ottomanPerception";
+
+/// In-page MutationObserver: coalesces DOM churn for 400 ms, then reports counts plus up to three short
+/// snippets of newly added visible text. Form fields and editable regions are skipped entirely (their
+/// content is what the user types), as are Ottoman's own cursor/overlay nodes. Counts only for attribute
+/// and character-data changes, so typed text never leaves the page through this path.
+const OBSERVER_JS: &str = r#"
+(() => {
+  if (window.__ottomanObserver) return;
+  window.__ottomanObserver = true;
+  let added = 0, removed = 0, attrs = 0, texts = [], timer = null;
+  const skip = (n) => {
+    const el = n.nodeType === 1 ? n : n.parentElement;
+    return !el || el.closest('input, textarea, select, [contenteditable], [data-ottoman]');
+  };
+  const flush = () => {
+    timer = null;
+    if (added + removed + attrs === 0) return;
+    const payload = JSON.stringify({ added, removed, attrs, texts: texts.slice(0, 3) });
+    added = removed = attrs = 0; texts = [];
+    try { window.__ottomanPerception(payload); } catch (e) {}
+  };
+  const obs = new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === 'attributes') { if (!skip(r.target)) attrs++; continue; }
+      if (r.type === 'characterData') { if (!skip(r.target)) attrs++; continue; }
+      for (const n of r.addedNodes) {
+        if (skip(n)) continue;
+        added++;
+        if (n.nodeType === 1 && texts.length < 3) {
+          const t = (n.innerText || '').trim().replace(/\s+/g, ' ');
+          if (t && t.length <= 200) texts.push(t.slice(0, 80));
+        }
+      }
+      for (const n of r.removedNodes) { if (!skip(n)) removed++; }
+    }
+    if (!timer) timer = setTimeout(flush, 400);
+  });
+  const start = () => { if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true }); };
+  if (document.documentElement) start(); else addEventListener('DOMContentLoaded', start);
+})();
+"#;
 
 impl Cdp {
     pub async fn connect(url: &str) -> Result<Arc<Self>, String> {
@@ -186,6 +232,10 @@ pub struct Browser {
     dialog: Mutex<Option<Dialog>>,
     /// Set when a link opened a new tab and the agent was moved to it.
     notice: Mutex<String>,
+    /// Perception bus for navigation/DOM/dialog deltas (set by `Hands`; None in tests that do not care).
+    perception: Mutex<Option<Bus>>,
+    /// Sessions that already have the mutation observer installed.
+    observed: DashSet<String>,
 }
 
 impl Browser {
@@ -203,6 +253,8 @@ impl Browser {
             sessions: DashMap::new(),
             dialog: Mutex::new(None),
             notice: Mutex::new(String::new()),
+            perception: Mutex::new(None),
+            observed: DashSet::new(),
         });
         let weak = Arc::downgrade(&b);
         let mut rx = cdp.subscribe();
@@ -228,10 +280,33 @@ impl Browser {
         let mine = |s: &Option<String>| s.as_deref() == Some(self.active.lock().unwrap().session.as_str());
         match e.method.as_str() {
             "Page.javascriptDialogOpening" if mine(&e.session) => {
-                *self.dialog.lock().unwrap() =
-                    Some(Dialog { kind: e.params["type"].as_str().unwrap_or("alert").into(), message: e.params["message"].as_str().unwrap_or("").into() });
+                let d = Dialog { kind: e.params["type"].as_str().unwrap_or("alert").into(), message: e.params["message"].as_str().unwrap_or("").into() };
+                self.emit(Kind::DialogOpened, format!("a {} dialog opened: \"{}\"", d.kind, perception::clip(&d.message, 120)));
+                *self.dialog.lock().unwrap() = Some(d);
             }
-            "Page.javascriptDialogClosed" if mine(&e.session) => *self.dialog.lock().unwrap() = None,
+            "Page.javascriptDialogClosed" if mine(&e.session) => {
+                *self.dialog.lock().unwrap() = None;
+                self.emit(Kind::DialogClosed, "the dialog closed".into());
+            }
+            // Main-frame navigation only; subframe churn is DOM-change territory, not a new page.
+            "Page.frameNavigated" if mine(&e.session) && e.params["frame"]["parentId"].is_null() => {
+                let url = e.params["frame"]["url"].as_str().unwrap_or("");
+                if !url.is_empty() && url != "about:blank" {
+                    self.emit(Kind::Navigation, format!("navigated to {}", perception::redact_url(url)));
+                }
+            }
+            "Page.loadEventFired" if mine(&e.session) => {
+                self.emit(Kind::PageLoaded, "page finished loading".into());
+            }
+            // Coalesced MutationObserver summary from the injected observer (see OBSERVER_JS).
+            "Runtime.bindingCalled" if mine(&e.session) && e.params["name"] == BINDING => {
+                if let Some(payload) = e.params["payload"].as_str()
+                    && let Some(delta) = perception::mutation_delta(payload)
+                    && let Some(bus) = &*self.perception.lock().unwrap()
+                {
+                    bus.emit(delta);
+                }
+            }
             "Target.targetDestroyed" => {
                 let t = e.params["targetId"].as_str().unwrap_or("");
                 self.sessions.remove(t);
@@ -241,6 +316,7 @@ impl Browser {
                 // Debugging can be cancelled from Chrome's banner; forget the session so the next command re-attaches.
                 let s = e.params["sessionId"].as_str().unwrap_or("");
                 self.sessions.retain(|_, v| v != s);
+                self.observed.remove(s);
             }
             "Target.targetCreated" => {
                 // Follow tabs opened by the page we are driving (target=_blank, window.open).
@@ -253,6 +329,7 @@ impl Browser {
                     let me = self.clone();
                     tokio::spawn(async move {
                         if me.use_target(&id).await.is_ok() {
+                            me.emit(Kind::NewTab, format!("a new tab opened ({}) and is now the active tab", perception::redact_url(&url)));
                             *me.notice.lock().unwrap() = format!("A new tab opened ({url}) and is now the active tab.");
                         }
                     });
@@ -358,6 +435,9 @@ impl Browser {
                 for m in ["Page.enable", "DOM.enable", "Runtime.enable", "Accessibility.enable"] {
                     self.cdp.send(m, json!({}), Some(&sid), TIMEOUT).await?;
                 }
+                if self.perception.lock().unwrap().is_some() {
+                    self.install_observer(&sid).await;
+                }
                 sid
             }
         };
@@ -365,6 +445,18 @@ impl Browser {
         *self.dialog.lock().unwrap() = None;
         self.cdp.send("Target.activateTarget", json!({ "targetId": target }), None, TIMEOUT).await?;
         Ok(())
+    }
+
+    /// Installs the coalescing MutationObserver on a tab session: a Runtime binding the page calls with a
+    /// small JSON summary, re-installed on every navigation. Best effort — if Chrome refuses, perception
+    /// simply has no DOM deltas for this tab; navigation/dialog deltas still flow.
+    async fn install_observer(&self, sid: &str) {
+        if !self.observed.insert(sid.to_string()) {
+            return;
+        }
+        let _ = self.cdp.send("Runtime.addBinding", json!({ "name": BINDING }), Some(sid), TIMEOUT).await;
+        let _ = self.cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": OBSERVER_JS }), Some(sid), TIMEOUT).await;
+        let _ = self.cdp.send("Runtime.evaluate", json!({ "expression": OBSERVER_JS }), Some(sid), TIMEOUT).await;
     }
 
     pub fn target(&self) -> String {
@@ -385,6 +477,23 @@ impl Browser {
 
     pub fn take_notice(&self) -> String {
         std::mem::take(&mut *self.notice.lock().unwrap())
+    }
+
+    /// Shares the perception bus; navigation, DOM-mutation and dialog deltas go there while it is open.
+    /// Installs the mutation observer on the current tab if it does not have one yet.
+    pub fn set_perception(self: &Arc<Self>, bus: Bus) {
+        *self.perception.lock().unwrap() = Some(bus);
+        let sid = self.session();
+        if !sid.is_empty() && !self.observed.contains(&sid) {
+            let me = self.clone();
+            tokio::spawn(async move { me.install_observer(&sid).await });
+        }
+    }
+
+    fn emit(&self, kind: Kind, text: String) {
+        if let Some(bus) = &*self.perception.lock().unwrap() {
+            bus.emit(Delta::new(Source::Browser, kind, text));
+        }
     }
 
     /// Sends to the active tab, re-attaching first if its session was dropped.

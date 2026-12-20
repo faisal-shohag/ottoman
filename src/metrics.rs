@@ -57,6 +57,11 @@ pub struct TaskMetrics {
     pub interruptions: u64,
     pub frames_sent: u64,
     pub frames_skipped: u64,
+    /// Perception-bus batches injected into the session, events merged away by coalescing, and events
+    /// dropped (channel full, overflow, or safety filter).
+    pub deltas_sent: u64,
+    pub deltas_coalesced: u64,
+    pub deltas_dropped: u64,
 }
 
 impl TaskMetrics {
@@ -84,6 +89,7 @@ impl TaskMetrics {
             "approvals": self.approvals, "approvals_declined": self.approvals_declined,
             "approval_wait_ms": self.approval_wait_ms, "interruptions": self.interruptions,
             "frames_sent": self.frames_sent, "frames_skipped": self.frames_skipped,
+            "deltas_sent": self.deltas_sent, "deltas_coalesced": self.deltas_coalesced, "deltas_dropped": self.deltas_dropped,
         })
     }
 }
@@ -115,7 +121,7 @@ pub fn begin(task: &str) {
 pub fn finish(status: &str) {
     let cur = CURRENT.lock().ok().and_then(|mut g| g.take());
     if let Some(c) = cur
-        && (c.m.tool_calls > 0 || c.m.approvals > 0)
+        && (c.m.tool_calls > 0 || c.m.approvals > 0 || c.m.deltas_sent > 0)
     {
         tracing::info!("timing: task {}", c.m.summary(status, c.started.elapsed()));
     }
@@ -139,6 +145,13 @@ pub fn approval(wait: Duration, approved: bool) {
 }
 pub fn interruption() {
     with(|m| m.interruptions += 1);
+}
+pub fn perception(sent: u64, coalesced: u64, dropped: u64) {
+    with(|m| {
+        m.deltas_sent += sent;
+        m.deltas_coalesced += coalesced;
+        m.deltas_dropped += dropped;
+    });
 }
 pub fn frames(sent: u64, skipped: u64) {
     with(|m| {
