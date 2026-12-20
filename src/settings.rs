@@ -160,13 +160,13 @@ const ID_ROW: usize = 100;
 
 // Layout at 96 DPI.
 const W: f32 = 880.0;
-const H: f32 = 760.0; // tall enough for seven rows on the Control page
+const H: f32 = 800.0; // tall enough for eight rows on the Control page
 const SIDEBAR: f32 = 224.0;
 const PAD: f32 = 36.0;
 const NAV_TOP: f32 = 112.0;
 const NAV_H: f32 = 40.0;
 const ROWS_TOP: f32 = 116.0;
-const ROW_H: f32 = 72.0;
+const ROW_H: f32 = 66.0;
 const ROW_GAP: f32 = 10.0;
 const CTL_W: f32 = 250.0;
 const FOOT: f32 = 60.0;
@@ -204,6 +204,7 @@ enum Key {
     LiveFrames,
     Annotations,
     Perception,
+    Speed,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -269,13 +270,26 @@ const ROWS: &[Row] = &[
     Row { page: 1, key: Key::Voice, kind: Kind::Combo, title: "Ottoman's voice", desc: "Applies to the next conversation." },
     Row { page: 2, key: Key::Live, kind: Kind::Combo, title: "Voice model (Live)", desc: "Talks and listens to you." },
     Row { page: 2, key: Key::Decision, kind: Kind::Combo, title: "Safety model", desc: "Answers quick yes-or-no safety questions." },
-    Row { page: 3, key: Key::Pointer, kind: Kind::Switch, title: "Ottoman's pointer", desc: "A teal pointer glides to whatever Ottoman clicks in your apps." },
+    Row {
+        page: 3,
+        key: Key::Pointer,
+        kind: Kind::Switch,
+        title: "Ottoman's pointer",
+        desc: "One teal pointer glides to whatever Ottoman clicks, in your apps and over Chrome. It fades away when idle.",
+    },
+    Row {
+        page: 3,
+        key: Key::Speed,
+        kind: Kind::Combo,
+        title: "Speed",
+        desc: "How brisk Ottoman's hands feel: pointer glide, hover, typing and pacing. Also on the orb panel.",
+    },
     Row {
         page: 3,
         key: Key::ChromeCursor,
         kind: Kind::Switch,
-        title: "Pointer in Chrome",
-        desc: "Shows Ottoman's pointer and a soft glow on web pages it works on.",
+        title: "Highlight in Chrome",
+        desc: "Outlines the target and shows a soft glow on web pages Ottoman works on.",
     },
     Row {
         page: 3,
@@ -654,6 +668,13 @@ fn build(cfg: Arc<Mutex<Config>>) -> Result<(), String> {
                             let at = voices.iter().position(|v| *v == c.voice).unwrap_or(0);
                             fill_combo(h, &voices, at);
                         }
+                        Key::Speed => {
+                            fill_combo(
+                                h,
+                                &crate::motion::Speed::ALL.iter().map(|s| s.label().to_string()).collect::<Vec<_>>(),
+                                crate::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1),
+                            );
+                        }
                         Key::Live => ids[0] = fill_models(h, &builtin.live, &c.model),
                         Key::Decision => ids[1] = fill_models(h, &builtin.decision, &c.decision_model),
                         _ => {}
@@ -792,6 +813,9 @@ fn save(st: &mut State) -> Result<(), String> {
     let n = unsafe { GetWindowTextW(ctl(st, Key::Name), &mut buf) };
     c.user_name = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
     c.hold_to_talk = combo_index(ctl(st, Key::Talk)) == Some(1);
+    if let Some(i) = combo_index(ctl(st, Key::Speed)) {
+        c.speed = crate::motion::Speed::ALL[i.min(2)];
+    }
     if let Some(v) = combo_index(ctl(st, Key::Voice)).and_then(|i| st.voices.get(i)) {
         c.voice = v.clone();
     }
@@ -807,6 +831,8 @@ fn save(st: &mut State) -> Result<(), String> {
         switch_set(&mut c, *key, *on);
     }
     crate::pointer::set_enabled(c.pointer);
+    crate::pointer::set_speed(c.speed);
+    crate::orb::set(|l| l.speed = c.speed);
     crate::desktop::set_background(c.background_input);
     c.save()
 }

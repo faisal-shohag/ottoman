@@ -36,7 +36,7 @@ fn hands(cdp: Option<String>) -> (Hands, Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for e in rx {
             if let UiEvent::Approval(Some(s)) = e {
-                log.lock().unwrap().push(s);
+                log.lock().unwrap().push(s.summary);
                 a.resolve(true); // benchmark approves, but counts every ask
             }
         }

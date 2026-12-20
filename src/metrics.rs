@@ -54,6 +54,8 @@ pub struct TaskMetrics {
     pub approvals: u64,
     pub approvals_declined: u64,
     pub approval_wait_ms: u64,
+    /// Approvals shown as an anchored review card at the target (vs orb/tray only).
+    pub approvals_anchored: u64,
     /// Times the user interrupted or superseded running work.
     pub interruptions: u64,
     pub frames_sent: u64,
@@ -94,7 +96,7 @@ impl TaskMetrics {
             "task": self.task, "status": status, "wall_ms": wall.as_millis() as u64,
             "stages": stages, "tool_calls": self.tool_calls, "round_trips": self.round_trips,
             "approvals": self.approvals, "approvals_declined": self.approvals_declined,
-            "approval_wait_ms": self.approval_wait_ms, "interruptions": self.interruptions,
+            "approval_wait_ms": self.approval_wait_ms, "approvals_anchored": self.approvals_anchored, "interruptions": self.interruptions,
             "frames_sent": self.frames_sent, "frames_skipped": self.frames_skipped,
             "deltas_sent": self.deltas_sent, "deltas_coalesced": self.deltas_coalesced, "deltas_dropped": self.deltas_dropped,
             "batches": self.batches, "max_batch_size": self.max_batch_size,
@@ -145,9 +147,10 @@ pub fn tool_call() {
 pub fn round_trip() {
     with(|m| m.round_trips += 1);
 }
-pub fn approval(wait: Duration, approved: bool) {
+pub fn approval(wait: Duration, approved: bool, anchored: bool) {
     with(|m| {
         m.approvals += 1;
+        m.approvals_anchored += u64::from(anchored);
         m.approvals_declined += u64::from(!approved);
         m.approval_wait_ms += wait.as_millis() as u64;
     });

@@ -1,14 +1,20 @@
 //! Browser actions over CDP: a straight port of the old tools.ts handlers (hit-tested clicks, typing modes, risky
-//! Enter detection, "NOTHING CHANGED" checks, dialogs, file choosers) plus the human-like pointer from pointer.ts.
+//! Enter detection, "NOTHING CHANGED" checks, dialogs, file choosers). Ottoman's pointer is the one desktop
+//! pointer (see `pointer.rs`) gliding over Chrome too — the page itself only gets a highlight/glow/pill, never
+//! a second cursor. CDP mouse moves follow the same curved paths, so hover menus see a hand, not a teleport.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::{
     cdp::{Browser, Dialog},
-    files,
+    desktop, files, motion,
+    pointer::{self, Speed},
     safety::{self, Gate},
     snapshot::{self, Refs},
 };
@@ -23,13 +29,13 @@ const ELEMENT: &str = "let el = this.nodeType === 3 ? this.parentElement : this;
 // elementFromPoint / real clicks ignore it (pointer-events: none). Idempotent; recreated after navigation.
 const ENSURE_OVERLAY: &str = r##"function () {
   let host = document.getElementById('ottoman-overlay');
-  if (host && host.__ottoman) return host.__ottoman;
+  if (host && host.__ottoman && host.__ottoman.v === 2) return host.__ottoman;
+  if (host) host.remove(); // an older overlay (with its own in-page cursor) gives way to the one-pointer one
   host = document.createElement('div');
   host.id = 'ottoman-overlay';
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `<style>
-    .cur { position: fixed; left: 0; top: 0; width: 34px; height: 34px; transform: translate(-100px, -100px); filter: drop-shadow(0 2px 3px #0006); transition: transform 14ms linear; }
     .rip { position: fixed; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; border: 3px solid #0F766E; opacity: 0; }
     .rip.go { animation: rip .45s ease-out; }
     @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
@@ -39,13 +45,12 @@ const ENSURE_OVERLAY: &str = r##"function () {
     .on { opacity: 1; }
   </style>
   <div class="glow"></div><div class="hl"></div><div class="rip"></div>
-  <svg class="cur" viewBox="0 0 26 26"><path d="M1.8 1.8 L22.4 10.4 Q23.6 10.9 22.5 11.5 L14.6 14.6 L11.5 22.5 Q10.9 23.6 10.4 22.4 Z" fill="#14B8A6" stroke="#fff" stroke-width="2.6" stroke-linejoin="round"/></svg>
   <div class="pill">Ottoman is working…</div>`;
   (document.body || document.documentElement).appendChild(host);
   const $ = (s) => root.querySelector(s);
   let idle;
   host.__ottoman = {
-    move(x, y) { $('.cur').style.transform = 'translate(' + (x - 3) + 'px,' + (y - 3) + 'px)'; },
+    v: 2,
     ripple(x, y) { const e = $('.rip'); e.style.left = x + 'px'; e.style.top = y + 'px'; e.classList.remove('go'); void e.offsetWidth; e.classList.add('go'); },
     highlight(b) {
       const e = $('.hl');
@@ -202,16 +207,15 @@ pub fn normalize_url(url: &str) -> String {
     format!("{}://{url}", if local { "http" } else { "https" })
 }
 
-/// Points from `from` to `to` (excluding the start), eased in and out; 8 to 20 steps depending on distance.
-pub fn eased_path(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
-    let dist = (to.0 - from.0).hypot(to.1 - from.1);
-    let steps = (dist / 40.0).round().clamp(8.0, 20.0) as usize;
-    let ease = |t: f64| if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
-    (1..=steps)
-        .map(|i| {
-            let e = ease(i as f64 / steps as f64);
-            (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
-        })
+/// Points from `from` to `to` (excluding the start, including the exact target) along a curved, hand-like
+/// path at the current speed preset. `gentle` (dragging) never overshoots.
+pub fn eased_path(from: (f64, f64), to: (f64, f64), gentle: bool) -> Vec<(f64, f64)> {
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seed = SEED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    motion::path((from.0 as f32, from.1 as f32), (to.0 as f32, to.1 as f32), seed, gentle)
+        .samples(pointer::speed())
+        .into_iter()
+        .map(|(x, y)| (x as f64, y as f64))
         .collect()
 }
 
@@ -230,6 +234,11 @@ pub struct Web {
     /// Viewport size and scroll at the last frame the model saw; a grid point is refused if it moved since.
     shot: Option<String>,
     pos: Option<(f64, f64)>,
+    /// Cached viewport origin (see `viewport_origin`), refreshed when stale so pointer glides stay cheap.
+    origin: Option<((f64, f64, f64), Instant)>,
+    /// Action the user just approved, to note at the target once it lands.
+    result_note: Option<String>,
+    /// In-page highlight/glow/pill on or off (the pointer itself is the desktop one).
     pub show_cursor: bool,
     /// Latest page probe: an editable canvas/document surface, and whether the page is checkout/login/auth.
     editor: bool,
@@ -256,6 +265,8 @@ impl Web {
             refs: Refs::new(),
             shot: None,
             pos: None,
+            origin: None,
+            result_note: None,
             show_cursor,
             editor: false,
             sensitive: false,
@@ -370,13 +381,18 @@ impl Web {
             .map_err(|e| e.to_string())?
     }
 
-    /// A screenshot that keeps Ottoman's in-page pointer visible (for aim checks).
+    /// A screenshot of the whole screen, which keeps Ottoman's one (desktop) pointer visible for aim checks —
+    /// a CDP viewport capture could never see it. Squared like other frames. Advisory only: if Chrome is not
+    /// in front this may show another app, and the aim check simply adds a note.
     async fn frame_with_pointer(&mut self) -> Result<Vec<u8>, String> {
-        let data = self.b.send("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 70 })).await?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || files::squared_jpeg(&image::load_from_memory(&bytes).map_err(|e| e.to_string())?))
+        pointer::wake();
+        pointer::hold(true);
+        tokio::time::sleep(Duration::from_millis(60)).await; // let the pointer window paint at its target
+        let shot = tokio::task::spawn_blocking(|| desktop::capture_screen().and_then(|img| files::squared_jpeg(&image::DynamicImage::ImageRgba8(img))))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        pointer::hold(false);
+        shot
     }
 
     /// Converts viewport pixel (x, y) to the 0-1000 grid over the squared screenshot the model sees.
@@ -390,11 +406,11 @@ impl Web {
     /// Asks the vision model, looking at the pointer position in a fresh screenshot, whether the aim is on the
     /// right spot. Returns a message for the model to look again when it clearly is not.
     async fn aim_check(&mut self, gate: &Gate, action: &str, position: &str, px: (f64, f64)) -> Option<String> {
-        if !gate.vision_on() || !self.show_cursor {
+        if !gate.vision_on() || !pointer::enabled() {
             return None;
         }
-        // Let the in-page pointer's CSS transition and the target highlight settle before the screenshot.
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        // Let the pointer's glide and the target highlight settle before the screenshot.
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let frame = self.frame_with_pointer().await.ok()?;
         let pos = match self.grid_of(px.0, px.1).await {
             Some((gx, gy)) => format!("grid x={gx:.0}, y={gy:.0} on the screenshot ({position})"),
@@ -473,7 +489,12 @@ impl Web {
     /// window geometry the page reports. The browser chrome above/around the viewport is estimated from the
     /// outer/inner size difference, so this is accurate to a few pixels — plenty for drawing a circle or arrow
     /// around a control, and never used for clicking.
-    async fn viewport_origin(&self) -> Result<(f64, f64, f64), String> {
+    async fn viewport_origin(&mut self) -> Result<(f64, f64, f64), String> {
+        if let Some((origin, at)) = self.origin
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return Ok(origin);
+        }
         let v = self
             .eval("JSON.stringify([window.screenX, window.screenY, window.outerWidth, window.outerHeight, window.innerWidth, window.innerHeight, window.devicePixelRatio])")
             .await?;
@@ -484,18 +505,20 @@ impl Web {
         }
         let side = ((n[2] - n[4]) / 2.0).max(0.0);
         let top = (n[3] - n[5] - side).max(0.0);
-        Ok(((n[0] + side) * n[6], (n[1] + top) * n[6], n[6]))
+        let origin = ((n[0] + side) * n[6], (n[1] + top) * n[6], n[6]);
+        self.origin = Some((origin, Instant::now()));
+        Ok(origin)
     }
 
     /// Screen rectangle (left, top, width, height) of an element ref, for annotations.
-    pub async fn screen_rect_of_ref(&self, r: usize) -> Result<(i32, i32, i32, i32), String> {
+    pub async fn screen_rect_of_ref(&mut self, r: usize) -> Result<(i32, i32, i32, i32), String> {
         let b = self.rect(r).await?;
         let (ox, oy, dpr) = self.viewport_origin().await?;
         Ok(((ox + b.x * dpr).round() as i32, (oy + b.y * dpr).round() as i32, (b.w * dpr).round() as i32, (b.h * dpr).round() as i32))
     }
 
     /// Screen point for a 0-1000 grid point on the latest page screenshot, for annotations.
-    pub async fn screen_point_of_grid(&self, x: f64, y: f64) -> Result<(i32, i32), String> {
+    pub async fn screen_point_of_grid(&mut self, x: f64, y: f64) -> Result<(i32, i32), String> {
         let (vx, vy) = self.grid_point(x, y).await?;
         let (ox, oy, dpr) = self.viewport_origin().await?;
         Ok(((ox + vx * dpr).round() as i32, (oy + vy * dpr).round() as i32))
@@ -526,27 +549,32 @@ impl Web {
         r
     }
 
-    /// Glides to (x, y). The first move starts a little up and to the left, like a hand coming in.
+    /// Glides to (x, y) along a curved path. The first move starts a little up and to the left, like a hand
+    /// coming in. The one desktop pointer glides over Chrome in step (screen coords via the viewport origin;
+    /// a few pixels of estimate never affect the CDP click itself). Step pacing follows the speed preset and
+    /// stays at or under the old straight-line timing at Balanced/Fast.
     async fn move_to(&mut self, x: f64, y: f64, buttons: u8) -> Result<(), String> {
         if buttons == 0 && self.pos == Some((x, y)) {
+            pointer::wake();
             return Ok(());
         }
         let from = self.pos.unwrap_or(((x - 120.0).max(0.0), (y - 80.0).max(0.0)));
         self.overlay("busy()").await;
-        if buttons == 0 {
-            // The in-page cursor animates with a CSS transition, so one update is enough.
-            self.overlay(&format!("move({x}, {y})")).await;
+        if let Ok((ox, oy, dpr)) = self.viewport_origin().await {
+            pointer::glide_gentle((ox + x * dpr).round() as i32, (oy + y * dpr).round() as i32, buttons != 0);
         }
-        for (px, py) in eased_path(from, (x, y)) {
+        let step_sleep = match pointer::speed() {
+            Speed::Deliberate => Duration::from_millis(12),
+            Speed::Balanced => Duration::from_millis(8),
+            Speed::Fast => Duration::from_millis(3),
+        };
+        for (px, py) in eased_path(from, (x, y), buttons != 0) {
             let mut ev = json!({ "type": "mouseMoved", "x": px, "y": py, "buttons": buttons });
             if buttons != 0 {
                 ev["button"] = json!("left");
             }
             self.b.send("Input.dispatchMouseEvent", ev).await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if buttons != 0 {
-            self.overlay(&format!("move({x}, {y})")).await;
+            tokio::time::sleep(step_sleep).await;
         }
         self.pos = Some((x, y));
         Ok(())
@@ -558,7 +586,8 @@ impl Web {
             self.overlay(&format!("highlight({{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}})", b.x, b.y, b.w, b.h)).await;
         }
         self.move_to(x, y, 0).await?;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // A beat on the target before pressing, like a hand settling (menus/tooltips get their hover).
+        tokio::time::sleep(pointer::speed().hover_dwell()).await;
         let button = if right { "right" } else { "left" };
         let mut dialog = None;
         // A real double-click is two press/release pairs with clickCount 1 then 2.
@@ -573,7 +602,7 @@ impl Web {
             }
         }
         if dialog.is_none() {
-            self.overlay(&format!("ripple({x}, {y})")).await;
+            pointer::tap();
             self.overlay("highlight(null)").await;
         }
         Ok(dialog)
@@ -759,6 +788,7 @@ impl Web {
             "Clicked"
         };
         let mut out = self.after(format!("{kind} \"{label}\"{via}."), before_sig).await?;
+        self.note_result(x, y).await;
         if let Some(before) = before_frame
             && let Ok(after) = self.frame_with_pointer().await
             && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
@@ -806,9 +836,18 @@ impl Web {
         };
         let (ask, moved) = tokio::join!(check, glide);
         moved?;
-        if ask && let Some(declined) = gate.gate(action, &scope, &place).await {
-            self.overlay("highlight(null)").await;
-            return Ok(Some(declined));
+        if ask {
+            // Anchor the review card at the real target (screen coords; estimate is fine for presentation).
+            if let Ok((ox, oy, dpr)) = self.viewport_origin().await {
+                gate.set_anchor(Some(((ox + x * dpr).round() as i32, (oy + y * dpr).round() as i32)));
+            }
+            if let Some(declined) = gate.gate(action, &scope, &place).await {
+                self.overlay("highlight(null)").await;
+                return Ok(Some(declined));
+            }
+            // Approved consequential/irreversible action: a brief result note lands at the target after it
+            // runs (see click), so the user sees what changed without another interruption.
+            self.result_note = Some(action.to_string());
         }
         Ok(None)
     }
@@ -830,6 +869,7 @@ impl Web {
         let aim_note = self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (cx, cy)).await;
         self.mouse_click(cx, cy, right, if double { 2 } else { 1 }, None).await?;
         let mut out = self.after(format!("Clicked at {},{}.", cx.round(), cy.round()), before).await?;
+        self.note_result(cx, cy).await;
         if let Some(before) = before_frame
             && let Ok(after) = self.frame_with_pointer().await
             && !gate.change_ok(&format!("Click \"{label}\""), &before, &after).await
@@ -843,6 +883,16 @@ impl Web {
         Ok(out)
     }
 
+    /// Tiered-trust result note: after an approved consequential action lands, a short label at the target
+    /// says what changed. Capture-excluded overlay, expires on its own, never blocks input.
+    async fn note_result(&mut self, x: f64, y: f64) {
+        let Some(action) = self.result_note.take() else { return };
+        if let Ok((ox, oy, dpr)) = self.viewport_origin().await {
+            let at = ((ox + x * dpr) as f32, (oy + y * dpr) as f32);
+            crate::overlay::annotate(crate::overlay::Shape::Label { at, text: format!("Done: {action}") }, crate::overlay::Color::Teal, 3.5);
+        }
+    }
+
     pub async fn hover(&mut self, r: Option<usize>, point: Option<(f64, f64)>) -> Result<String, String> {
         let (x, y) = match (r, point) {
             (Some(r), _) => {
@@ -853,7 +903,7 @@ impl Web {
             _ => return Err("hover needs a ref or a point.".into()),
         };
         self.move_to(x, y, 0).await?;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(pointer::speed().hover_dwell() + Duration::from_millis(260)).await;
         self.after("Hovering.".into(), None).await
     }
 
@@ -885,9 +935,9 @@ impl Web {
                 json!({ "type": "mousePressed", "x": from_pt.0, "y": from_pt.1, "button": "left", "buttons": 1, "clickCount": 1 }),
             )
             .await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(pointer::speed().pacing()).await;
         self.move_to(to_pt.0, to_pt.1, 1).await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(pointer::speed().pacing()).await;
         self.b
             .send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": to_pt.0, "y": to_pt.1, "button": "left", "buttons": 0, "clickCount": 1 }))
             .await?;
@@ -910,7 +960,26 @@ impl Web {
         }
         if mode != "set" {
             if !text.is_empty() {
-                self.b.send("Input.insertText", json!({ "text": text })).await?;
+                // Typed in small chunks with a human cadence (variable gaps, faster for long text, preset-paced).
+                // insertText keeps Unicode/IME/contenteditable behaviour; passwords never reach here (blocked
+                // above), and "set" fields (date/colour/range) stay instant.
+                let chars: Vec<char> = text.chars().collect();
+                let delays = motion::typing_delays(chars.len(), pointer::speed(), chars.len() as u64);
+                let chunk = match pointer::speed() {
+                    Speed::Deliberate => 2,
+                    Speed::Balanced => 4,
+                    Speed::Fast => 16,
+                };
+                let mut at = 0;
+                while at < chars.len() {
+                    let end = (at + chunk).min(chars.len());
+                    if at > 0 {
+                        tokio::time::sleep(delays[at..end].iter().sum()).await;
+                    }
+                    let piece: String = chars[at..end].iter().collect();
+                    self.b.send("Input.insertText", json!({ "text": piece })).await?;
+                    at = end;
+                }
             } else if clear {
                 self.press_key("Backspace").await?;
             }
@@ -986,7 +1055,7 @@ impl Web {
                 self.wheel(x, y, sign * 0.8 * h).await?;
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await; // infinite-scroll pages start loading more after a scroll
+        tokio::time::sleep(pointer::speed().pacing() + Duration::from_millis(160)).await; // infinite-scroll pages start loading more after a scroll
         self.after("Scrolled.".into(), None).await
     }
 
@@ -1224,11 +1293,10 @@ mod tests {
 
     #[test]
     fn eased_path_ends_on_target() {
-        let p = eased_path((0.0, 0.0), (400.0, 0.0));
-        assert_eq!(p.len(), 10);
+        let p = eased_path((0.0, 0.0), (400.0, 0.0), false);
         assert_eq!(*p.last().unwrap(), (400.0, 0.0));
-        assert!(p.windows(2).all(|w| w[1].0 >= w[0].0));
-        assert_eq!(eased_path((0.0, 0.0), (1.0, 0.0)).len(), 8);
+        assert!(p.iter().any(|q| q.1.abs() > 2.0), "curved, not straight: {p:?}");
+        assert!(eased_path((0.0, 0.0), (1.0, 0.0), false).len() >= 4);
     }
 
     #[tokio::test]

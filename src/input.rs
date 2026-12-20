@@ -8,7 +8,7 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{GetCursorPos, SetCursorPos},
 };
 
-use crate::{pointer, safety::Takeover};
+use crate::{motion, pointer, safety::Takeover};
 
 fn send(inputs: &[INPUT]) {
     // SAFETY: inputs is a valid slice of INPUT structs.
@@ -106,10 +106,17 @@ pub fn press(t: &Takeover, keys: &[u16]) -> Result<(), String> {
     Ok(())
 }
 
-/// Types one character per input event with a short pause. Sent as one burst, Windows 11 Notepad mangled the text
-/// ("Hello smoke" became "Hello eeeee").
+/// Types one character per input event with a human cadence: variable gaps from the speed preset, faster for
+/// long text. Sent as one burst, Windows 11 Notepad mangled the text ("Hello smoke" became "Hello eeeee"), so
+/// gaps keep a floor even at Fast. Passwords never reach here (hard-blocked before typing).
 pub fn type_text(t: &Takeover, text: &str) -> Result<(), String> {
-    for c in text.replace("\r\n", "\n").chars() {
+    let text = text.replace("\r\n", "\n");
+    let delays = motion::typing_delays(text.chars().count(), pointer::speed(), text.len() as u64);
+    let floor = match pointer::speed() {
+        pointer::Speed::Fast => Duration::from_millis(8),
+        _ => Duration::from_millis(12),
+    };
+    for (i, c) in text.chars().enumerate() {
         hands_off(t)?;
         let mut inputs = Vec::new();
         match c {
@@ -123,7 +130,7 @@ pub fn type_text(t: &Takeover, text: &str) -> Result<(), String> {
             }
         }
         send(&inputs);
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(delays.get(i + 1).copied().unwrap_or(Duration::ZERO).max(floor));
     }
     Ok(())
 }
@@ -139,6 +146,7 @@ fn restore_cursor(saved: (i32, i32), at: (i32, i32)) {
 pub fn click(t: &Takeover, x: i32, y: i32, right: bool, double: bool) -> Result<(), String> {
     pointer::glide_wait(x, y);
     hands_off(t)?;
+    thread::sleep(pointer::speed().hover_dwell() / 2); // settle on the target before pressing
     pointer::tap();
     let saved = cursor();
     // SAFETY: cursor move.
@@ -159,7 +167,7 @@ pub fn hover(t: &Takeover, x: i32, y: i32) -> Result<(), String> {
     let saved = cursor();
     // SAFETY: cursor move.
     unsafe { SetCursorPos(x, y) }.map_err(|e| e.message())?;
-    thread::sleep(Duration::from_millis(400));
+    thread::sleep(pointer::speed().hover_dwell() + Duration::from_millis(260));
     restore_cursor(saved, (x, y));
     Ok(())
 }
@@ -167,19 +175,20 @@ pub fn hover(t: &Takeover, x: i32, y: i32) -> Result<(), String> {
 pub fn drag(t: &Takeover, from: (i32, i32), to: (i32, i32)) -> Result<(), String> {
     pointer::glide_wait(from.0, from.1);
     hands_off(t)?;
-    pointer::glide(to.0, to.1);
+    pointer::glide_gentle(to.0, to.1, true);
     let saved = cursor();
     // SAFETY: cursor moves and SendInput.
     unsafe {
         SetCursorPos(from.0, from.1).map_err(|e| e.message())?;
         // Let the app see the pointer over the start point and register the press before moving, as a hand would.
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(pointer::speed().pacing());
         send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
-        thread::sleep(Duration::from_millis(40));
-        for i in 1..=12 {
-            let f = i as f64 / 12.0;
-            let _ = SetCursorPos(from.0 + ((to.0 - from.0) as f64 * f) as i32, from.1 + ((to.1 - from.1) as f64 * f) as i32);
-            thread::sleep(Duration::from_millis(15));
+        thread::sleep(pointer::speed().pacing());
+        // Curved like a hand, but gentle: no overshoot while holding something.
+        let path = motion::path((from.0 as f32, from.1 as f32), (to.0 as f32, to.1 as f32), 3, true);
+        for (x, y) in path.samples(pointer::speed()) {
+            let _ = SetCursorPos(x.round() as i32, y.round() as i32);
+            thread::sleep(Duration::from_millis(14));
         }
         send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     }

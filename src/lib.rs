@@ -26,8 +26,10 @@ pub mod input;
 pub mod instant;
 pub mod memory;
 pub mod metrics;
+pub mod motion;
 pub mod orb;
 pub mod overlay;
+pub mod panel;
 pub mod perception;
 pub mod pipeline;
 pub mod pointer;
@@ -50,13 +52,17 @@ pub enum UiEvent {
     /// A toast notification (errors, finished tasks).
     Toast(String),
     /// Approval prompt shown (Some) or cleared (None).
-    Approval(Option<String>),
+    Approval(Option<safety::ApprovalPrompt>),
     /// Mic on or off.
     Mic(bool),
     /// A task is running on the computer (or ended).
     Working(bool),
     /// One line for the orb's caption: Ottoman's spoken words or the step it just did.
     Caption(String),
+    /// Richer orb state, driven by real session/tool state.
+    State(orb::OrbState),
+    /// Task progress for the orb panel: recent finished steps plus the current one (no fake percentages).
+    Progress { done: Vec<String>, current: Option<String> },
 }
 
 /// Sends UI events to the main (tray) thread. Cheap to clone; never blocks.
