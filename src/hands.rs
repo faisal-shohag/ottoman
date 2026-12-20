@@ -62,6 +62,15 @@ pub struct Hands {
     /// Actions that already failed or changed nothing, until something works. Stops the model from clicking the
     /// same dead button over and over.
     fruitless: HashMap<String, u8>,
+    /// Last observed view text and focus, for the bounded "what changed" diff in the next view.
+    last_view: Option<(Focus, String)>,
+    /// Full text of the most recent view, for inspect/search tools.
+    last_view_text: String,
+    /// Task id this Hands focus was begun for (structured tools call `ensure_task` per task).
+    tool_task_id: Option<u64>,
+    /// Workspace picture (app, page, editor kind, selection, recent actions) used for context-aware policy
+    /// and reference hints. Shared with the voice session so both see the same active workspace.
+    pub workspace: Arc<Mutex<crate::workspace::WorkspaceContext>>,
 }
 
 fn failed(text: &str) -> bool {
@@ -87,6 +96,10 @@ impl Hands {
             last_frame: None,
             cdp_url: std::env::var("OTTOMAN_CDP_URL").ok().filter(|s| !s.is_empty()),
             fruitless: HashMap::new(),
+            last_view: None,
+            last_view_text: String::new(),
+            tool_task_id: None,
+            workspace: Arc::new(Mutex::new(crate::workspace::WorkspaceContext::new())),
         }
     }
 
@@ -96,9 +109,16 @@ impl Hands {
         self
     }
 
+    /// Shares a workspace context with the voice session so both see the same active app/page/selection.
+    pub fn with_workspace(mut self, workspace: Arc<Mutex<crate::workspace::WorkspaceContext>>) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
     /// A new user request: clean slate for the "failed twice" memory, and start from what is in front.
     pub fn begin(&mut self) {
         self.fruitless.clear();
+        self.last_view = None;
         {
             let c = self.cfg.lock().unwrap();
             desktop::set_background(c.background_input);
@@ -111,6 +131,14 @@ impl Hands {
         let fg = desktop::foreground();
         let (exe, _, _) = desktop::exe_and_elevation(fg);
         self.focus = if exe.eq_ignore_ascii_case("chrome.exe") { Focus::Web } else { Focus::App(fg) };
+    }
+
+    /// Begins the view for a new runtime task (keeps focus in step with the user's foreground app).
+    pub fn ensure_task(&mut self, task_id: u64) {
+        if self.tool_task_id != Some(task_id) {
+            self.tool_task_id = Some(task_id);
+            self.begin();
+        }
     }
 
     pub fn focus(&self) -> Focus {
@@ -183,9 +211,88 @@ impl Hands {
             Focus::App(h) => self.observe_app(h).await,
             Focus::Screen => self.observe_screen(),
         };
+        // Keep the workspace picture in step with what was just observed.
+        let app_focused = match self.focus {
+            Focus::App(_) => self.desktop.focused().await.ok().map(|f| crate::workspace::ElementInfo {
+                label: if f.name.is_empty() { "text box".into() } else { f.name.clone() },
+                kind: if f.password {
+                    "password".into()
+                } else if f.text_entry {
+                    "textbox".into()
+                } else {
+                    "control".into()
+                },
+            }),
+            _ => None,
+        };
+        {
+            let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+            match self.focus {
+                Focus::Web => {
+                    if let Some(w) = &self.web {
+                        let (title, url, editor, sensitive) = w.page_info();
+                        let (focused, selected) = w.page_context();
+                        ws.observe_web(&title, &url, editor, sensitive, focused, selected);
+                    }
+                }
+                Focus::App(h) => {
+                    if let Some(a) = &self.app {
+                        let editor = crate::workspace::known_desktop_editor(&a.exe, &a.window);
+                        let app = crate::workspace::AppInfo { name: a.window.clone(), exe: a.exe.clone(), hwnd: h };
+                        let focused = app_focused.clone();
+                        ws.observe_app(&app, &a.window, editor, focused);
+                    }
+                }
+                Focus::Screen => ws.observe_screen(),
+            }
+        }
+        let diff = match &self.last_view {
+            Some((f, prev)) if *f == self.focus => crate::snapshot::changed(prev, &view, 12),
+            _ => None,
+        };
+        let change_for_ws = diff.clone();
+        self.last_view = Some((self.focus, view.clone()));
+        if let Some(d) = diff {
+            text += &format!("\n{d}\n");
+        }
         text += &format!("\nCurrent view:\n{view}");
+        self.last_view_text = text.clone();
+        self.workspace.lock().unwrap_or_else(|e| e.into_inner()).record_view(&text, change_for_ws);
         self.last_frame = frame.clone();
         View { text, frame }
+    }
+
+    /// The `[ref]` line from the latest view, if it still exists in the current observation.
+    pub fn inspect_ref(&self, r: usize) -> Option<String> {
+        let prefix = format!("[{r}] ");
+        self.last_view_text.lines().find(|l| l.trim_start().starts_with(&prefix)).map(|l| l.trim().to_string())
+    }
+
+    /// Visible view lines matching `query`, bounded.
+    pub fn search_view(&self, query: &str, limit: usize) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return vec![];
+        }
+        self.last_view_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.to_lowercase().contains(&q))
+            .take(limit.max(1))
+            .map(|l| crate::memory::clip_chars(l, 200))
+            .collect()
+    }
+
+    pub fn workspace_json(&self) -> serde_json::Value {
+        self.workspace.lock().unwrap_or_else(|e| e.into_inner()).snapshot_json()
+    }
+
+    pub fn observation_id(&self) -> u64 {
+        self.workspace.lock().unwrap_or_else(|e| e.into_inner()).observation_id
+    }
+
+    pub fn has_view(&self) -> bool {
+        !self.last_view_text.is_empty()
     }
 
     async fn observe_web(&mut self) -> (String, Option<Vec<u8>>) {
@@ -242,6 +349,33 @@ impl Hands {
         ("The whole screen (no window chosen; focus a window to read its controls). Use X Y points on the screenshot.".into(), frame)
     }
 
+    /// A fresh screenshot of the current focus (page viewport, app window, or whole screen), for verifying
+    /// outcomes. None when a password field is focused or a dialog is open (never capture those).
+    pub async fn capture_frame(&mut self) -> Option<Vec<u8>> {
+        match self.focus {
+            Focus::Web => {
+                let w = self.web(None).await.ok()?;
+                if w.b.dialog().is_some() || password_focused(w).await {
+                    return None;
+                }
+                w.frame().await.ok()
+            }
+            Focus::App(h) => {
+                if self.desktop.focused().await.map(|f| f.password).unwrap_or(false) {
+                    return None;
+                }
+                // Whole-screen capture so Ottoman's desktop pointer overlay is visible in the aim/result screenshot.
+                let _ = h;
+                let img = desktop::capture_screen().ok()?;
+                files::squared_jpeg(&image::DynamicImage::ImageRgba8(img)).ok()
+            }
+            Focus::Screen => {
+                let img = desktop::capture_screen().ok()?;
+                files::squared_jpeg(&image::DynamicImage::ImageRgba8(img)).ok()
+            }
+        }
+    }
+
     /// Runs one command line, refusing repeats of ones that already failed twice.
     pub async fn run(&mut self, line: &str, cmd: Cmd) -> Step {
         if self.abort.stopped() {
@@ -256,7 +390,16 @@ impl Hands {
         }
         let look = cmd.is_look();
         let abort = self.abort.clone();
+        let label = line.trim().to_string();
         let r = abort.guard(self.exec(cmd)).await;
+        if let Ok(Step::Did { ok, text }) = &r {
+            let summary = format!("{label} -> {}", text.lines().next().unwrap_or(""));
+            let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+            ws.action(&summary, *ok && !failed(text));
+            if !look {
+                ws.invalidate_observation();
+            }
+        }
         match r {
             Ok(step @ (Step::Say(_) | Step::Ask(_) | Step::Done(_))) => step,
             Ok(Step::Did { text, .. }) | Err(text) if text == safety::STOPPED => Step::Did { ok: false, text },
@@ -296,7 +439,12 @@ impl Hands {
     async fn app_gate(&self, action: &str, regex_hit: bool) -> Option<String> {
         let scope = self.scope();
         let place = format!("in {}", self.window_name());
-        self.gate.check(action, &scope, &place, regex_hit, self.last_frame.as_deref()).await
+        let ctx = {
+            let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+            let editor = ws.editable();
+            safety::ActionContext { action: action.to_string(), editor, sensitive: false, permanent: false, external: false, target_clear: editor }
+        };
+        self.gate.check_context(&ctx, &scope, &place, regex_hit, self.last_frame.as_deref()).await
     }
 
     /// Runs a desktop action that may need real input: asks for Drive consent once and retries.
@@ -425,7 +573,7 @@ impl Hands {
                 if url {
                     self.focus = Focus::Web;
                     let w = self.web(None).await?;
-                    return ok(w.navigate(&what).await?);
+                    return ok(w.open_url(&what).await?);
                 }
                 let before: Vec<isize> = desktop::windows().unwrap_or_default().iter().map(|w| w.hwnd).collect();
                 let name = tokio::task::spawn_blocking({
@@ -551,7 +699,10 @@ impl Hands {
                     Cmd::CloseTab(i) => w.close_tab(&gate, i).await?,
                     Cmd::Dialog { accept, text } => w.dialog(&gate, accept, text.as_deref()).await?,
                     Cmd::Upload { r, file } => w.upload(r, &file).await?,
-                    Cmd::Paste { r, file } => w.paste_image(r, file.as_deref()).await?,
+                    Cmd::Paste { r, file } => match file {
+                        Some(f) => w.paste_image(r, &f).await?,
+                        None => w.paste_text(r).await?,
+                    },
                     Cmd::Select { r, values } => w.select(r, &values).await?,
                     _ => unreachable!(),
                 };
@@ -596,13 +747,43 @@ impl Hands {
         match cmd {
             Cmd::Click { target: Target::Ref(r), right, double } => {
                 // The pointer flies to the control while the risk check runs.
-                if let Ok(p) = d.point(r).await {
-                    pointer::glide(p.0, p.1);
+                let pt = d.point(r).await.ok();
+                if let Some((px, py)) = pt {
+                    pointer::glide(px, py);
                 }
                 let label = self.app.as_ref().and_then(|a| a.labels.get(&r).cloned()).unwrap_or_default();
                 let window_text = self.app.as_ref().map(|a| a.text.clone()).unwrap_or_default();
                 if let Some(declined) = self.app_gate(&format!("Click \"{label}\""), safety::app_risky(&label, &window_text)).await {
                     return Ok(Step::Did { ok: true, text: declined });
+                }
+                // Verify the pointer is on the right control before clicking, then check the screen visibly changed.
+                // Aim notes are advisory: the click always runs, so a doubtful vision answer never blocks work.
+                if self.gate.vision_on()
+                    && let Some(p) = pt
+                {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let before = self.capture_frame().await;
+                    let aim_note = match &before {
+                        Some(b)
+                            if !self.gate.aim_ok(&format!("Click \"{label}\""), &format!("screen x={}, y={} (label \"{label}\")", p.0, p.1), Some(b)).await =>
+                        {
+                            Some(format!("Aim check: pointer at {},{} may not be over \"{label}\"; check the fresh view.", p.0, p.1))
+                        }
+                        _ => None,
+                    };
+                    let s = self.drive(|drive| d.click(r, right, double, drive)).await?;
+                    let mut out = format!("Clicked \"{label}\".");
+                    if let Some(b) = &before
+                        && let Some(after) = self.capture_frame().await
+                        && !self.gate.change_ok(&format!("Click \"{label}\""), b, &after).await
+                    {
+                        out += " Screen check: the screen does not visibly look as intended after this action; look again.";
+                    }
+                    if let Some(n) = aim_note {
+                        out += " ";
+                        out += &n;
+                    }
+                    return Ok(self.app_done(&out, s));
                 }
                 let s = self.drive(|drive| d.click(r, right, double, drive)).await?;
                 Ok(self.app_done(&format!("Clicked \"{label}\"."), s))
@@ -645,6 +826,29 @@ impl Hands {
                 pointer::glide(p.0, p.1);
                 if let Some(declined) = self.app_gate(&format!("Click at {x},{y}"), false).await {
                     return Ok(Step::Did { ok: true, text: declined });
+                }
+                if self.gate.vision_on() {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let before = self.capture_frame().await;
+                    let aim_note = match &before {
+                        Some(b) if !self.gate.aim_ok(&format!("Click at grid {x},{y}"), &format!("screen x={}, y={}", p.0, p.1), Some(b)).await => {
+                            Some(format!("Aim check: pointer at {},{} may not be the intended spot; check the fresh view.", p.0, p.1))
+                        }
+                        _ => None,
+                    };
+                    let s = self.drive(|drive| d.click_at(p.0, p.1, right, double, drive)).await?;
+                    let mut out = format!("Clicked at {},{}.", p.0, p.1);
+                    if let Some(b) = &before
+                        && let Some(after) = self.capture_frame().await
+                        && !self.gate.change_ok(&format!("Click at grid {x},{y}"), b, &after).await
+                    {
+                        out += " Screen check: the screen does not visibly look as intended after this action; look again.";
+                    }
+                    if let Some(n) = aim_note {
+                        out += " ";
+                        out += &n;
+                    }
+                    return Ok(self.app_done(&out, s));
                 }
                 let s = self.drive(|drive| d.click_at(p.0, p.1, right, double, drive)).await?;
                 Ok(self.app_done(&format!("Clicked at {},{}.", p.0, p.1), s))

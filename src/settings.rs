@@ -229,6 +229,8 @@ enum Key {
     Risk,
     Approval,
     Check,
+    Remember,
+    Ambient,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -262,6 +264,20 @@ const ROWS: &[Row] = &[
         kind: Kind::Switch,
         title: "Floating orb",
         desc: "The bubble that shows what Ottoman is doing. Takes effect after a restart.",
+    },
+    Row {
+        page: 0,
+        key: Key::Remember,
+        kind: Kind::Switch,
+        title: "Remember and learn",
+        desc: "Save facts you ask Ottoman to remember and learn from past tasks. Off saves nothing new.",
+    },
+    Row {
+        page: 0,
+        key: Key::Ambient,
+        kind: Kind::Switch,
+        title: "Remember what I'm working on",
+        desc: "Tracks the front app and window title (no screenshots, no audio) so Ottoman can pick up where you left off.",
     },
     Row {
         page: 1,
@@ -379,6 +395,8 @@ fn switch_get(c: &Config, k: Key) -> bool {
         Key::Risk => c.decider.risk,
         Key::Approval => c.decider.approval,
         Key::Check => c.decider.check,
+        Key::Remember => c.remember,
+        Key::Ambient => c.ambient,
         _ => false,
     }
 }
@@ -394,6 +412,8 @@ fn switch_set(c: &mut Config, k: Key, v: bool) {
         Key::Risk => c.decider.risk = v,
         Key::Approval => c.decider.approval = v,
         Key::Check => c.decider.check = v,
+        Key::Remember => c.remember = v,
+        Key::Ambient => c.ambient = v,
         _ => {}
     }
 }

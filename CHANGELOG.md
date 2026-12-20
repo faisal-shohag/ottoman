@@ -6,6 +6,15 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 ## Unreleased
 
 ### Added
+- Pointer aim and visible-change checks (when "Check each step worked" is on): before clicks, Ottoman screenshots the screen with its pointer on the target and asks the vision model whether the aim is on the right control/object; after clicks, it screenshots again and compares before/after to catch wrong-target or no-op actions. Results go back to the planner as Aim check / Screen check notes.
+- Workspace awareness and context-aware autonomy: Ottoman tracks the active app, page/tab, whether it is an editable canvas/document (structural DOM probe or known desktop editor), focus and recent actions, and includes a compact workspace block plus "it/that/previous" reference hints for the voice model and planner. Ordinary single-object edits in a detected editor (create/move/resize/recolor/delete one canvas object) run without approval, while sends, payments, posts, uploads, permanent/file deletions, sensitive checkout/login pages and unclear targets still require explicit approval or clarification.
+- Optional "Remember what I'm working on" setting (off by default): tracks only the foreground app and window title (no screenshots, no audio, no keystrokes), blocked apps excluded, bounded to the last 8 changes, and offers it to a fresh voice session so Ottoman can pick up where you left off.
+- Redirected tasks keep context: when a new request replaces a running task, the planner is told what earlier task was interrupted so work that still fits is not redone; the live model is guided to acknowledge corrections, keep latest intent, and match reply length to the request.
+- View diffs: after an action changes the screen, the planner sees a bounded "what changed since the last view" list (added and removed elements, ignoring renumbered refs) alongside the fresh view.
+- Memory is stored in a local SQLite database (`%APPDATA%\Ottoman\memory.db`, versioned schema); the old `memory.json` facts import once automatically. Alongside saved facts, Ottoman tracks task sessions (working memory) and offers recent unfinished tasks to the planner when the user asks to continue earlier work.
+- Task lifecycle and compact context: the planner tracks a task session (understanding, planning, executing, waiting, verifying, done/failed/cancelled) with a 10-minute task timeout, and builds a bounded `TaskContext` from the handoff, extracted user constraints (e.g. "under $400", "do not ..."), recalled facts and similar past tasks.
+- Persistent memory and learned habits: ask Ottoman to remember a fact (`remember` / `forget_memory` voice tools) and it recalls relevant facts later. It also keeps a bounded local history of successful tasks, shows similar past step sequences to the planner, and offers time-of-week routine hints in a fresh voice session. Manage it with Settings → Remember and learn and tray → Forget what Ottoman remembers.
+- Chrome's "Allow remote debugging?" prompt is accepted automatically while Ottoman connects, so you no longer have to click Allow yourself.
 - Ottoman's own pointer: a teal rounded arrow that glides to whatever Ottoman clicks in desktop apps and ripples on each click. It stays on screen at rest while enabled. The in-page Chrome pointer has the same shape. Switch it off under Settings → Control.
 - Background input for desktop apps. Clicks, simple keys and scrolling are posted to the app's window, so your mouse and keyboard stay free. If the window does not change, Ottoman falls back to real input (with Drive consent).
 - Talk over Ottoman: Windows echo cancellation keeps the mic open while Ottoman speaks, so you can interrupt it. If echo cancellation cannot start, Ottoman falls back to muting the mic while it speaks.
@@ -15,6 +24,11 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Ottoman's text uses the Inter typeface, bundled in the exe (SIL Open Font License).
 
 ### Changed
+- Everyday, reversible actions no longer ask for approval: dismissing notifications, closing/minimizing windows or apps, opening/focusing, scrolling, selecting, navigation, typing/searching, safe keys, and media controls are automatic; destructive/external actions (discard unsaved work, delete account, cancel subscription, send/pay/post/upload) still require explicit approval.
+- Smarter voice-to-planner handoff: the voice model passes recent conversation context and optional concrete details (`act` context) to the planner, so references like "do what we discussed" work.
+- Smarter planning and recovery:
+  - Two-speed planning: the planner stays on the lowest thinking level for routine turns, and runs one slower checklist pass for complex tasks or after two stalled turns.
+  - When the same element or approach fails twice (including a failed "did it work" check), the planner is told to try a different route instead of repeating it. Declined approvals still stop alternate attempts.
 - `GEMINI_MODEL` only seeds the Live model on a fresh install; after that the model chosen in Settings is used.
 - The default planner model is now `gemini-3.8-flash`.
 - Faster steps:
@@ -25,6 +39,22 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 - Desktop apps report "the window looks the same" when an action changed nothing.
 
 ### Fixed
+- Approval requests no longer pop a Windows toast notification: they show on the floating orb and the tray Approve/Decline items, and are answered by voice, tray or Stop.
+- Windows toasts (including approval prompts) now appear as "Ottoman" instead of "Windows PowerShell": the process sets its explicit AppUserModelID at startup, not only the registry id.
+- Aim and screen checks are advisory again: a doubtful vision answer adds a note to the result instead of blocking the click, so Ottoman's own pointer guides the action. Ottoman's desktop pointer is no longer hidden from screen captures (so aim checks can see it), real desktop input restores the user's cursor after acting, and the in-page pointer is larger and the aim check gives page coordinates on the screenshot's grid.
+- Completion verification now always sends a fresh high-resolution screenshot of the screen (page, app window, or whole screen) to the safety model, and says so in its question, so canvas apps like Excalidraw can be verified instead of failing with "could not verify". Verification scores and screenshot presence are logged.
+- `paste #N` now pastes the copied text into the focused field; `paste #N "file"` still attaches a saved image. Before, `paste #N` silently attached the newest screenshot image, so copied text was never pasted.
+- `press Control+V` over Chrome now actually pastes clipboard text.
+- Opening a URL that is already loaded in one of Ottoman's tabs switches to that tab instead of opening a duplicate; the planner is told to use `navigate` in the current tab unless a new tab is needed.
+- The planner is told not to re-copy or re-navigate after the user approves a send.
+- The voice model can no longer cancel a running task by repeating or paraphrasing `act`, or by sending `act` again right after the user answers an approval prompt: only new user speech replaces the running task, and duplicate calls get a "still working" reply instead of restarting it.
+- Planning passes now back off after a rate limit (429) or repeated failures, while the fast planner loop keeps running without a checklist.
+- Declining an approval now stops that task at once and asks what to do instead, instead of trying again or asking for the same approval over and over.
+- `confirm_action` approvals cover only the exact action and details approved (same page or app, same action text): a changed recipient, amount, message text or target asks again instead of reusing the earlier yes. A decision-model error on an unflagged risky action now asks the user rather than letting it through, and unclear spoken replies ("maybe", "not sure", "yes, but wait") stay pending instead of approving or being treated as a new request.
+- Task completion is now verified instead of trusted: when the planner writes `done`, a fresh screen view is checked by the decision model against the user's request. An unsupported claim goes back to the planner to fix or verify; after repeated failures the task reports "could not verify" instead of claiming success.
+- A new request replaces the task still running, so an old task can no longer act or ask for approval behind the new one.
+- The planner no longer claims text was pasted or typed when it was not: `paste` only attaches saved images, and copying text is pasted by clicking the field and pressing Control+V.
+- The planner no longer repeats an approval for, or acts on, a different task mentioned in the conversation or reference notes.
 - The voice model composes short message drafts itself instead of asking the user to dictate them, calls `act` before saying it is working, and treats "okay" or "yes" as approval to continue rather than a new task.
 - Live tool declarations are marked non-blocking for background-thinking models.
 - The planner keeps working through a multi-step task (such as drawing a whole house in Paint) instead of ending after the first action and asking the user what is next. Spoken replies no longer end a finished task with "What's next?".

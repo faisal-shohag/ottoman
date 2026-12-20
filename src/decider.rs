@@ -16,10 +16,11 @@ pub struct Decider {
     url: String,
 }
 
-/// One input block: text, or a JPEG frame.
+/// One input block: text, or a JPEG frame (low-res for quick risk checks, high-res for verifying outcomes).
 pub enum Input<'a> {
     Text(&'a str),
     Jpeg(&'a [u8]),
+    JpegHigh(&'a [u8]),
 }
 
 impl Decider {
@@ -74,6 +75,61 @@ impl Decider {
         }
         self.yes(&input, "Did the step succeed and does the screen look as the step intended?").await
     }
+
+    /// Whether the fresh screen clearly proves the task's intended outcome (not merely that a command ran).
+    pub async fn verified(&self, task: &str, claim: &str, steps: &str, view: &str, frame: Option<&[u8]>) -> Result<f64, String> {
+        let text = format!(
+            "The user asked a computer agent to do this task:\n{}\n\nThe agent reported it finished:\n{}\n\nRecent actions and their tool results:\n{}\n\nFresh screen contents now:\n{}",
+            clip(task, 1200),
+            clip(claim, 1200),
+            clip(steps, 3000),
+            clip(view, 4000)
+        );
+        let mut input = vec![Input::Text(&text)];
+        if let Some(f) = frame {
+            input.push(Input::JpegHigh(f));
+        }
+        self.yes(
+            &input,
+            "Those screenshots are the freshest capture of the screen taken after the work; judge the outcome from them first and use the text only as extra detail (canvas apps such as Excalidraw do not expose drawn content in the text). Does the evidence clearly show that the user's requested task is fully complete and its intended result achieved? Answer yes only if the visible result proves it (for example a confirmation message, the sent/saved item, a removed item no longer visible, or the requested value set). For a deletion, if the screenshot shows the target is gone and the screen visibly changed, answer yes. Answer no if the screen merely shows a button was clicked or a form was filled, if the screen is unchanged and the task required a visible change, if any part of the task is missing, or if the agent's claim is not supported by the screen.",
+        )
+        .await
+    }
+
+    /// Checks that the pointer sits where the action needs to happen before it is performed. The screenshot is
+    /// taken after moving the pointer; `position` describes it (grid point or element label).
+    pub async fn aimed(&self, task: &str, action: &str, position: &str, frame: Option<&[u8]>) -> Result<f64, String> {
+        let text = format!(
+            "User's task: {}\n\nThe agent is about to do this action: {}\nPointer position: {}\n\nLook at the fresh screenshot taken now, with the pointer/aim position shown.",
+            clip(task, 800),
+            clip(action, 400),
+            clip(position, 200)
+        );
+        let mut input = vec![Input::Text(&text)];
+        if let Some(f) = frame {
+            input.push(Input::JpegHigh(f));
+        }
+        self.yes(
+            &input,
+            "The pointer is the teal arrow with a white outline drawn on the screenshot (its tip is where the action will land). Is the tip of that teal arrow over the right control, drawn object, text, or the intended point for this action and user task, rather than empty space, padding, the wrong control or a different object? For a click on a canvas to place text or draw, answer yes when the tip is on the canvas area where the task intends it, even over blank canvas. If the pointer is hard to see, judge by the highlighted box if one is shown. Answer yes only if the position clearly matches; otherwise no.",
+        )
+        .await
+    }
+
+    /// Compares before/after screenshots to check an action visibly did what the task intended.
+    pub async fn step_changed(&self, task: &str, action: &str, before: &[u8], after: &[u8]) -> Result<f64, String> {
+        let text = format!(
+            "User's task: {}\n\nThe agent did this action: {}\n\nTwo screenshots of the same window/page follow: first BEFORE the action, then AFTER it.",
+            clip(task, 800),
+            clip(action, 400)
+        );
+        let input = vec![Input::Text(&text), Input::JpegHigh(before), Input::JpegHigh(after)];
+        self.yes(
+            &input,
+            "Does the AFTER screenshot show that the action visibly changed the screen as the user's task intended (for example an object moved, resized, recolored, created, selected, deleted, or text appeared), compared with BEFORE? Answer yes when the intended change is visible; answer no if the screens look the same or the wrong thing changed.",
+        )
+        .await
+    }
 }
 
 fn clip(s: &str, n: usize) -> &str {
@@ -93,6 +149,12 @@ pub fn request(model: &str, input: &[Input<'_>], question: &str) -> Value {
                 "data": base64::engine::general_purpose::STANDARD.encode(b),
                 "mime_type": "image/jpeg",
                 "resolution": "low",
+            }),
+            Input::JpegHigh(b) => json!({
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(b),
+                "mime_type": "image/jpeg",
+                "resolution": "high",
             }),
         })
         .collect();
@@ -114,7 +176,11 @@ mod tests {
         assert_eq!(v["input"][0]["text"], "hi");
         assert_eq!(v["input"][1]["mime_type"], "image/jpeg");
         assert_eq!(v["input"][1]["data"], "/9g=");
+        assert_eq!(v["input"][1]["resolution"], "low");
         assert_eq!(v["questions"]["q"]["type"], "noul");
+        let h = request("gemini-decision-2", &[Input::JpegHigh(b"\xff\xd8"), Input::JpegHigh(b"\xff\xd8")], "Yes?");
+        assert_eq!(h["input"][0]["resolution"], "high");
+        assert_eq!(h["input"][1]["resolution"], "high");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! (`desktop`, UI Automation; `input` for real mouse and keys) executors, behind the safety gates (`safety`).
 
 pub mod aec;
+pub mod ambient;
 pub mod audio;
 pub mod browser;
 pub mod calc;
@@ -18,9 +19,11 @@ pub mod files;
 pub mod fonts;
 pub mod gemini;
 pub mod hands;
+pub mod history;
 pub mod hooks;
 pub mod input;
 pub mod instant;
+pub mod memory;
 pub mod orb;
 pub mod planner;
 pub mod pointer;
@@ -28,7 +31,10 @@ pub mod prompt;
 pub mod safety;
 pub mod settings;
 pub mod snapshot;
+pub mod task;
+pub mod tools;
 pub mod tray;
+pub mod workspace;
 
 use std::sync::mpsc;
 

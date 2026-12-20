@@ -468,6 +468,8 @@ mod tests {
         assert_eq!(p(r#"confirm_action "Pay $5""#), Cmd::Confirm("Pay $5".into()));
         assert_eq!(p("- `tabs`"), Cmd::Tabs);
         assert_eq!(p("dialog accept \"42\""), Cmd::Dialog { accept: true, text: Some("42".into()) });
+        assert_eq!(p("paste #5"), Cmd::Paste { r: 5, file: None });
+        assert_eq!(p(r#"paste #5 "shot.png""#), Cmd::Paste { r: 5, file: Some("shot.png".into()) });
     }
 
     #[test]

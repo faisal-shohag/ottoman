@@ -630,7 +630,7 @@ async fn e2e_gemini() {
 
     let planner = ottoman::planner::Gemini::new(key.clone(), cfg.planner_model.clone());
     let view = "Task: open the shop page\n\nSteps so far:\n(none yet)\n\nCurrent view:\nChrome tab:\nPage: \"Demo\" http://localhost:5555/\n[1] link \"Shop\"\n[2] link \"Cart (0)\"\n\nReply with commands only.";
-    let mut rx = planner.stream(ottoman::prompt::planner(""), view.into(), None);
+    let mut rx = planner.stream(ottoman::prompt::planner(""), view.into(), None, ottoman::planner::Effort::Fast);
     let mut reply = String::new();
     while let Some(c) = rx.recv().await {
         reply += &c.expect("planner reply");

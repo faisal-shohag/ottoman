@@ -175,6 +175,35 @@ pub fn format_tree(nodes: &[Value], refs: &mut Refs, max_lines: usize, passwords
     w.lines
 }
 
+/// What changed between two views of the same surface, for the planner: lines added and removed after ignoring
+/// renumbered `[ref]` prefixes and whitespace. None when nothing meaningful changed or either side is empty.
+/// Bounded to `max` lines per side. Reference data only; the current view is authoritative.
+pub fn changed(prev: &str, cur: &str, max: usize) -> Option<String> {
+    if max == 0 || prev.is_empty() || cur.is_empty() {
+        return None;
+    }
+    fn norm(line: &str) -> String {
+        let l = line.trim();
+        let l = if l.starts_with('[') && l.contains(']') { l.split_once(']').map(|(_, r)| r.trim()).unwrap_or(l) } else { l };
+        l.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let a: Vec<String> = prev.lines().map(norm).filter(|l| !l.is_empty()).collect();
+    let b: Vec<String> = cur.lines().map(norm).filter(|l| !l.is_empty()).collect();
+    let removed: Vec<&String> = a.iter().filter(|l| !b.contains(l)).take(max).collect();
+    let added: Vec<&String> = b.iter().filter(|l| !a.contains(l)).take(max).collect();
+    if removed.is_empty() && added.is_empty() {
+        return None;
+    }
+    let mut out = String::from("What changed since the last view (reference only; the current view below is authoritative):");
+    for l in removed {
+        out.push_str(&format!("\n- {l}"));
+    }
+    for l in added {
+        out.push_str(&format!("\n+ {l}"));
+    }
+    Some(out)
+}
+
 /// Backend node ids of password inputs in the main document, so the snapshot marks them blocked.
 async fn password_inputs(b: &Browser) -> HashSet<i64> {
     let mut out = HashSet::new();
@@ -333,5 +362,22 @@ mod tests {
     fn continues_numbering() {
         let mut refs = Refs::from([(1, 999)]);
         assert_eq!(format_tree(&[node("1", "link", "Home", json!({}))], &mut refs, 10, &HashSet::new()), vec!["[2] link \"Home\""]);
+    }
+
+    #[test]
+    fn diff_ignores_ref_numbers_and_reports_changes() {
+        let a = "[1] button \"Send\"\n[2] textbox \"Email\" value=\"a@b.co\"";
+        let b = "[7] button \"Send\"\n[8] textbox \"Email\" value=\"wrong@b.co\"\n[9] text \"Message sent\"";
+        let d = changed(a, b, 10).unwrap();
+        assert!(d.contains("- textbox \"Email\" value=\"a@b.co\""), "{d}");
+        assert!(d.contains("+ textbox \"Email\" value=\"wrong@b.co\""), "{d}");
+        assert!(d.contains("+ text \"Message sent\""), "{d}");
+        assert!(!d.contains("\"Send\""), "{d}");
+        assert!(changed(a, a, 10).is_none());
+        assert!(changed(a, "", 10).is_none());
+        assert!(changed("", a, 10).is_none());
+        let many: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        assert!(changed("", &many, 5).is_none());
+        assert_eq!(changed("line 0", &many, 3).unwrap().lines().count(), 4);
     }
 }

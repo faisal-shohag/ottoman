@@ -1,9 +1,16 @@
-//! Gemini Live session over a raw WebSocket: mic audio in, speech out, transcripts, and the voice model's tools
-//! (`act` hands a task to the planner). Session rules carried over from the old live.ts: resumption handles,
-//! "already connected" retries, at most three failures in a row, goAway reconnects, tool-call cancellation, a
-//! generation counter so a replaced session's events are ignored, and `muted` after Stop.
+//! Gemini Live session over a raw WebSocket: mic audio in, speech out, transcripts, and the primary brain's tools.
+//! Session rules carried over from the old live.ts: resumption handles, "already connected" retries, at most three
+//! failures in a row, goAway reconnects, tool-call cancellation, a generation counter so a replaced session's events
+//! are ignored, and `muted` after Stop. Structured tools run through a serial queue; `act` is a temporary legacy fallback.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -16,11 +23,93 @@ use crate::{
     audio::{self, Audio},
     calc,
     hands::Hands,
-    planner::Planner,
+    history::History,
+    memory::{self, Memory},
+    planner::{Handoff, Planner},
     safety::{Abort, Approvals, Gate},
 };
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const TRANSCRIPT_TURNS: usize = 12;
+const TRANSCRIPT_CHARS: usize = 2000;
+const NOTES_CHARS: usize = 800;
+
+/// Notes handed to the planner when the user redirects a running task: keeps the earlier request visible so work
+/// already done that still fits the new instruction is not repeated. Bounded.
+fn redirected_notes(previous: &str, new_notes: &str) -> String {
+    let prev = memory::clip_chars(&memory::clean(previous), 300);
+    let notes = memory::clip_chars(&memory::clean(new_notes), NOTES_CHARS);
+    if prev.is_empty() {
+        return notes;
+    }
+    let carry = format!(
+        "Earlier in this conversation the user asked: \"{prev}\" — it was interrupted by this new instruction. Keep any work already done that still fits, and do not redo completed steps."
+    );
+    if notes.is_empty() { carry } else { memory::clip_chars(&format!("{notes} {carry}"), NOTES_CHARS) }
+}
+/// Transcript fragments arriving this soon after a reply to an approval belong to that answer, not a new request.
+const APPROVAL_ANSWER_WINDOW: Duration = Duration::from_secs(2);
+
+/// Rolling conversation context for handing off to the planner: recent speaker turns plus what is being said now.
+#[derive(Default)]
+struct Transcript {
+    turns: Vec<(bool, String)>,
+    user: String,
+    model: String,
+}
+
+impl Transcript {
+    fn user(&mut self, text: &str) {
+        self.user.push_str(text);
+    }
+
+    fn model(&mut self, text: &str) {
+        self.model.push_str(text);
+    }
+
+    fn flush(&mut self) {
+        let user = memory::clean(&self.user);
+        let model = memory::clean(&self.model);
+        self.user.clear();
+        self.model.clear();
+        if !user.is_empty() {
+            self.turns.push((true, user));
+        }
+        if !model.is_empty() {
+            self.turns.push((false, model));
+        }
+        if self.turns.len() > TRANSCRIPT_TURNS {
+            let drop = self.turns.len() - TRANSCRIPT_TURNS;
+            self.turns.drain(..drop);
+        }
+    }
+
+    fn tail(&self) -> String {
+        let mut lines: Vec<String> = self.turns.iter().map(|(user, text)| format!("{}: {text}", if *user { "User" } else { "Ottoman" })).collect();
+        let user = memory::clean(&self.user);
+        if !user.is_empty() {
+            lines.push(format!("User: {user}"));
+        }
+        let model = memory::clean(&self.model);
+        if !model.is_empty() {
+            lines.push(format!("Ottoman: {model}"));
+        }
+        let mut out = lines.join("\n");
+        let n = out.chars().count();
+        if n >= TRANSCRIPT_CHARS {
+            let keep = TRANSCRIPT_CHARS.saturating_sub(1);
+            let cut: String = out.chars().skip(n - keep).collect();
+            out = format!("…{cut}");
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.turns.clear();
+        self.user.clear();
+        self.model.clear();
+    }
+}
 
 /// Requests from the tray and hotkey.
 #[derive(Debug)]
@@ -37,36 +126,14 @@ pub enum Command {
 }
 
 pub fn declarations() -> Value {
-    let obj = |props: Value, req: &[&str]| json!({ "type": "OBJECT", "properties": props, "required": req });
-    json!([
-        {
-            "name": "act",
-            "description": "Do something on the user's computer: web pages in their Chrome, tabs, desktop apps, files and screenshots. Give the whole task with every detail it needs. Returns what was done, what was found, or a question for the user.",
-            // Background-reasoning Live models require async tool declarations.
-            "behavior": "NON_BLOCKING",
-            "parameters": obj(json!({ "task": { "type": "STRING" } }), &["task"]),
-        },
-        {
-            "name": "confirm_action",
-            "description": "Ask the user to approve an important irreversible action right BEFORE doing it: pressing Send, paying, ordering, posting, commenting, replying, publishing, submitting, deleting, subscribing. Never call it for typing, drafting, filling fields, searching or opening apps. Include exactly what will be paid, sent or posted (amount, recipient, full text). Then do that one action right away with act.",
-            "behavior": "NON_BLOCKING",
-            "parameters": obj(json!({ "summary": { "type": "STRING" } }), &["summary"]),
-        },
-        {
-            "name": "calculate",
-            "description": "Work out arithmetic exactly: + - * / % ^, parentheses, sqrt(). Always use this for any calculation the user asks about; never do math in your head.",
-            "behavior": "NON_BLOCKING",
-            "parameters": obj(json!({ "expression": { "type": "STRING", "description": "e.g. \"5 + 5\", \"(12*3+4)/8\", \"sqrt(144)\", \"15% of 80\" as \"0.15*80\"." } }), &["expression"]),
-        },
-        { "name": "stop_task", "description": "Stop the task that is running on the computer.", "behavior": "NON_BLOCKING", "parameters": obj(json!({}), &[]) },
-    ])
+    crate::tools::declarations()
 }
 
 /// The setup message for a session.
 pub fn setup(model: &str, voice: &str, system: &str, handle: Option<&str>) -> Value {
     let mut gen_cfg = json!({
         "responseModalities": ["AUDIO"],
-        // Screens and pages are read by the planner; HIGH keeps any image the model gets legible.
+        // Screens and pages are read by tools; HIGH keeps any image the model gets legible.
         "mediaResolution": "MEDIA_RESOLUTION_HIGH",
         "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } },
     });
@@ -145,6 +212,15 @@ pub struct Deps {
     pub abort: Arc<Abort>,
     pub audio: Audio,
     pub ui: Ui,
+    /// Persistent saved facts and completed-task history (`%APPDATA%\Ottoman`).
+    pub memory: Arc<Memory>,
+    pub history: Arc<History>,
+    /// Opt-in foreground app/window activity (only used when `config.ambient` is on).
+    pub ambient: Arc<crate::ambient::Ambient>,
+    /// Shared workspace picture (active app/page/editor/selection/recent actions), shared with `Hands`.
+    pub workspace: Arc<std::sync::Mutex<crate::workspace::WorkspaceContext>>,
+    /// Live-owned task state, limits and verification evidence.
+    pub tasks: Arc<std::sync::Mutex<crate::task::TaskManager>>,
     /// Test hook: connect here instead of Google.
     pub url: Option<String>,
 }
@@ -156,7 +232,7 @@ enum Event {
     Opened(u64, mpsc::UnboundedSender<Message>),
     OpenFailed(u64, String),
     Mic(Vec<i16>),
-    ToolDone(u64, String, String, Value),
+    ToolDone(u64, String, String, Value, Option<Vec<u8>>),
     Reconnect,
 }
 
@@ -189,7 +265,15 @@ pub fn start(d: Deps) -> mpsc::UnboundedSender<Command> {
             mic_task: None,
             pending_text: vec![],
             act: None,
+            act_gen: Arc::new(AtomicU64::new(0)),
+            new_request: true,
+            answer_heard: None,
             spoken: String::new(),
+            transcript: Transcript::default(),
+            last_act: None,
+            tool_queue: VecDeque::new(),
+            active_tool: None,
+            turn_begun: false,
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -218,6 +302,140 @@ struct Session {
     pending_text: Vec<Value>,
     /// The running `act`: its call id and task, so a cancellation can stop it.
     act: Option<(String, tokio::task::JoinHandle<()>)>,
+    /// Changes whenever a newer `act` replaces the running one, so the old task's orb update cannot clear the new one.
+    act_gen: Arc<AtomicU64>,
+    /// True once the user has said something that could be a new request; cleared when its `act` is accepted.
+    /// Repeated or paraphrased `act` calls from the Live model without new user speech must not replace the task.
+    new_request: bool,
+    /// When a transcript fragment answered a pending approval, so following fragments of "yes"/"no" are not a request.
+    answer_heard: Option<Instant>,
+    /// Recent conversation, handed to the planner with `act`; persists across reconnects, cleared by New conversation.
+    transcript: Transcript,
+    /// The task of the most recent accepted `act`, so a redirected task can tell the planner what was interrupted.
+    last_act: Option<String>,
+    /// Structured tool calls waiting to run in order (one session worker; multiple calls per response supported).
+    tool_queue: VecDeque<(String, String, Value)>,
+    /// Currently running structured tool: (call id, tool name, task handle).
+    active_tool: Option<(String, String, tokio::task::JoinHandle<()>)>,
+    /// Whether a task was already begun for the current user turn.
+    turn_begun: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActDecision {
+    Run,
+    Supersede,
+    Duplicate,
+}
+
+/// What to do with an `act` call: only user speech since the last accepted `act` may start a new task or replace
+/// the running one. A repeated paraphrase without new user speech (or right after answering an approval) must not
+/// cancel progress or loop on planning.
+fn act_decision(new_request: bool, active_running: bool) -> ActDecision {
+    if !new_request {
+        ActDecision::Duplicate
+    } else if active_running {
+        ActDecision::Supersede
+    } else {
+        ActDecision::Run
+    }
+}
+
+/// Whether a `forget_memory` query means "clear everything".
+fn is_clear_all(query: &str) -> bool {
+    let raw = memory::clean(query).to_lowercase();
+    let stripped = raw.trim_matches(['.', '!', '?']);
+    let stripped = stripped.strip_prefix("please ").unwrap_or(stripped).trim();
+    let stripped = stripped.strip_prefix("forget ").unwrap_or(stripped).trim();
+    let stripped = stripped.strip_prefix("about ").unwrap_or(stripped).trim();
+    let stripped = stripped.strip_prefix("my ").unwrap_or(stripped).trim();
+    matches!(
+        stripped,
+        "" | "everything"
+            | "all"
+            | "*"
+            | "everything you remember"
+            | "all of it"
+            | "all facts"
+            | "all saved facts"
+            | "all remembered facts"
+            | "everything ottoman remembers"
+            | "everything saved"
+            | "all memories"
+            | "it all"
+            | "them all"
+    )
+}
+
+/// Whether a transcribed utterance is just an answer ("yes", "no, wait", "yes go ahead", "yes send it", "maybe",
+/// "yes, but wait") to an approval prompt, rather than speech that also carries a new instruction
+/// ("yes, open Notepad").
+fn approval_answer(text: &str) -> bool {
+    if crate::safety::spoken(text).is_none() && !crate::safety::uncertain(text) {
+        return false;
+    }
+    const ANSWER_WORDS: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "sure",
+        "okay",
+        "ok",
+        "confirm",
+        "confirmed",
+        "approve",
+        "approved",
+        "go",
+        "ahead",
+        "do",
+        "it",
+        "no",
+        "nope",
+        "cancel",
+        "stop",
+        "don't",
+        "dont",
+        "wait",
+        "hold",
+        "on",
+        "hang",
+        "maybe",
+        "not",
+        "unsure",
+        "i",
+        "know",
+        "think",
+        "let",
+        "me",
+        "but",
+        "later",
+        "hmm",
+        "please",
+        "thanks",
+        "thank",
+        "you",
+        "that",
+        "this",
+        "send",
+        "post",
+        "delete",
+        "pay",
+        "buy",
+        "order",
+        "submit",
+        "share",
+        "publish",
+        "reply",
+        "comment",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').filter(|w| !w.is_empty()).all(|w| ANSWER_WORDS.contains(&w.to_lowercase().as_str()))
+}
+
+/// Whether a transcribed utterance can be a new request rather than an answer to the pending approval. Fragments
+/// arriving just after a reply to an approval ("yes ...") belong to that answer, unless they add an instruction.
+fn speech_is_request(pending_approval: bool, recently_answered: bool, text: &str) -> bool {
+    !((pending_approval || recently_answered) && approval_answer(text))
 }
 
 impl Session {
@@ -246,9 +464,32 @@ impl Session {
         self.d.ui.status("Connecting to Gemini…");
         let cfg = self.d.cfg.lock().unwrap().clone();
         let url = self.d.url.clone().unwrap_or_else(|| format!("{URL}?key={}", self.d.key));
-        let setup_msg = setup(&cfg.model, &cfg.voice, &crate::prompt::live(&cfg.user_name), self.handle.as_deref());
-        let ev = self.ev.clone();
         let resuming = self.handle.is_some();
+        let mut system = crate::prompt::live(&cfg.user_name);
+        if cfg.remember {
+            if let Some(block) = self.d.memory.prompt_block() {
+                system.push_str("\n\n");
+                system.push_str(&block);
+            }
+            // Offer a time-of-week routine hint only when starting a fresh session, not on reconnects.
+            if !resuming && let Some(block) = self.d.history.routine_block(memory::now_secs(), crate::history::local_offset_minutes()) {
+                system.push_str("\n\n");
+                system.push_str(&block);
+            }
+        }
+        if cfg.ambient
+            && !resuming
+            && let Some(block) = self.d.ambient.block()
+        {
+            system.push_str("\n\n");
+            system.push_str(&block);
+        }
+        if !resuming && let Some(block) = self.d.workspace.lock().unwrap_or_else(|e| e.into_inner()).prompt_block() {
+            system.push_str("\n\n");
+            system.push_str(&block);
+        }
+        let setup_msg = setup(&cfg.model, &cfg.voice, &system, self.handle.as_deref());
+        let ev = self.ev.clone();
         tokio::spawn(async move {
             // Gemini refuses to resume while the old connection with that handle is still open; give it a moment.
             if resuming {
@@ -303,8 +544,104 @@ impl Session {
         if let Some(o) = self.out.take() {
             let _ = o.send(Message::Close(None));
         }
+        self.discard_tools();
         self.connecting = false;
         self.epoch += 1; // ignore the old session's events
+    }
+
+    /// Aborts queued/active structured tools without sending responses (session replacement / Clear).
+    fn discard_tools(&mut self) {
+        if let Some((_, _, handle)) = self.active_tool.take() {
+            handle.abort();
+        }
+        self.tool_queue.clear();
+    }
+
+    /// Stops queued/active structured tools and answers their calls with an error.
+    fn stop_active_tools(&mut self, reason: &str) {
+        let mut answers: Vec<(String, String)> = vec![];
+        if let Some((id, name, handle)) = self.active_tool.take() {
+            handle.abort();
+            answers.push((id, name));
+        }
+        while let Some((id, name, _)) = self.tool_queue.pop_front() {
+            if !self.cancelled.contains(&id) {
+                answers.push((id, name));
+            }
+        }
+        for (id, name) in answers {
+            self.cancelled.insert(id.clone());
+            self.send(json!({
+                "toolResponse": { "functionResponses": [{
+                    "id": id, "name": name.clone(),
+                    "response": { "success": false, "action": name, "error_code": "STOPPED", "message": reason, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }
+                }] }
+            }));
+        }
+        self.d.ui.send(UiEvent::Working(false));
+    }
+
+    /// Starts the next queued structured tool when the serial worker is free.
+    fn pump_tools(&mut self) {
+        if self.active_tool.is_some() {
+            return;
+        }
+        loop {
+            let Some((id, name, args)) = self.tool_queue.pop_front() else { return };
+            if self.cancelled.remove(&id) {
+                continue;
+            }
+            if self.d.abort.stopped() {
+                self.send(json!({
+                    "toolResponse": { "functionResponses": [{
+                        "id": id, "name": name.clone(),
+                        "response": { "success": false, "action": name, "error_code": "STOPPED", "message": crate::safety::STOPPED, "workspace_changed": false, "observation_available": false, "recoverable": false, "requires_new_observation": false }
+                    }] }
+                }));
+                continue;
+            }
+            let epoch = self.epoch;
+            let ev = self.ev.clone();
+            let hands = self.d.hands.clone();
+            let tasks = self.d.tasks.clone();
+            let abort = self.d.abort.clone();
+            let ui = self.d.ui.clone();
+            let call_id = id.clone();
+            let call_name = name.clone();
+            ui.send(UiEvent::Working(true));
+            ui.status(format!("Working: {name}"));
+            let handle = tokio::spawn(async move {
+                let started = Instant::now();
+                let mut h = hands.lock().await;
+                let reply = crate::tools::execute(&mut h, &tasks, &abort, &call_name, args).await;
+                drop(h);
+                tracing::info!("timing: tool {call_name} {} ms", started.elapsed().as_millis());
+                tracing::info!("tool {call_name} -> {}", reply.response);
+                let _ = ev.send(Event::ToolDone(epoch, call_id, call_name, reply.response, reply.frame));
+            });
+            self.active_tool = Some((id, name, handle));
+            return;
+        }
+    }
+
+    /// Sends a screenshot from an observation tool back to the Live session as input context.
+    fn send_frame(&mut self, frame: &[u8]) {
+        if !self.setup || self.out.is_none() {
+            return;
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(frame);
+        self.send(json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [
+                        { "inlineData": { "mimeType": "image/jpeg", "data": data } },
+                        { "text": "Screenshot from the latest observation. Use it with the tool result; it may be omitted when a password field or dialog is active." }
+                    ]
+                }],
+                "turnComplete": false
+            }
+        }));
     }
 
     async fn on(&mut self, e: Event) {
@@ -332,7 +669,7 @@ impl Session {
             }
             Event::Closed(epoch, reason) => self.closed(epoch, reason),
             Event::Reconnect => {
-                if self.out.is_none() && (self.d.audio.mic_active() || self.act.is_some()) {
+                if self.out.is_none() && (self.d.audio.mic_active() || self.act.is_some() || self.active_tool.is_some()) {
                     self.connect();
                 }
             }
@@ -343,11 +680,16 @@ impl Session {
                         o.send(Message::Text(json!({ "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } } }).to_string().into()));
                 }
             }
-            Event::ToolDone(epoch, id, name, response) => {
+            Event::ToolDone(epoch, id, name, response, frame) => {
+                let was_active = self.active_tool.as_ref().is_some_and(|(a, _, _)| *a == id);
+                if was_active {
+                    self.active_tool = None;
+                }
                 if name == "act" && self.act.as_ref().is_some_and(|(a, _)| *a == id) {
                     self.act = None;
                 }
                 if self.cancelled.remove(&id) {
+                    self.pump_tools();
                     return; // the user interrupted; the model no longer waits for it
                 }
                 // Tool calls belong to the session that sent them; answering an old call in a new session makes the
@@ -355,8 +697,15 @@ impl Session {
                 if epoch != self.epoch {
                     return;
                 }
+                if let Some(frame) = frame {
+                    self.send_frame(&frame);
+                }
                 tracing::info!("tool {name} -> {response}");
                 self.send(json!({ "toolResponse": { "functionResponses": [{ "id": id, "name": name, "response": response }] } }));
+                if self.active_tool.is_none() && self.tool_queue.is_empty() {
+                    self.d.ui.send(UiEvent::Working(false));
+                }
+                self.pump_tools();
             }
         }
     }
@@ -377,10 +726,13 @@ impl Session {
                 self.d.audio.flush();
                 self.d.abort.abort();
                 self.d.approvals.resolve(false);
+                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+                self.turn_begun = false;
+                self.stop_active_tools(crate::safety::STOPPED);
                 if let Some((id, task)) = self.act.take() {
                     task.abort();
                     let epoch = self.epoch;
-                    let _ = self.ev.send(Event::ToolDone(epoch, id, "act".into(), json!({ "error": crate::safety::STOPPED })));
+                    let _ = self.ev.send(Event::ToolDone(epoch, id, "act".into(), json!({ "error": crate::safety::STOPPED }), None));
                 }
                 self.d.ui.status("Stopped. What next?");
             }
@@ -390,7 +742,13 @@ impl Session {
                 if let Some((_, t)) = self.act.take() {
                     t.abort();
                 }
+                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.handle = None;
+                self.transcript.clear();
+                self.last_act = None;
+                self.new_request = true;
+                self.answer_heard = None;
+                self.turn_begun = false;
                 self.close_session();
                 if self.d.audio.mic_active() {
                     self.connect();
@@ -400,6 +758,12 @@ impl Session {
             Command::Text(t) => {
                 self.muted = false;
                 self.d.abort.reset();
+                self.new_request = true;
+                self.answer_heard = None;
+                self.transcript.user(&t);
+                self.turn_begun = true;
+                let remember = self.d.cfg.lock().unwrap().remember;
+                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).begin(&t, remember);
                 tracing::info!("user (typed): {t}");
                 self.send(json!({ "realtimeInput": { "text": t } }));
             }
@@ -468,12 +832,42 @@ impl Session {
             // The user speaks: a new turn may be heard again, and a new request lifts Stop.
             self.muted = false;
             tracing::info!("user: {t}");
+            self.transcript.user(t);
+            let now = Instant::now();
+            let pending = self.d.approvals.pending().is_some();
+            let recent = self.answer_heard.is_some_and(|at| now.duration_since(at) <= APPROVAL_ANSWER_WINDOW);
+            if speech_is_request(pending, recent, t) {
+                self.new_request = true;
+                self.answer_heard = None;
+                if !self.turn_begun {
+                    self.turn_begun = true;
+                    if self.active_tool.is_some() || !self.tool_queue.is_empty() {
+                        self.d.abort.abort();
+                        self.stop_active_tools("Superseded by a newer user request; ignore the previous task.");
+                    }
+                    let request = memory::clean(&self.transcript.user);
+                    let remember = self.d.cfg.lock().unwrap().remember;
+                    self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).begin(&request, remember);
+                } else {
+                    let request = memory::clean(&self.transcript.user);
+                    let remember = self.d.cfg.lock().unwrap().remember;
+                    let mut t = self.d.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    if t.is_active() {
+                        let _ = t.update_progress(Some(&request), None, None);
+                    } else {
+                        t.begin(&request, remember);
+                    }
+                }
+            } else {
+                self.answer_heard = Some(now);
+            }
             self.d.approvals.hear(t);
             self.d.abort.reset();
         }
         if !self.muted {
             if let Some(t) = &p.model_text {
                 tracing::info!("ottoman: {t}");
+                self.transcript.model(t);
                 self.spoken.push_str(t);
                 self.d.ui.send(UiEvent::Caption(tail(&self.spoken, 90)));
             }
@@ -482,7 +876,10 @@ impl Session {
             }
         }
         if p.turn_complete || p.interrupted {
+            self.transcript.flush();
             self.spoken.clear();
+            self.answer_heard = None;
+            self.turn_begun = false;
         }
         for id in p.cancelled {
             if let Some((a, task)) = &self.act
@@ -492,11 +889,24 @@ impl Session {
                 self.d.abort.abort();
                 self.act = None;
             }
+            let mut active_cancelled = false;
+            if self.active_tool.as_ref().is_some_and(|(a, _, _)| *a == id)
+                && let Some((_, _, handle)) = self.active_tool.take()
+            {
+                handle.abort();
+                active_cancelled = true;
+            }
+            self.tool_queue.retain(|(i, _, _)| i != &id);
+            if active_cancelled {
+                self.d.abort.abort();
+                self.d.ui.send(UiEvent::Working(false));
+            }
             self.cancelled.insert(id);
         }
         for (id, name, args) in p.calls {
             self.tool(id, name, args);
         }
+        self.pump_tools();
     }
 
     fn tool(&mut self, id: String, name: String, args: Value) {
@@ -504,7 +914,10 @@ impl Session {
         let ev = self.ev.clone();
         let call_id = id.clone();
         let call_name = name.clone();
-        let done = move |r: Value| drop(ev.send(Event::ToolDone(epoch, id.clone(), name.clone(), r)));
+        let ev_done = ev.clone();
+        let id_done = id.clone();
+        let name_done = name.clone();
+        let done = move |r: Value| drop(ev_done.send(Event::ToolDone(epoch, id_done.clone(), name_done.clone(), r, None)));
         match call_name.as_str() {
             "calculate" => {
                 let e = args["expression"].as_str().unwrap_or("");
@@ -515,10 +928,23 @@ impl Session {
             }
             "stop_task" => {
                 self.d.abort.abort();
+                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+                self.turn_begun = false;
+                self.stop_active_tools(crate::safety::STOPPED);
                 if let Some((_, t)) = self.act.take() {
                     t.abort();
                 }
                 done(json!({ "output": "Stopped." }));
+            }
+            "cancel_task" => {
+                self.d.abort.abort();
+                self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+                self.turn_begun = false;
+                self.stop_active_tools(crate::safety::STOPPED);
+                if let Some((_, t)) = self.act.take() {
+                    t.abort();
+                }
+                done(json!({ "success": true, "action": "cancel_task", "result": "Task cancelled." }));
             }
             "confirm_action" => {
                 let summary = args["summary"].as_str().unwrap_or("").to_string();
@@ -534,36 +960,139 @@ impl Session {
                     done(json!({ "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }));
                 });
             }
+            "remember" => {
+                let enabled = self.d.cfg.lock().unwrap().remember;
+                if !enabled {
+                    done(json!({ "error": "Remembering is turned off in Settings." }));
+                } else {
+                    let fact = args["fact"].as_str().unwrap_or("");
+                    done(match self.d.memory.add(fact) {
+                        Ok(saved) => json!({ "output": format!("Saved for future conversations: {saved}") }),
+                        Err(e) => json!({ "error": e }),
+                    });
+                }
+            }
+            "forget_memory" => {
+                let enabled = self.d.cfg.lock().unwrap().remember;
+                if !enabled {
+                    done(json!({ "error": "Remembering is turned off in Settings." }));
+                } else {
+                    let query = args["query"].as_str().unwrap_or("").trim();
+                    if is_clear_all(query) {
+                        done(match self.d.memory.clear() {
+                            Ok(()) => json!({ "output": "Forgot everything Ottoman remembered." }),
+                            Err(e) => json!({ "error": e }),
+                        });
+                    } else {
+                        done(match self.d.memory.forget(query) {
+                            Ok(r) if r.is_empty() => json!({ "output": "No remembered fact matched that." }),
+                            Ok(r) => json!({ "output": format!("Forgot: {}", r.join("; ")) }),
+                            Err(e) => json!({ "error": e }),
+                        });
+                    }
+                }
+            }
             "act" => {
                 let task = args["task"].as_str().unwrap_or("").to_string();
+                let active_running = self.act.as_ref().is_some_and(|(_, t)| !t.is_finished());
+                match act_decision(self.new_request, active_running) {
+                    ActDecision::Duplicate => {
+                        tracing::info!("act ignored: no new user request (task {})", if active_running { "still running" } else { "already finished" });
+                        let message = if active_running {
+                            "A task for the current request is still running. Wait for its result; do not call act again."
+                        } else {
+                            "The current request was already handled or is finishing. Do not call act again unless the user gives a new instruction."
+                        };
+                        self.send(json!({
+                            "toolResponse": { "functionResponses": [{
+                                "id": call_id,
+                                "name": "act",
+                                "response": { "status": "working", "message": message },
+                            }] }
+                        }));
+                        return;
+                    }
+                    ActDecision::Run | ActDecision::Supersede => {}
+                }
+                self.new_request = false;
+                let mut notes = memory::clip_chars(&memory::clean(args["context"].as_str().unwrap_or("")), NOTES_CHARS);
+                if self.act.as_ref().is_some_and(|(_, t)| !t.is_finished())
+                    && let Some(prev) = &self.last_act
+                {
+                    notes = redirected_notes(prev, &notes);
+                }
+                // Observed workspace state and reference hints travel with the task, not as instructions.
+                let ws = self.d.workspace.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(block) = ws.prompt_block() {
+                    notes = format!("{notes}\n{}", memory::clip_chars(&block, 1200));
+                }
+                if let Some(hint) = ws.reference_hint(&format!("{task} {notes}")) {
+                    notes = format!("{notes}\n{hint}");
+                }
+                drop(ws);
+                self.last_act = Some(task.clone());
+                let conversation = self.transcript.tail();
+                let handoff = Handoff { conversation, notes };
+                let remember = self.d.cfg.lock().unwrap().remember;
+                let history = self.d.history.clone();
                 let hands = self.d.hands.clone();
                 let planner = (self.d.planner)();
                 let ui = self.d.ui.clone();
                 let abort = self.d.abort.clone();
+                let generation = self.act_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let current = self.act_gen.clone();
+                // A new request replaces the running one: the user has moved on, so the old task must not keep acting
+                // (or asking for approval) behind the new one.
+                if let Some((old_id, old)) = self.act.take()
+                    && !old.is_finished()
+                {
+                    old.abort();
+                    self.d.approvals.resolve(false);
+                    // Answer the old call now and drop its own completion if abort lost the race.
+                    self.cancelled.insert(old_id.clone());
+                    tracing::info!("act superseded the previous task");
+                    self.send(json!({
+                        "toolResponse": { "functionResponses": [{
+                            "id": old_id,
+                            "name": "act",
+                            "response": { "status": "cancelled", "message": "Superseded by a newer request; ignore the previous task. Do not call act again for the new request; wait for its result." },
+                        }] }
+                    }));
+                }
                 let handle = tokio::spawn(async move {
                     if abort.stopped() {
                         return done(json!({ "error": crate::safety::STOPPED }));
                     }
+                    let started = Instant::now();
                     ui.status(format!("Working: {task}"));
                     // Dropped when the task ends or is aborted, so the orb never stays in "working".
-                    struct Busy(Ui);
+                    struct Busy(Ui, Arc<AtomicU64>, u64);
                     impl Drop for Busy {
                         fn drop(&mut self) {
-                            self.0.send(UiEvent::Working(false));
+                            if self.1.load(Ordering::SeqCst) == self.2 {
+                                self.0.send(UiEvent::Working(false));
+                            }
                         }
                     }
                     ui.send(UiEvent::Working(true));
-                    let _busy = Busy(ui.clone());
+                    let _busy = Busy(ui.clone(), current, generation);
                     tracing::info!("act: {task}");
                     let mut h = hands.lock().await;
                     let report = match crate::planner::instant(&mut h, &task).await {
                         Some(r) => r,
-                        None => planner.run(&mut h, &task).await,
+                        None => planner.run_with(&mut h, &task, &handoff).await,
                     };
                     if report.status == "stopped" {
                         h.release();
                     }
                     drop(h);
+                    let declined = report.message.to_lowercase().contains("declined") || report.steps.iter().any(|s| s.to_lowercase().contains("declined"));
+                    if remember && report.status == "done" && !report.steps.is_empty() && !declined {
+                        let ms = started.elapsed().as_millis() as u64;
+                        if let Err(e) = history.record(&task, &report.steps, ms) {
+                            tracing::warn!("history save failed: {e}");
+                        }
+                    }
                     ui.status(match report.status {
                         "done" => "Done".to_string(),
                         "question" => "Waiting for your answer".into(),
@@ -572,6 +1101,10 @@ impl Session {
                     done(report.json());
                 });
                 self.act = Some((call_id, handle));
+            }
+            other if crate::tools::is_tool(other) => {
+                self.tool_queue.push_back((id, name, args));
+                self.pump_tools();
             }
             other => done(json!({ "error": format!("Unknown tool {other}") })),
         }
@@ -650,13 +1183,54 @@ mod tests {
     }
 
     #[test]
+    fn declares_memory_tools_and_optional_act_context() {
+        let d = declarations();
+        let tools = d.as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"act") && names.contains(&"remember") && names.contains(&"forget_memory"), "{names:?}");
+        assert!(tools.iter().all(|t| t["behavior"] == "NON_BLOCKING"));
+        let act = tools.iter().find(|t| t["name"] == "act").unwrap();
+        assert!(act["parameters"]["properties"].get("context").is_some());
+        let required = act["parameters"]["required"].as_array().unwrap();
+        assert_eq!(required, &[json!("task")]);
+    }
+
+    #[test]
+    fn transcript_rolls_bounds_keeps_pending_and_clears() {
+        let mut t = Transcript::default();
+        t.user("hello there");
+        t.model("hi");
+        t.flush();
+        assert_eq!(t.tail(), "User: hello there\nOttoman: hi");
+
+        t.user("do what we discussed");
+        assert!(t.tail().contains("User: do what we discussed"));
+        t.flush();
+        for i in 0..20 {
+            t.user(&format!("turn {i}"));
+            t.flush();
+        }
+        assert!(t.turns.len() <= TRANSCRIPT_TURNS);
+        assert!(!t.tail().contains("turn 0"));
+        assert!(t.tail().contains("turn 19"));
+
+        t.user(&"x".repeat(3000));
+        let tail = t.tail();
+        assert!(tail.chars().count() <= TRANSCRIPT_CHARS, "{}", tail.chars().count());
+        assert!(tail.starts_with('…'));
+
+        t.clear();
+        assert!(t.tail().is_empty());
+    }
+
+    #[test]
     fn setup_has_tools_voice_and_resumption() {
         let s = setup("gemini-3.8-live-extended-thinking", "Puck", "sys", Some("h1"));
         assert_eq!(s["setup"]["model"], "models/gemini-3.8-live-extended-thinking");
         assert_eq!(s["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
         assert_eq!(s["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
         assert_eq!(s["setup"]["sessionResumption"]["handle"], "h1");
-        assert_eq!(s["setup"]["tools"][0]["functionDeclarations"][0]["name"], "act");
+        assert_eq!(s["setup"]["tools"][0]["functionDeclarations"][0]["name"], "observe_workspace");
         assert!(s["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().all(|d| d["behavior"] == "NON_BLOCKING"));
         assert!(setup("gemini-3.8-live", "Puck", "", None)["setup"]["generationConfig"].get("thinkingConfig").is_none());
     }
@@ -678,5 +1252,45 @@ mod tests {
         assert_eq!(p.calls[0].1, "act");
         assert_eq!(p.cancelled, vec!["0".to_string()]);
         assert!(parse(&json!({ "setupComplete": {} })).setup_complete);
+    }
+
+    #[test]
+    fn act_only_supersedes_on_a_new_user_request() {
+        assert_eq!(act_decision(true, false), ActDecision::Run);
+        assert_eq!(act_decision(true, true), ActDecision::Supersede);
+        assert_eq!(act_decision(false, true), ActDecision::Duplicate);
+        assert_eq!(act_decision(false, false), ActDecision::Duplicate);
+    }
+
+    #[test]
+    fn approval_answers_are_not_new_requests() {
+        assert!(speech_is_request(false, false, "open Notepad"));
+        assert!(!speech_is_request(true, false, "yes"));
+        assert!(!speech_is_request(false, true, "yes"));
+        assert!(speech_is_request(false, true, "open Notepad"));
+        assert!(!speech_is_request(true, true, "go ahead"));
+        assert!(!speech_is_request(true, false, "yes, wait, no"));
+        assert!(!speech_is_request(false, true, "yes, send it"));
+        // An answer that also carries a new instruction is a new request, not just approval speech.
+        assert!(speech_is_request(true, false, "yes, open Notepad"));
+        assert!(speech_is_request(false, true, "yes, open Notepad"));
+        // Ignoring the approval prompt with a different instruction is also a new request.
+        assert!(speech_is_request(true, false, "open Notepad"));
+        // Uncertain or conditional replies to the prompt are answers, not new requests.
+        assert!(!speech_is_request(true, false, "maybe"));
+        assert!(!speech_is_request(true, false, "not sure"));
+        assert!(!speech_is_request(true, false, "yes, but wait"));
+        assert!(!speech_is_request(false, true, "i don't know"));
+    }
+
+    #[test]
+    fn redirection_carries_the_interrupted_task_and_stays_bounded() {
+        let n = redirected_notes("book a flight to Oslo", "open the cheaper tab");
+        assert!(n.contains("open the cheaper tab"));
+        assert!(n.contains("book a flight to Oslo"));
+        assert!(n.contains("do not redo completed steps"));
+        assert_eq!(redirected_notes("", "open Notepad"), "open Notepad");
+        let long = redirected_notes(&"x".repeat(500), &"y".repeat(1000));
+        assert!(long.chars().count() <= NOTES_CHARS);
     }
 }
