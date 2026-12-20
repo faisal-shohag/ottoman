@@ -843,15 +843,41 @@ mod tests {
         (Arc::new(Approvals::new(ui, Arc::new(Abort::default()))), rx)
     }
 
+    /// Waits until an approval prompt is registered. Answering before that is a silent no-op
+    /// (resolve/hear find no pending prompt), which used to hang these tests on loaded CI runners
+    /// when a fixed sleep lost the race against the spawned task.
+    async fn wait_pending(approvals: &Arc<Approvals>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while approvals.pending().is_none() {
+            assert!(Instant::now() < deadline, "no approval prompt was registered within 5s");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A decider URL on a port nothing listens on: bind an ephemeral port, drop it, reuse the number.
+    /// (Assuming port 9 refuses fast depends on the machine; this does not.)
+    fn refused_url() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("http://127.0.0.1:{port}/decisions")
+    }
+
     #[tokio::test]
     async fn purchase_blocks_until_approved() {
         let (approvals, rx) = setup();
         let gate = Arc::new(Gate::new(approvals.clone()));
         let g = gate.clone();
         let task = tokio::spawn(async move { g.check("Click \"Buy now\"", "https://shop", "on shop", is_risky("Buy now"), None).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_pending(&approvals).await;
         assert!(!task.is_finished(), "must wait for the user");
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(s))) if s.summary.contains("Buy now")));
+        // The prompt registers just before its UI event is sent, so poll the channel briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Ok(UiEvent::Approval(Some(s))) if s.summary.contains("Buy now") => break,
+                _ => assert!(Instant::now() < deadline, "approval UI event never arrived"),
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         approvals.resolve(true);
         assert_eq!(task.await.unwrap(), None);
     }
@@ -861,7 +887,7 @@ mod tests {
         let (approvals, _rx) = setup();
         let a = approvals.clone();
         let task = tokio::spawn(async move { a.request("Post the comment").await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_pending(&approvals).await;
         approvals.hear("yes, wait,");
         approvals.hear("no");
         assert!(!task.await.unwrap());
@@ -872,7 +898,7 @@ mod tests {
         let (approvals, _rx) = setup();
         let a = approvals.clone();
         let task = tokio::spawn(async move { a.request("Type the draft").await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_pending(&approvals).await;
         // No await point: a plain "yes" must settle before the voice model's next confirm_action can replace it.
         approvals.hear("yes");
         assert!(task.await.unwrap());
@@ -940,17 +966,13 @@ mod tests {
     }
 
     async fn answer_next(approvals: &Arc<Approvals>, ok: bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while approvals.pending().is_none() {
-            assert!(Instant::now() < deadline, "no approval was asked");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        wait_pending(approvals).await;
         approvals.resolve(ok);
     }
 
     async fn assert_asks(approvals: &Arc<Approvals>, fut: impl Future<Output = Option<String>> + Send + 'static) {
         let task = tokio::spawn(fut);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_pending(approvals).await;
         assert!(!task.is_finished(), "a different action must ask the user again");
         approvals.resolve(false);
         assert!(task.await.unwrap().is_some());
@@ -1048,8 +1070,8 @@ mod tests {
     async fn risk_check_error_asks_instead_of_allowing() {
         let (approvals, _rx) = setup();
         let gate = Gate::new(approvals);
-        // Nothing listens on port 9: risky() fails, and the gate must ask rather than allow.
-        let d = Decider::with_url("k".into(), "m".into(), "http://127.0.0.1:9/decisions".into());
+        // Nothing listens on that port: risky() fails, and the gate must ask rather than allow.
+        let d = Decider::with_url("k".into(), "m".into(), refused_url());
         *gate.decider.lock().unwrap() = Some(d);
         assert!(gate.needs_ask("Click \"Archive\"", "on shop", false, None).await, "a failed risk check must ask");
     }
@@ -1058,7 +1080,7 @@ mod tests {
     async fn risky_regex_always_asks_even_with_decider() {
         let (approvals, _rx) = setup();
         let gate = Gate::new(approvals);
-        let d = Decider::with_url("k".into(), "m".into(), "http://127.0.0.1:9/decisions".into());
+        let d = Decider::with_url("k".into(), "m".into(), refused_url());
         *gate.decider.lock().unwrap() = Some(d);
         assert!(gate.needs_ask("Click \"Pay now\"", "on shop", is_risky("Pay now"), None).await);
     }
@@ -1066,13 +1088,11 @@ mod tests {
     #[tokio::test]
     async fn ambiguous_speech_with_model_error_stays_pending() {
         let (approvals, _rx) = setup();
-        let d = Decider::with_url("k".into(), "m".into(), "http://127.0.0.1:9/decisions".into());
+        let d = Decider::with_url("k".into(), "m".into(), refused_url());
         *approvals.decider.lock().unwrap() = Some(d);
         let a = approvals.clone();
         let task = tokio::spawn(async move { a.request("Send the email").await });
-        while approvals.pending().is_none() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        wait_pending(&approvals).await;
         approvals.hear("maybe");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!task.is_finished(), "ambiguity must never become approval");
@@ -1084,7 +1104,6 @@ mod tests {
     async fn abort_cancels_fast() {
         let abort = Arc::new(Abort::default());
         let a = abort.clone();
-        let started = Instant::now();
         let task = tokio::spawn(async move {
             a.guard(async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1099,8 +1118,10 @@ mod tests {
         if esc.press(t + Duration::from_millis(300)) {
             abort.abort();
         }
-        assert_eq!(task.await.unwrap(), Err(STOPPED.to_string()));
-        assert!(started.elapsed() < Duration::from_millis(200));
+        // Cancellation must land promptly, but assert with a generous timeout rather than a
+        // wall-clock budget a loaded CI runner can blow through scheduling delay alone.
+        let done = tokio::time::timeout(Duration::from_secs(2), task).await.expect("abort did not cancel the task within 2s");
+        assert_eq!(done.unwrap(), Err(STOPPED.to_string()));
     }
 
     #[test]

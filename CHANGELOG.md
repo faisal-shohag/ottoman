@@ -5,6 +5,9 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+### Fixed
+- Flaky CI tests: approval tests now wait for the prompt to register instead of sleeping a fixed time (a lost answer used to hang the suite), the abort test asserts cancellation with a timeout instead of a 200 ms wall-clock budget, and temp-dir/decider tests no longer depend on machine state. CI uploads the test log as an artifact on failure.
+
 ### Added
 - Orb/panel upgrade: the orb now shows real states (Listening, Thinking, Working, Waiting, Verifying, Paused by you, Needs your OK, Error) with distinct colours/motion, a panel listing steps done and the current step (no fake percentages), and a Deliberate/Balanced/Fast speed switch (also in Settings → Control, persisted as `speed`). Type instead of talk with Ctrl+Shift+T, a double-click on the orb, or a click on its pill/panel: typed turns join the same Live session and can interrupt/redirect mid-task like speech; Esc cancels the input only, and typed text is never logged.
 - One pointer everywhere + human motion: the in-page Chrome cursor is gone (old page overlays are replaced); Ottoman's single teal pointer glides over Chrome too, along curved hand-like paths with a slight overshoot and settle (gentle while dragging), hover dwell before clicks, and variable typing cadence that speeds up for long text. It fades away when idle instead of parking on screen, and reappears on the next action. Balanced/Fast are never slower than the old straight-line motion.
