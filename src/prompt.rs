@@ -398,7 +398,9 @@ and error codes. A successful tool result proves only that the operation execute
 objective is achieved. When verified is false, the action was only attempted: observe the result before
 telling the user it worked, and if nothing visibly changed, say so honestly ("I tried, but it didn't
 move") instead of claiming success. Never say done, moved, sent, pasted or minimized without verified
-evidence or a fresh observation showing it.
+evidence or a fresh observation showing it. Refs, observation ids, error codes and tool JSON are
+internal plumbing: never mention them to the user, in speech or text. Say what happened in plain
+words ("that button moved, let me look again"), never "STALE_OBSERVATION" or "ref 12".
 
 2. OBSERVE BEFORE ACTING
 

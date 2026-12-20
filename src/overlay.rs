@@ -170,7 +170,7 @@ fn label_size(text: &str) -> (f32, f32) {
 /// clamped inside the screen. Returns (left, top, width, height).
 fn label_rect(at: (f32, f32), size: (f32, f32), screen: (f32, f32)) -> (f32, f32, f32, f32) {
     let (bw, bh) = size;
-    let gap = 18.0;
+    let gap = 18.0 * d2d::scale();
     let mut top = at.1 - gap - bh;
     if top < 8.0 {
         top = at.1 + gap;
@@ -210,7 +210,71 @@ const PAGE: usize = 240;
 /// target), or just under the pill when it has not been acting. Called with all the turn's words so far: words
 /// that continue the reply grow the bubble in place (only the new ones type on), a long reply turns the page
 /// to a fresh bubble of the words not yet shown, and anything else starts a new reply.
+/// Strips machine codes from user-visible reply text: ref markers (`[12]`), error codes
+/// (`STALE_OBSERVATION`, `ELEMENT_NOT_FOUND`, …), observation ids and raw tool JSON. The model
+/// sometimes narrates its tool plumbing in Chrome; the user should only ever hear plain words.
+/// Pure and unit-tested.
+pub fn clean_reply(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // [12] ref markers and [ref 12] / [observation_id ...] brackets.
+            '[' => {
+                let inner: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                let t = inner.trim();
+                let machine = t.chars().all(|c| c.is_ascii_digit()) || t.to_lowercase().starts_with("ref") || t.to_lowercase().contains("observation");
+                if !machine {
+                    out.push('[');
+                    out.push_str(&inner);
+                    out.push(']');
+                }
+            }
+            // Raw JSON objects/arrays from tool results.
+            '{' => {
+                let mut depth = 1;
+                for c in chars.by_ref() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    // Error-code words and observation_id assignments, replaced with plain wording.
+    let mut words: Vec<String> = Vec::new();
+    for w in out.split_whitespace() {
+        let bare = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if bare.starts_with("observation_id") || bare == "observation_id" {
+            continue;
+        }
+        if is_error_code(bare) {
+            let tail: String = w.chars().skip_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            words.push(format!("that didn't work{tail}"));
+        } else {
+            words.push(w.to_string());
+        }
+    }
+    let joined = words.join(" ");
+    // Tidy punctuation left behind by removals.
+    joined.replace(" .", ".").replace(" ,", ",").replace("( )", "").trim().to_string()
+}
+
+/// SCREAMING_SNAKE tokens with an underscore are machine error codes, not speech.
+fn is_error_code(word: &str) -> bool {
+    word.len() >= 5 && word.contains('_') && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
 pub fn say(spoken: &str) {
+    let spoken = &clean_reply(spoken);
     let page = {
         let mut seen = SPOKEN.lock().unwrap();
         if seen.0.is_empty() || !spoken.starts_with(seen.0.as_str()) {
@@ -246,7 +310,7 @@ fn show_reply(text: &str) {
     }
     list.retain(|a| !a.reply);
     // Near the last action; otherwise just under the pill (the bubble flips below a point near the top).
-    let at = crate::pointer::recent(Duration::from_secs(6)).or_else(crate::pointer::home).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
+    let at = crate::pointer::recent(Duration::from_secs(2)).or_else(crate::pointer::home).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
         // SAFETY: plain metric query.
         let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
         (w / 2.0, 0.0)
@@ -289,6 +353,29 @@ struct Layer {
     shown: bool,
     /// Last frame's drawn region, so it can be erased when annotations move or expire.
     dirty: Option<(i32, i32, i32, i32)>,
+    /// Signature of the last presented frame; identical frames are skipped, so a static
+    /// annotation costs no 60 fps redraw/present.
+    presented: Option<u64>,
+}
+
+/// Quantised signature of everything that changes overlay pixels: shapes, colours, fade
+/// buckets, typing reveal and the circle pulse phase. Pure, unit-tested via `tick` behaviour.
+fn frame_signature(live: &[Annotation], now: Instant) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for a in live {
+        format!("{:?}", a.shape).hash(&mut h);
+        (a.color as u8).hash(&mut h);
+        ((a.alpha(now) * 24.0) as u8).hash(&mut h);
+        if let Shape::Label { text, .. } = &a.shape {
+            a.shown(text.encode_utf16().count() as u32, now).hash(&mut h);
+            a.dot(text.encode_utf16().count() as u32, now).hash(&mut h);
+        }
+        if matches!(a.shape, Shape::Circle { .. }) {
+            ((now.duration_since(a.born).as_secs_f32() * 12.0) as u64).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 thread_local! {
@@ -320,7 +407,7 @@ fn run() -> Result<(), String> {
         // The model must never see its own drawings: excluded from screenshots and live frames alike.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let surface = Surface::new(w, h)?;
-        LAYER.with(|c| *c.borrow_mut() = Some(Layer { hwnd, surface, shown: false, dirty: None }));
+        LAYER.with(|c| *c.borrow_mut() = Some(Layer { hwnd, surface, shown: false, dirty: None, presented: None }));
         SetTimer(Some(hwnd), 1, 16, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -356,9 +443,15 @@ fn tick() {
                 let _ = unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
                 layer.shown = false;
                 layer.dirty = None;
+                layer.presented = None;
             }
             return;
         }
+        let signature = frame_signature(&live, now);
+        if layer.shown && layer.presented == Some(signature) {
+            return;
+        }
+        layer.presented = Some(signature);
         let screen = (layer.surface.w as f32, layer.surface.h as f32);
         // Redraw only the union of the annotations' bounds (plus last frame's, to erase), not the whole screen.
         let mut region: Option<(f32, f32, f32, f32)> = layer.dirty.map(|(l, t, r, b)| (l as f32, t as f32, r as f32, b as f32));
@@ -646,5 +739,16 @@ mod tests {
         assert_eq!(live_count(), MAX_ANNOTATIONS);
         clear();
         assert_eq!(live_count(), 0);
+    }
+
+    #[test]
+    fn clean_reply_strips_machine_codes() {
+        assert_eq!(clean_reply("Clicking [12] Send now"), "Clicking Send now");
+        assert_eq!(clean_reply("That hit STALE_OBSERVATION, looking again"), "That hit that didn't work, looking again");
+        assert_eq!(clean_reply("ELEMENT_NOT_FOUND for [ref 7]"), "that didn't work for");
+        assert_eq!(clean_reply("Done {\"success\":true,\"observation_id\":42} all set"), "Done all set");
+        assert_eq!(clean_reply("observation_id=99 Opening YouTube"), "Opening YouTube");
+        assert_eq!(clean_reply("Your [draft] is ready"), "Your [draft] is ready", "ordinary brackets stay");
+        assert_eq!(clean_reply("Opening your inbox now."), "Opening your inbox now.");
     }
 }

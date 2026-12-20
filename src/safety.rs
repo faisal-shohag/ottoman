@@ -396,11 +396,24 @@ pub struct Gate {
     task: Mutex<String>,
     /// Screen point of the action about to be gated, set by callers that know it, consumed by `gate` so
     /// the review card anchors at the real target. Presentation only.
-    anchor: Mutex<Option<(i32, i32)>>,
+    anchor: Mutex<Option<((i32, i32), Instant)>>,
+    /// Recent decision-model verdicts by (action, place), so repeating the same context-dependent
+    /// action does not pay a network round trip each time. Only frame-free verdicts are cached:
+    /// a screenshot can change the answer, a label in the same place rarely does within minutes.
+    verdicts: Mutex<std::collections::HashMap<(String, String), (bool, Instant)>>,
 }
 
 /// How soon a repeat `confirm_action` for the same action and scope reuses the user's yes.
 const RETRY_APPROVAL: Duration = Duration::from_secs(3);
+/// How long a stored approval anchor stays valid for the prompt it was set for.
+const ANCHOR_TTL: Duration = Duration::from_secs(10);
+/// How long a cached decision-model verdict stays valid.
+const VERDICT_TTL: Duration = Duration::from_secs(300);
+
+/// Pure freshness check for a timestamped anchor, unit-tested.
+fn fresh<T>(anchor: Option<(T, Instant)>, now: Instant, ttl: Duration) -> Option<T> {
+    anchor.and_then(|(at, set)| (now.duration_since(set) <= ttl).then_some(at))
+}
 const GRANT_TTL: Duration = Duration::from_secs(60);
 
 impl Gate {
@@ -413,6 +426,7 @@ impl Gate {
             grant_ttl: GRANT_TTL,
             task: Mutex::new(String::new()),
             anchor: Mutex::new(None),
+            verdicts: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -464,7 +478,13 @@ impl Gate {
 
     /// Tells the next gated prompt where on screen its target is (for the anchored review card).
     pub fn set_anchor(&self, at: Option<(i32, i32)>) {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = at;
+        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|p| (p, Instant::now()));
+    }
+
+    /// The stored anchor only while it is fresh (set for the action about to be gated). A stale anchor
+    /// from a previous action must never be consumed by the next prompt.
+    fn fresh_anchor(&self) -> Option<(i32, i32)> {
+        fresh(self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take(), Instant::now(), ANCHOR_TTL)
     }
 
     pub fn with_grant_ttl(mut self, ttl: Duration) -> Self {
@@ -496,8 +516,7 @@ impl Gate {
                 return true;
             }
         }
-        let stale = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let anchor = target_anchor.or(stale).or_else(|| Some(crate::pointer::target()));
+        let anchor = target_anchor.or_else(|| self.fresh_anchor()).or_else(crate::pointer::home);
         let ok = self.approvals.ask(summary, Some(fp.clone()), Tier::Irreversible, anchor).await;
         *self.granted.lock().unwrap() = ok.then(|| Grant { fp, until: Instant::now() + self.grant_ttl });
         ok
@@ -537,9 +556,15 @@ impl Gate {
         if regex_hit {
             return true;
         }
+        if frame.is_none()
+            && let Some((verdict, at)) = self.verdicts.lock().unwrap_or_else(|e| e.into_inner()).get(&(action.to_string(), place.to_string())).copied()
+            && at.elapsed() < VERDICT_TTL
+        {
+            return verdict;
+        }
         let decider = self.decider.lock().unwrap().clone();
         let Some(d) = decider else { return false };
-        match d.risky(action, place, frame).await {
+        let verdict = match d.risky(action, place, frame).await {
             Ok(p) if p >= 0.5 => {
                 tracing::info!("decider flagged as risky ({p:.2}): {action}");
                 true
@@ -547,9 +572,18 @@ impl Gate {
             Ok(_) => false,
             Err(e) => {
                 tracing::warn!("decider risk check failed, asking the user: {e}");
-                true
+                // Errors ask the user and are never cached: the next attempt re-checks.
+                return true;
             }
+        };
+        if frame.is_none() {
+            let mut cache = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert((action.to_string(), place.to_string()), (verdict, Instant::now()));
         }
+        verdict
     }
 
     /// Uses a fresh `confirm_action` grant for this exact action, else asks the user directly, naming the real
@@ -565,7 +599,7 @@ impl Gate {
         if grant.is_some_and(|g| Instant::now() < g.until && g.fp == fp) {
             return None;
         }
-        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(|| Some(crate::pointer::target()));
+        let anchor = self.fresh_anchor().or_else(crate::pointer::home);
         if self.approvals.ask(&format!("{action} {place}"), None, tier, anchor).await {
             None
         } else {
@@ -1236,5 +1270,13 @@ mod tests {
         assert_eq!(t.wait_needed(), Duration::ZERO);
         t.touched();
         assert!(t.wait_needed() > Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn anchors_expire_instead_of_being_inherited() {
+        let t0 = Instant::now();
+        assert_eq!(fresh(Some(((10, 20), t0)), t0 + Duration::from_secs(2), ANCHOR_TTL), Some((10, 20)));
+        assert_eq!(fresh(Some(((10, 20), t0)), t0 + Duration::from_secs(60), ANCHOR_TTL), None);
+        assert_eq!(fresh::<(i32, i32)>(None, t0, ANCHOR_TTL), None);
     }
 }
