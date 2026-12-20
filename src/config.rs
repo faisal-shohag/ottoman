@@ -52,7 +52,7 @@ pub struct Config {
     pub hold_to_talk: bool,
     /// Echo cancellation on the mic, so the user can talk over Ottoman; off falls back to muting the mic while it speaks.
     pub echo_cancel: bool,
-    /// Ottoman's own pointer: one dark dot that glides to each control it acts on, in desktop apps and
+    /// Ottoman's own pointer: one black arrow that glides to each control it acts on, in desktop apps and
     /// over Chrome alike. It fades away when idle and reappears on the next action.
     pub pointer: bool,
     /// How brisk Ottoman's hands feel: glide time, hover dwell, typing cadence and action pacing.

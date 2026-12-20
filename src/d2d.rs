@@ -10,11 +10,11 @@ use windows::{
         Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
         Graphics::{
             Direct2D::{
-                Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
+                Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT},
                 D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
                 D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-                D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
-                ID2D1SolidColorBrush, ID2D1StrokeStyle,
+                D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+                ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE,
@@ -455,6 +455,36 @@ impl Canvas<'_> {
         if let Some(b) = self.brush(hex, alpha) {
             // SAFETY: as above.
             unsafe { self.target().DrawRoundedRectangle(&Self::rounded(rect, radius), &b, width, self.round) };
+        }
+    }
+
+    /// A closed polygon as a Direct2D path geometry.
+    fn polygon(&self, pts: &[(f32, f32)]) -> Option<ID2D1PathGeometry> {
+        let (first, rest) = pts.split_first()?;
+        // SAFETY: a geometry from our render target's own factory, closed before it is drawn.
+        unsafe {
+            let g = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
+            let sink = g.Open().ok()?;
+            sink.BeginFigure(v(*first), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&rest.iter().map(|p| v(*p)).collect::<Vec<_>>());
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(g)
+        }
+    }
+
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], hex: u32, alpha: f32) {
+        if let (Some(g), Some(b)) = (self.polygon(pts), self.brush(hex, alpha)) {
+            // SAFETY: as above.
+            unsafe { self.target().FillGeometry(&g, &b, None) };
+        }
+    }
+
+    /// Strokes a polygon's outline with round joins (so a wide stroke also rounds its corners).
+    pub fn stroke_polygon(&self, pts: &[(f32, f32)], width: f32, hex: u32, alpha: f32) {
+        if let (Some(g), Some(b)) = (self.polygon(pts), self.brush(hex, alpha)) {
+            // SAFETY: as above.
+            unsafe { self.target().DrawGeometry(&g, &b, width, self.round) };
         }
     }
 

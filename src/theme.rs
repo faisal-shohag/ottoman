@@ -18,7 +18,7 @@ pub const INK: u32 = 0xF8FAFC;
 pub const MUTED: u32 = 0x94A3B8;
 /// Switch/track colour when off.
 pub const OFF: u32 = 0x334155;
-/// On-screen marks, Skydive-style: neutral and content-first. Ottoman's pointer dot and the ink on
+/// On-screen marks, Skydive-style: neutral and content-first. Ottoman's pointer arrow and the ink on
 /// light bubbles; the near-white paper of reply/label bubbles.
 pub const DOT: u32 = 0x111111;
 pub const PAPER: u32 = 0xF7F7F8;
