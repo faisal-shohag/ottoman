@@ -66,16 +66,28 @@ pub fn window_chord(combo: &str) -> Option<&'static str> {
     None
 }
 
+/// Set only while an action is actually held back for the user, so the orb says "Paused by you" when that is
+/// true (not after every keypress, which browser work never waits for).
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn held() -> bool {
+    HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Waits until the user has been hands-off for a moment; gives up after 10 s.
 pub fn hands_off(t: &Takeover) -> Result<(), String> {
+    let mut out = Err("The user is using the mouse or keyboard, so Ottoman paused. Ask them to let go, then try again.".into());
     for _ in 0..100 {
         let wait = t.wait_needed();
         if wait.is_zero() {
-            return Ok(());
+            out = Ok(());
+            break;
         }
+        HELD.store(true, std::sync::atomic::Ordering::Relaxed);
         thread::sleep(wait.min(Duration::from_millis(100)));
     }
-    Err("The user is using the mouse or keyboard, so Ottoman paused. Ask them to let go, then try again.".into())
+    HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+    out
 }
 
 /// Virtual-key codes for a combo like "Control+Shift+S" (modifiers first), using the browser key names.

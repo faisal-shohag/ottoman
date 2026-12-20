@@ -121,7 +121,7 @@ pub fn declarations() -> Value {
                     "ref": { "type": "INTEGER" },
                     "text": { "type": "STRING" },
                     "append": { "type": "BOOLEAN" },
-                    "enter": { "type": "BOOLEAN" },
+                    "enter": { "type": "BOOLEAN", "description": "Press Enter after typing. Only for a search box or the last field of a form when you mean to submit it; never while filling other fields (Enter submits the form)." },
                     "observation_id": { "type": "INTEGER" }
                 }),
                 &["ref", "text"]
@@ -239,7 +239,7 @@ pub fn declarations() -> Value {
         ),
         decl(
             "annotate",
-            "Draw on the user's screen without clicking: circle around a ref or x y grid point, arrow to it (from x2 y2, or from up-left by default), highlight box (around a ref, or from x y to x2 y2), label with short text at a point, or clear all drawings. Use it to teach or show where something is (guide mode: point, do not click, unless the user then asks), and to narrate what you are about to do. Drawings are click-through, expire after `seconds` (default 6), and are invisible to your own screenshots. Optional color: teal, amber, red, blue, green, white. Optional radius in grid units for circle.",
+            "Draw on the user's screen without clicking: circle around a ref or x y grid point, arrow to it (from x2 y2, or from up-left by default), highlight box (around a ref, or from x y to x2 y2), label with short text at a point, or clear all drawings. Use it to teach or show where something is (guide mode: point, do not click, unless the user then asks), and to narrate what you are about to do. Drawings are click-through, expire after `seconds` (default 6), and are invisible to your own screenshots. Optional color (default white: white marks, dark text on a near-white bubble): white, teal, amber, red, blue, green. Optional radius in grid units for circle.",
             obj(
                 json!({
                     "action": { "type": "STRING", "enum": ["circle", "arrow", "highlight", "label", "clear"] },
@@ -269,8 +269,14 @@ pub fn declarations() -> Value {
         ),
         decl(
             "confirm_action",
-            "Ask the user to approve an important irreversible action right BEFORE doing it: pressing Send, paying, ordering, posting, commenting, replying, publishing, submitting, deleting important data. Never call it for typing, drafting, filling fields, searching, opening apps, ordinary edits or deleting one canvas object. Include exactly what will be paid, sent or posted. Then do that one action right away with the appropriate tool.",
-            obj(json!({ "summary": { "type": "STRING" } }), &["summary"])
+            "Ask the user to approve an important irreversible action right BEFORE doing it: pressing Send, paying, ordering, posting, commenting, replying, publishing, submitting, deleting important data. Never call it for typing, drafting, filling fields, searching, opening apps, ordinary edits or deleting one canvas object. Include exactly what will be paid, sent or posted. When the action is clicking an element, pass its id as target so the approval covers that click. Then do that one action right away with the appropriate tool.",
+            obj(
+                json!({
+                    "summary": { "type": "STRING" },
+                    "target": { "type": "STRING", "description": "Id of the element you will click next (e.g. element_26), from the latest observation." }
+                }),
+                &["summary"]
+            )
         ),
         decl(
             "calculate",
@@ -279,6 +285,11 @@ pub fn declarations() -> Value {
         ),
         decl("stop_task", "Stop the task that is running on the computer.", obj(json!({}), &[])),
     ])
+}
+
+/// An element id as the model writes it: `element_26`, `26` or 26.
+pub fn target_ref(v: &Value) -> Option<usize> {
+    v.as_u64().map(|n| n as usize).or_else(|| v.as_str()?.trim().trim_start_matches("element_").trim_start_matches('#').parse().ok())
 }
 
 /// Whether `name` is one of the runtime-executed structured tools (not memory/math/confirm).

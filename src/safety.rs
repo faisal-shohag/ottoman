@@ -289,21 +289,13 @@ impl Approvals {
         tracing::info!("approval asked: {summary}");
         crate::pointer::hold(true);
         self.ui.send(UiEvent::Approval(Some(ApprovalPrompt { summary: summary.into(), tier, anchor })));
+        // Cleanup lives in a drop guard: a Live toolCallCancellation aborts this task mid-await, and the
+        // card must still close then.
+        let _close = ClosePrompt { approvals: self, id };
         let ok = tokio::select! {
             r = rx => r.unwrap_or(false),
             _ = self.abort.wait() => false,
         };
-        // Clear our own prompt if it is still up (abort path), but never a newer request's prompt.
-        let mut p = self.pending.lock().unwrap();
-        if p.as_ref().is_some_and(|p| p.id == id) {
-            *p = None;
-        }
-        let superseded = p.as_ref().is_some_and(|p| p.id != id);
-        drop(p);
-        if !superseded {
-            crate::pointer::hold(false);
-            self.ui.send(UiEvent::Approval(None));
-        }
         crate::metrics::approval(asked_at.elapsed(), ok, anchor.is_some());
         tracing::info!("approval {}: {summary}", if ok { "given" } else { "declined" });
         ok
@@ -364,6 +356,28 @@ impl Approvals {
                     }
                 });
             }
+        }
+    }
+}
+
+/// Closes prompt `id` when its `ask` ends, finished or dropped: clears it if still pending, but never touches a
+/// newer request's prompt.
+struct ClosePrompt<'a> {
+    approvals: &'a Approvals,
+    id: u64,
+}
+
+impl Drop for ClosePrompt<'_> {
+    fn drop(&mut self) {
+        let mut p = self.approvals.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if p.as_ref().is_some_and(|p| p.id == self.id) {
+            *p = None;
+        }
+        let superseded = p.is_some();
+        drop(p);
+        if !superseded {
+            crate::pointer::hold(false);
+            self.approvals.ui.send(UiEvent::Approval(None));
         }
     }
 }
@@ -462,8 +476,16 @@ impl Gate {
     /// If the voice model repeats the same request right after the user said yes (it re-issues the call that the
     /// user's speech cancelled), the pending grant for that exact action is kept and the prompt is not shown again.
     pub async fn confirm(&self, summary: &str, scope: String) -> bool {
+        self.confirm_for(summary, scope, None).await
+    }
+
+    /// `confirm` bound to a known target: `action` is the exact text the target's own gate will check (e.g.
+    /// `Click "Pay now"`), and `anchor` is where its card goes. The user reads `summary`; the grant covers only
+    /// `action` in `scope`, so the click that follows is not asked again, and any other action still is.
+    pub async fn confirm_for(&self, summary: &str, scope: String, target: Option<(String, Option<(i32, i32)>)>) -> bool {
         let summary = &clean_action(summary);
-        let fp = fingerprint(&scope, summary);
+        let (bound, target_anchor) = target.map_or((None, None), |(a, p)| (Some(clean_action(&a)), p));
+        let fp = fingerprint(&scope, bound.as_deref().unwrap_or(summary));
         if self.approvals.approved_within(&fp, RETRY_APPROVAL) {
             let g = self.granted.lock().unwrap();
             if let Some(grant) = g.as_ref()
@@ -474,7 +496,8 @@ impl Gate {
                 return true;
             }
         }
-        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(|| Some(crate::pointer::target()));
+        let stale = self.anchor.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let anchor = target_anchor.or(stale).or_else(|| Some(crate::pointer::target()));
         let ok = self.approvals.ask(summary, Some(fp.clone()), Tier::Irreversible, anchor).await;
         *self.granted.lock().unwrap() = ok.then(|| Grant { fp, until: Instant::now() + self.grant_ttl });
         ok
@@ -965,6 +988,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aborted_request_still_closes_the_card() {
+        let (approvals, rx) = setup();
+        let a = approvals.clone();
+        let task = tokio::spawn(async move { a.request("Send it").await });
+        while approvals.pending().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(Some(_)))));
+        // Live toolCallCancellation: the answer lands and the task is aborted before it runs again.
+        approvals.resolve(false);
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Approval(None))), "card left open after the task was aborted");
+        assert!(approvals.pending().is_none());
+    }
+
+    #[tokio::test]
     async fn repeat_confirm_reuses_a_just_given_yes() {
         let (approvals, rx) = setup();
         let gate = std::sync::Arc::new(Gate::new(approvals.clone()));
@@ -1031,6 +1071,36 @@ mod tests {
         // The grant was consumed/discarded, so even the original action asks now.
         let g = gate.clone();
         assert_asks(&approvals, async move { g.gate("Send \"Hi\" to Alex", "https://mail", "on mail").await }).await;
+    }
+
+    #[tokio::test]
+    async fn targeted_confirm_covers_that_click_once() {
+        let (approvals, _rx) = setup();
+        let gate = Arc::new(Gate::new(approvals.clone()));
+        let g = gate.clone();
+        let target = Some(("Click \"Pay now\"".to_string(), Some((10, 20))));
+        let confirm = tokio::spawn(async move { g.confirm_for("Pay $27.99 for 1 Wireless Mouse", "https://shop".into(), target).await });
+        answer_next(&approvals, true).await;
+        assert!(confirm.await.unwrap());
+        // The bound click goes through without a second card...
+        assert_eq!(gate.gate("Click \"Pay now\"", "https://shop", "on shop").await, None);
+        assert!(approvals.pending().is_none());
+        // ...once: the grant is used up, so a repeat asks again.
+        let g = gate.clone();
+        assert_asks(&approvals, async move { g.gate("Click \"Pay now\"", "https://shop", "on shop").await }).await;
+    }
+
+    #[tokio::test]
+    async fn targeted_confirm_does_not_cover_another_click() {
+        let (approvals, _rx) = setup();
+        let gate = Arc::new(Gate::new(approvals.clone()));
+        let g = gate.clone();
+        let target = Some(("Click \"Pay now\"".to_string(), None));
+        let confirm = tokio::spawn(async move { g.confirm_for("Pay $27.99", "https://shop".into(), target).await });
+        answer_next(&approvals, true).await;
+        assert!(confirm.await.unwrap());
+        let g = gate.clone();
+        assert_asks(&approvals, async move { g.gate("Click \"Delete account\"", "https://shop", "on shop").await }).await;
     }
 
     #[tokio::test]

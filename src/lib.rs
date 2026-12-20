@@ -6,6 +6,7 @@
 
 pub mod aec;
 pub mod ambient;
+pub mod approval;
 pub mod audio;
 pub mod browser;
 pub mod calc;
@@ -13,6 +14,7 @@ pub mod cdp;
 pub mod chrome;
 pub mod commands;
 pub mod config;
+pub mod d2d;
 pub mod decider;
 pub mod desktop;
 pub mod files;

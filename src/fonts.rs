@@ -9,7 +9,7 @@ use windows::{
     core::w,
 };
 
-const FILES: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-SemiBold.ttf")];
+pub(crate) const FILES: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-SemiBold.ttf")];
 
 /// Loads the embedded fonts once; true when Inter is available.
 fn loaded() -> bool {

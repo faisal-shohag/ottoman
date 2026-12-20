@@ -118,7 +118,7 @@ impl Decider {
         }
         self.yes(
             &input,
-            "The pointer is the teal arrow with a white outline drawn on the screenshot (its tip is where the action will land). Is the tip of that teal arrow over the right control, drawn object, text, or the intended point for this action and user task, rather than empty space, padding, the wrong control or a different object? For a click on a canvas to place text or draw, answer yes when the tip is on the canvas area where the task intends it, even over blank canvas. If the pointer is hard to see, judge by the highlighted box if one is shown. Answer yes only if the position clearly matches; otherwise no.",
+            "The pointer is the solid round dot drawn on the screenshot (dark with a white rim, or white with a dark rim over dark backgrounds) (its centre is where the action will land). Is the centre of that dot over the right control, drawn object, text, or the intended point for this action and user task, rather than empty space, padding, the wrong control or a different object? For a click on a canvas to place text or draw, answer yes when the dot is on the canvas area where the task intends it, even over blank canvas. If the pointer is hard to see, judge by the highlighted box if one is shown. Answer yes only if the position clearly matches; otherwise no.",
         )
         .await
     }

@@ -1,12 +1,13 @@
 //! The annotation overlay: Ottoman draws on the user's screen — a circle around a control, an arrow to it, a
-//! highlight box, a short label — to show or teach instead of clicking ("guide mode"), or to narrate what it is
-//! about to do. One click-through layered window over the primary monitor on its own thread, following the
-//! pointer/orb patterns: per-pixel alpha, software rendering, never activated, transparent pixels let clicks
-//! through (`WS_EX_TRANSPARENT`, so it can never block the user's input).
+//! highlight box, a text bubble — to show or teach instead of clicking ("guide mode"), or to narrate what it is
+//! about to do. Skydive-style: neutral white marks with a dark halo, and near-white bubbles of large text that
+//! stream in with a dot at the end. One click-through layered window over the primary monitor on its own
+//! thread, drawn with Direct2D/DirectWrite (`d2d.rs`), never activated; transparent pixels let clicks through
+//! (`WS_EX_TRANSPARENT`, so it can never block the user's input).
 //!
 //! It is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so Ottoman never reads its own drawings back
-//! in a screenshot or live frame and cannot retrigger itself. Annotations fade in, pulse gently, expire on
-//! their own, and clear instantly on Stop (the abort path calls [`clear`]).
+//! in a screenshot or live frame and cannot retrigger itself. Annotations fade in, expire on their own, and
+//! clear instantly on Stop (the abort path calls [`clear`]).
 
 use std::{
     sync::{LazyLock, Mutex},
@@ -16,21 +17,18 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-            DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_SEMIBOLD, GetDC, HDC,
-            ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-        },
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-            SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
-            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::w,
 };
+
+use crate::d2d::{self, Canvas, Surface, Text};
 
 /// Annotation colours the model can pick by name.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,21 +48,29 @@ impl Color {
             Some("red") => Color::Red,
             Some("blue") => Color::Blue,
             Some("green") => Color::Green,
-            Some("white") => Color::White,
-            _ => Color::Teal,
+            Some("teal") => Color::Teal,
+            _ => Color::White,
         }
     }
 
-    fn rgb(self) -> [f32; 3] {
-        let hex = match self {
+    /// The mark colour (rings, arrows, highlights).
+    fn hex(self) -> u32 {
+        match self {
             Color::Teal => crate::theme::TEAL,
             Color::Amber => 0xF59E0B,
             Color::Red => 0xEF4444,
             Color::Blue => 0x3B82F6,
-            Color::Green => 0x22C55E,
+            Color::Green => 0x34C759,
             Color::White => 0xFFFFFF,
-        };
-        [((hex >> 16) & 255) as f32 / 255.0, ((hex >> 8) & 255) as f32 / 255.0, (hex & 255) as f32 / 255.0]
+        }
+    }
+
+    /// A bubble's paper and ink: near-white with dark text by default, the colour itself when one was asked for,
+    /// with whichever ink reads better on it.
+    fn bubble(self) -> (u32, u32) {
+        let paper = if self == Color::White { crate::theme::PAPER } else { self.hex() };
+        let ink = if crate::theme::contrast(paper, crate::theme::DOT) >= crate::theme::contrast(paper, 0xFFFFFF) { crate::theme::DOT } else { 0xFFFFFF };
+        (paper, ink)
     }
 }
 
@@ -77,7 +83,7 @@ pub enum Shape {
     Arrow { from: (f32, f32), to: (f32, f32) },
     /// Rounded rectangle outline with a soft fill (left, top, width, height).
     Highlight { rect: (f32, f32, f32, f32) },
-    /// A text bubble whose tail points at `at`; the bubble sits above it (below near the top edge).
+    /// A bubble of large text near `at`: above it, or below near the top edge. The text streams in.
     Label { at: (f32, f32), text: String },
 }
 
@@ -87,9 +93,17 @@ struct Annotation {
     color: Color,
     born: Instant,
     expires: Instant,
+    /// Typing restarts from here when a reply grows: (when, units already shown then).
+    reveal: (Instant, u32),
+    /// Ottoman's live reply, updated in place as its words stream in (see [`say`]).
+    reply: bool,
 }
 
 impl Annotation {
+    fn new(shape: Shape, color: Color, born: Instant, expires: Instant) -> Annotation {
+        Annotation { shape, color, born, expires, reveal: (born, 0), reply: false }
+    }
+
     /// Opacity now: quick fade in, fade out over the last half second, 0 once expired.
     fn alpha(&self, now: Instant) -> f32 {
         if now >= self.expires {
@@ -101,31 +115,61 @@ impl Annotation {
     }
 
     /// Screen-space bounding box (left, top, right, bottom), padded for stroke, shadow and pulse.
-    fn bounds(&self) -> (f32, f32, f32, f32) {
-        let pad = 26.0;
+    fn bounds(&self, screen: (f32, f32)) -> (f32, f32, f32, f32) {
+        let pad = 26.0 * d2d::scale();
         match &self.shape {
             Shape::Circle { centre, radius } => (centre.0 - radius.0 - pad, centre.1 - radius.1 - pad, centre.0 + radius.0 + pad, centre.1 + radius.1 + pad),
             Shape::Arrow { from, to } => (from.0.min(to.0) - pad, from.1.min(to.1) - pad, from.0.max(to.0) + pad, from.1.max(to.1) + pad),
             Shape::Highlight { rect } => (rect.0 - pad, rect.1 - pad, rect.0 + rect.2 + pad, rect.1 + rect.3 + pad),
             Shape::Label { at, text } => {
-                let (bw, bh) = label_size(text);
-                (at.0 - bw / 2.0 - pad, at.1 - bh - 64.0 - pad, at.0 + bw / 2.0 + pad, at.1 + bh + 64.0 + pad)
+                let r = label_rect(*at, label_size(text), screen);
+                (r.0 - pad, r.1 - pad, r.0 + r.2 + pad, r.1 + r.3 + pad)
             }
         }
     }
+
+    /// Seconds per character: 22 ms, but a label never takes more than 0.9 s; a reply types at the steady
+    /// 22 ms as it grows.
+    fn per(&self, len: u32) -> f32 {
+        if self.reply { 0.022 } else { (0.9 / len.saturating_sub(self.reveal.1).max(1) as f32).min(0.022) }
+    }
+
+    /// How many UTF-16 units of a bubble's text are showing.
+    fn shown(&self, len: u32, now: Instant) -> u32 {
+        let (t0, from) = self.reveal;
+        (from + (now.saturating_duration_since(t0).as_secs_f32() / self.per(len)) as u32).min(len)
+    }
+
+    /// Whether the typing dot shows: while text is still coming in, and half a second after.
+    fn dot(&self, len: u32, now: Instant) -> bool {
+        let (t0, from) = self.reveal;
+        let done = t0 + Duration::from_secs_f32(len.saturating_sub(from) as f32 * self.per(len));
+        now < done + Duration::from_millis(500)
+    }
 }
 
-/// Bubble size for a label: width from the text length (the GDI mask ellipsises past the cap), fixed height.
+/// Bubble text size, padding, corner radius and widest text line, in screen pixels.
+fn bubble_metrics() -> (f32, (f32, f32), f32, f32) {
+    let k = d2d::scale();
+    (20.0 * k, (18.0 * k, 12.0 * k), 18.0 * k, 440.0 * k)
+}
+
+fn label_text(text: &str) -> Option<Text> {
+    let (px, _, _, max_w) = bubble_metrics();
+    d2d::text(text, px, d2d::DWRITE_FONT_WEIGHT_REGULAR, max_w)
+}
+
+/// Bubble size for a label: the laid-out text plus padding (and room for the trailing dot).
 fn label_size(text: &str) -> (f32, f32) {
-    // Glass bubble: room for the colour dot plus generous padding, like Skydive's text bubbles.
-    let w = (text.chars().count() as f32 * 7.6 + 52.0).clamp(96.0, 440.0);
-    (w, 38.0)
+    let (px, pad, _, max_w) = bubble_metrics();
+    let (w, h) = label_text(text).map(|t| (t.w, t.h)).unwrap_or(((text.chars().count() as f32 * px * 0.5).min(max_w), px * 1.4));
+    (w + 2.0 * pad.0 + px * 0.6, h + 2.0 * pad.1)
 }
 
-/// Where a label bubble goes for a target point: centred above it, flipped below near the top of the screen,
+/// Where a bubble of `size` goes for a target point: centred above it, flipped below near the top of the screen,
 /// clamped inside the screen. Returns (left, top, width, height).
-fn label_rect(at: (f32, f32), text: &str, screen: (f32, f32)) -> (f32, f32, f32, f32) {
-    let (bw, bh) = label_size(text);
+fn label_rect(at: (f32, f32), size: (f32, f32), screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (bw, bh) = size;
     let gap = 18.0;
     let mut top = at.1 - gap - bh;
     if top < 8.0 {
@@ -145,10 +189,77 @@ pub fn annotate(shape: Shape, color: Color, seconds: f32) {
     let now = Instant::now();
     let mut list = ANNOTATIONS.lock().unwrap();
     list.retain(|a| a.expires > now);
-    list.push(Annotation { shape, color, born: now, expires: now + Duration::from_secs_f32(seconds.clamp(1.0, 30.0)) });
+    list.push(Annotation::new(shape, color, now, now + Duration::from_secs_f32(seconds.clamp(1.0, 30.0))));
     if list.len() > MAX_ANNOTATIONS {
         let drop = list.len() - MAX_ANNOTATIONS;
         list.drain(..drop);
+    }
+}
+
+/// How long a reply stays after its last words: long enough to read, then it fades.
+fn reply_life(text: &str) -> Duration {
+    Duration::from_secs_f32((4.0 + 0.25 * text.split_whitespace().count() as f32).min(30.0))
+}
+
+/// The turn's words seen so far and where the current bubble's page starts in them (a byte index).
+static SPOKEN: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
+/// A reply bubble holds about this many characters; past that it turns the page to the words not yet shown.
+const PAGE: usize = 240;
+
+/// Shows Ottoman's words as one live reply bubble, Skydive-style: near where it last acted (the pointer's
+/// target), or just under the pill when it has not been acting. Called with all the turn's words so far: words
+/// that continue the reply grow the bubble in place (only the new ones type on), a long reply turns the page
+/// to a fresh bubble of the words not yet shown, and anything else starts a new reply.
+pub fn say(spoken: &str) {
+    let page = {
+        let mut seen = SPOKEN.lock().unwrap();
+        if seen.0.is_empty() || !spoken.starts_with(seen.0.as_str()) {
+            seen.1 = 0;
+        } else if spoken[seen.1..].chars().count() > PAGE {
+            seen.1 = seen.0.len();
+        }
+        seen.0 = spoken.to_string();
+        // A new page never opens on the previous sentence's stray punctuation.
+        spoken[seen.1..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':')).to_string()
+    };
+    show_reply(&page);
+}
+
+fn show_reply(text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut list = ANNOTATIONS.lock().unwrap();
+    list.retain(|a| a.expires > now);
+    if let Some(a) = list.iter_mut().find(|a| a.reply)
+        && let Shape::Label { text: old, .. } = &a.shape
+        && text.starts_with(old.as_str())
+    {
+        if text != old.as_str() {
+            a.reveal = (now, a.shown(old.encode_utf16().count() as u32, now));
+            a.shape = Shape::Label { at: label_at(&a.shape), text: text.to_string() };
+        }
+        a.expires = now + reply_life(text);
+        return;
+    }
+    list.retain(|a| !a.reply);
+    // Near the last action; otherwise just under the pill (the bubble flips below a point near the top).
+    let at = crate::pointer::recent(Duration::from_secs(6)).or_else(crate::pointer::home).map(|(x, y)| (x as f32, y as f32)).unwrap_or_else(|| {
+        // SAFETY: plain metric query.
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+        (w / 2.0, 0.0)
+    });
+    let mut a = Annotation::new(Shape::Label { at, text: text.to_string() }, Color::White, now, now + reply_life(text));
+    a.reply = true;
+    list.push(a);
+}
+
+fn label_at(shape: &Shape) -> (f32, f32) {
+    match shape {
+        Shape::Label { at, .. } => *at,
+        _ => (0.0, 0.0),
     }
 }
 
@@ -172,23 +283,20 @@ pub fn start() {
     });
 }
 
-struct Canvas {
+struct Layer {
     hwnd: HWND,
-    dc: HDC,
-    bits: *mut u8,
-    w: i32,
-    h: i32,
+    surface: Surface,
     shown: bool,
     /// Last frame's drawn region, so it can be erased when annotations move or expire.
     dirty: Option<(i32, i32, i32, i32)>,
 }
 
 thread_local! {
-    static CANVAS: std::cell::RefCell<Option<Canvas>> = const { std::cell::RefCell::new(None) };
+    static LAYER: std::cell::RefCell<Option<Layer>> = const { std::cell::RefCell::new(None) };
 }
 
 fn run() -> Result<(), String> {
-    // SAFETY: window, DIB and timer creation on this thread, which pumps messages for them until the process ends.
+    // SAFETY: window and timer creation on this thread, which pumps messages for them until the process ends.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: w!("OttomanOverlay"), ..Default::default() };
@@ -211,25 +319,9 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         // The model must never see its own drawings: excluded from screenshots and live frames alike.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        ReleaseDC(None, screen);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.to_string())?;
-        SelectObject(dc, bitmap.into());
-        CANVAS.with(|c| *c.borrow_mut() = Some(Canvas { hwnd, dc, bits: bits as *mut u8, w, h, shown: false, dirty: None }));
-        SetTimer(Some(hwnd), 1, 33, None);
+        let surface = Surface::new(w, h)?;
+        LAYER.with(|c| *c.borrow_mut() = Some(Layer { hwnd, surface, shown: false, dirty: None }));
+        SetTimer(Some(hwnd), 1, 16, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -255,296 +347,111 @@ fn tick() {
         list.retain(|a| a.expires > now);
         list.clone()
     };
-    CANVAS.with(|c| {
+    LAYER.with(|c| {
         let mut slot = c.borrow_mut();
-        let Some(canvas) = slot.as_mut() else { return };
+        let Some(layer) = slot.as_mut() else { return };
         if live.is_empty() {
-            if canvas.shown {
+            if layer.shown {
                 // SAFETY: our own window.
-                unsafe {
-                    let _ = ShowWindow(canvas.hwnd, SW_HIDE);
-                }
-                canvas.shown = false;
-                canvas.dirty = None;
+                let _ = unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+                layer.shown = false;
+                layer.dirty = None;
             }
             return;
         }
+        let screen = (layer.surface.w as f32, layer.surface.h as f32);
         // Redraw only the union of the annotations' bounds (plus last frame's, to erase), not the whole screen.
-        let mut region: Option<(f32, f32, f32, f32)> = canvas.dirty.map(|(l, t, r, b)| (l as f32, t as f32, r as f32, b as f32));
+        let mut region: Option<(f32, f32, f32, f32)> = layer.dirty.map(|(l, t, r, b)| (l as f32, t as f32, r as f32, b as f32));
         for a in &live {
-            let b = a.bounds();
+            let b = a.bounds(screen);
             region = Some(match region {
                 None => b,
                 Some(r) => (r.0.min(b.0), r.1.min(b.1), r.2.max(b.2), r.3.max(b.3)),
             });
         }
-        let (l, t, r, b) = region.unwrap_or((0.0, 0.0, 0.0, 0.0));
-        let rect = (
-            (l.floor() as i32).clamp(0, canvas.w),
-            (t.floor() as i32).clamp(0, canvas.h),
-            (r.ceil() as i32).clamp(0, canvas.w),
-            (b.ceil() as i32).clamp(0, canvas.h),
-        );
-        // SAFETY: our own DIB of w*h 32-bit pixels.
-        let px = unsafe { std::slice::from_raw_parts_mut(canvas.bits, (canvas.w * canvas.h * 4) as usize) };
-        render(px, canvas.w as usize, rect, &live, now, (canvas.w as f32, canvas.h as f32));
-        canvas.dirty = Some(rect);
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-        // SAFETY: our own layered window and DC.
-        unsafe {
-            let _ = UpdateLayeredWindow(
-                canvas.hwnd,
-                None,
-                Some(&POINT { x: 0, y: 0 }),
-                Some(&SIZE { cx: canvas.w, cy: canvas.h }),
-                Some(canvas.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            if !canvas.shown {
-                let _ = ShowWindow(canvas.hwnd, SW_SHOWNOACTIVATE);
-                canvas.shown = true;
-            }
+        let (l, t, r, b) = region.unwrap_or_default();
+        let rect = (l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32);
+        layer.surface.draw(rect, |c| render(c, &live, now, screen));
+        layer.dirty = Some(rect);
+        layer.surface.present(layer.hwnd, (0, 0));
+        if !layer.shown {
+            // SAFETY: our own window.
+            let _ = unsafe { ShowWindow(layer.hwnd, SW_SHOWNOACTIVATE) };
+            layer.shown = true;
         }
     });
 }
 
-/// Coverage of a pixel by a shape from its signed distance (negative inside), antialiased over one pixel.
-fn cover(sd: f32) -> f32 {
-    (0.5 - sd).clamp(0.0, 1.0)
+/// A stroke with a soft dark halo under it, so white marks read on white pages and colours on dark ones.
+fn halo_line(c: &Canvas, a: (f32, f32), b: (f32, f32), w: f32, hex: u32, alpha: f32) {
+    c.line(a, b, w + 3.0, 0x000000, 0.28 * alpha);
+    c.line(a, b, w, hex, alpha);
 }
 
-/// Signed distance to a capsule (rounded segment) from `a` to `b` with radius `r`.
-fn capsule(p: (f32, f32), a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
-    let (pa, ba) = ((p.0 - a.0, p.1 - a.1), (b.0 - a.0, b.1 - a.1));
-    let denom = ba.0 * ba.0 + ba.1 * ba.1;
-    let h = if denom <= 0.0 { 0.0 } else { ((pa.0 * ba.0 + pa.1 * ba.1) / denom).clamp(0.0, 1.0) };
-    ((pa.0 - ba.0 * h).powi(2) + (pa.1 - ba.1 * h).powi(2)).sqrt() - r
-}
-
-/// Signed distance to a rounded rectangle (left, top, width, height) with corner radius `r`.
-fn rounded_rect(p: (f32, f32), rect: (f32, f32, f32, f32), r: f32) -> f32 {
-    let c = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
-    let q = ((p.0 - c.0).abs() - (rect.2 / 2.0 - r), (p.1 - c.1).abs() - (rect.3 / 2.0 - r));
-    let outside = (q.0.max(0.0).powi(2) + q.1.max(0.0).powi(2)).sqrt();
-    outside + q.0.max(q.1).min(0.0) - r
-}
-
-/// Paints `color` at `alpha` over a premultiplied pixel.
-fn over(px: &mut [f32; 4], color: [f32; 3], alpha: f32) {
+/// Paints one annotation.
+fn paint(c: &Canvas, a: &Annotation, now: Instant, screen: (f32, f32)) {
+    let alpha = a.alpha(now);
     if alpha <= 0.0 {
         return;
     }
-    let keep = 1.0 - alpha;
-    for i in 0..3 {
-        px[i] = color[i] * alpha + px[i] * keep;
-    }
-    px[3] = alpha + px[3] * keep;
-}
-
-/// One annotation's paint at pixel `p`: (colour, alpha) layers in order, shadow first.
-fn paint(a: &Annotation, p: (f32, f32), now: Instant, screen: (f32, f32), label_mask: Option<&TextMask>, label_at: (f32, f32)) -> [f32; 4] {
-    let alpha = a.alpha(now);
-    let mut c = [0.0f32; 4];
-    if alpha <= 0.0 {
-        return c;
-    }
-    let col = a.color.rgb();
+    let k = d2d::scale();
+    let col = a.color.hex();
     let age = now.duration_since(a.born).as_secs_f32();
     match &a.shape {
         Shape::Circle { centre, radius } => {
             // Gentle pulse so the eye finds it; the ring itself stays on the target.
             let pulse = 1.0 + 0.045 * (age * std::f32::consts::TAU / 1.6).sin();
-            let (rx, ry) = (radius.0 * pulse, radius.1 * pulse);
-            let d = (((p.0 - centre.0) / rx).powi(2) + ((p.1 - centre.1) / ry).powi(2)).sqrt();
-            let ring = ((d - 1.0) * rx.min(ry)).abs();
-            over(&mut c, [0.0; 3], cover(ring - 4.5) * 0.35 * alpha);
-            over(&mut c, [1.0; 3], cover(ring - 3.4) * 0.95 * alpha);
-            over(&mut c, col, cover(ring - 1.9) * alpha);
-            // A soft fill inside so the target reads as selected, not just outlined.
-            if d < 1.0 {
-                over(&mut c, col, 0.10 * alpha * (1.0 - d));
-            }
+            let r = (radius.0 * pulse, radius.1 * pulse);
+            c.fill_ellipse(*centre, r, col, 0.10 * alpha);
+            c.stroke_ellipse(*centre, r, 6.5 * k, 0x000000, 0.28 * alpha);
+            c.stroke_ellipse(*centre, r, 3.5 * k, col, alpha);
         }
         Shape::Arrow { from, to } => {
             let dir = (to.0 - from.0, to.1 - from.1);
             let len = dir.0.hypot(dir.1).max(1.0);
             let u = (dir.0 / len, dir.1 / len);
-            let tip = (to.0 - u.0 * 6.0, to.1 - u.1 * 6.0);
-            let shaft_end = (tip.0 - u.0 * 16.0, tip.1 - u.1 * 16.0);
+            let tip = (to.0 - u.0 * 6.0 * k, to.1 - u.1 * 6.0 * k);
+            let back = (tip.0 - u.0 * 16.0 * k, tip.1 - u.1 * 16.0 * k);
             let perp = (-u.1, u.0);
-            let wing = |s: f32| (shaft_end.0 + perp.0 * 9.0 * s, shaft_end.1 + perp.1 * 9.0 * s);
-            over(&mut c, [0.0; 3], cover(capsule(p, *from, shaft_end, 4.6)) * 0.35 * alpha);
-            over(&mut c, [1.0; 3], cover(capsule(p, *from, shaft_end, 3.6)) * 0.95 * alpha);
-            over(&mut c, col, cover(capsule(p, *from, shaft_end, 2.2)) * alpha);
+            let wing = |s: f32| (back.0 + perp.0 * 10.0 * k * s, back.1 + perp.1 * 10.0 * k * s);
+            halo_line(c, *from, tip, 3.5 * k, col, alpha);
             for s in [1.0, -1.0] {
-                over(&mut c, [1.0; 3], cover(capsule(p, tip, wing(s), 3.4)) * 0.95 * alpha);
-                over(&mut c, col, cover(capsule(p, tip, wing(s), 2.1)) * alpha);
+                halo_line(c, tip, wing(s), 3.5 * k, col, alpha);
             }
-            // A dot where the arrow starts, so short arrows still read as pointing.
-            let d0 = (p.0 - from.0).hypot(p.1 - from.1);
-            over(&mut c, col, cover(d0 - 4.0) * alpha);
         }
         Shape::Highlight { rect } => {
-            let sd = rounded_rect(p, *rect, 8.0);
-            over(&mut c, col, cover(sd) * 0.14 * alpha);
-            over(&mut c, [0.0; 3], cover(sd.abs() - 4.2) * 0.30 * alpha);
-            over(&mut c, [1.0; 3], cover(sd.abs() - 3.2) * 0.9 * alpha);
-            over(&mut c, col, cover(sd.abs() - 1.8) * alpha);
+            c.fill_round_rect(*rect, 8.0 * k, col, 0.14 * alpha);
+            c.stroke_round_rect(*rect, 8.0 * k, 6.0 * k, 0x000000, 0.25 * alpha);
+            c.stroke_round_rect(*rect, 8.0 * k, 3.0 * k, col, alpha);
         }
         Shape::Label { at, text } => {
-            let rect = label_rect(*at, text, screen);
-            let sd = rounded_rect(p, rect, 14.0);
-            // Soft shadow, dark-glass gradient, hairline border tinted with the annotation colour.
-            let sh = rounded_rect((p.0, p.1 - 3.0), rect, 14.0);
-            over(&mut c, [0.0; 3], (1.0 - (sh / 10.0).clamp(0.0, 1.0)) * 0.34 * alpha);
-            let v = ((p.1 - rect.1) / rect.3.max(1.0)).clamp(0.0, 1.0);
-            over(&mut c, crate::theme::mix(crate::theme::CARD, crate::theme::BG, v), cover(sd) * 0.90 * alpha);
-            over(&mut c, col, cover(sd.abs() - 0.7) * 0.75 * alpha);
-            if p.1 < rect.1 + 2.0 {
-                over(&mut c, [1.0; 3], cover(sd) * 0.10 * alpha);
+            let Some(t) = label_text(text) else { return };
+            let (px, pad, radius, _) = bubble_metrics();
+            let size = (t.w + 2.0 * pad.0 + px * 0.6, t.h + 2.0 * pad.1);
+            let r = label_rect(*at, size, screen);
+            let (paper, ink) = a.color.bubble();
+            // Soft shadow under the paper.
+            for i in 1..=3 {
+                let g = i as f32 * 2.0 * k;
+                c.fill_round_rect((r.0 - g / 2.0, r.1 + g / 2.0, r.2 + g, r.3 + g), radius + g, 0x000000, 0.05 * alpha);
             }
-            // Colour dot at the bubble's left, echoing the ring/arrow it labels.
-            let d_dot = (p.0 - (rect.0 + 17.0)).hypot(p.1 - (rect.1 + rect.3 / 2.0));
-            over(&mut c, col, cover(d_dot - 4.0) * alpha);
-            // Tail from the bubble edge to the target point.
-            let tail_from = (at.0.clamp(rect.0 + 14.0, rect.0 + rect.2 - 14.0), if rect.1 > at.1 { rect.1 } else { rect.1 + rect.3 });
-            over(&mut c, col, cover(capsule(p, tail_from, *at, 1.6)) * 0.9 * alpha);
-            let d0 = (p.0 - at.0).hypot(p.1 - at.1);
-            over(&mut c, col, cover(d0 - 3.5) * alpha);
-            if let Some(mask) = label_mask {
-                let (mx, my) = (p.0 - label_at.0, p.1 - label_at.1);
-                if mx >= 0.0 && my >= 0.0 && (mx as usize) < mask.w && (my as usize) < mask.h {
-                    let cov = mask.mask[my as usize * mask.w + mx as usize] as f32 / 255.0;
-                    over(&mut c, [1.0; 3], cov * alpha);
-                }
+            c.fill_round_rect(r, radius, paper, 0.97 * alpha);
+            let shown = a.shown(t.units(), now);
+            let origin = (r.0 + pad.0, r.1 + pad.1);
+            c.text(&t, origin, shown, ink, alpha);
+            // The dot leads the text as it streams in and lingers a moment at the end.
+            if a.dot(t.units(), now) {
+                let (x, y) = t.caret(shown);
+                c.fill_circle((origin.0 + x + px * 0.42, origin.1 + y), px * 0.32, ink, alpha);
             }
         }
     }
-    c
 }
 
-struct TextMask {
-    w: usize,
-    h: usize,
-    mask: Vec<u8>,
-}
-
-/// A cached label mask and where its top-left corner goes.
-type MaskAt = (std::rc::Rc<TextMask>, (f32, f32));
-
-/// Draws `text` in white on black with grayscale antialiasing and keeps the coverage (the orb's approach).
-fn text_mask(text: &str, max_w: i32, h: i32) -> Option<TextMask> {
-    // SAFETY: GDI calls on our own memory DC/DIB, freed before returning.
-    unsafe {
-        let screen_dc = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen_dc));
-        ReleaseDC(None, screen_dc);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: max_w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        SelectObject(dc, bitmap.into());
-        let font = crate::fonts::ui(15, FW_SEMIBOLD.0 as i32, ANTIALIASED_QUALITY);
-        SelectObject(dc, font.into());
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, COLORREF(0x00FF_FFFF));
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut calc = RECT { left: 0, top: 0, right: max_w, bottom: h };
-        DrawTextW(dc, &mut wide, &mut calc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
-        let used = calc.right.clamp(1, max_w);
-        let mut r = RECT { left: 0, top: 0, right: used, bottom: h };
-        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
-        let pixels = std::slice::from_raw_parts(bits as *const u8, (max_w * h * 4) as usize);
-        let mut mask = vec![0u8; (used * h) as usize];
-        for y in 0..h as usize {
-            for x in 0..used as usize {
-                mask[y * used as usize + x] = pixels[(y * max_w as usize + x) * 4 + 1];
-            }
-        }
-        let _ = DeleteObject(font.into());
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
-        Some(TextMask { w: used as usize, h: h as usize, mask })
-    }
-}
-
-thread_local! {
-    static MASK_CACHE: std::cell::RefCell<std::collections::HashMap<(String, i32, i32), std::rc::Rc<TextMask>>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-fn cached_mask(text: &str, max_w: i32, h: i32) -> Option<std::rc::Rc<TextMask>> {
-    MASK_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() > 32 {
-            cache.clear();
-        }
-        let key = (text.to_string(), max_w, h);
-        if let Some(m) = cache.get(&key) {
-            return Some(m.clone());
-        }
-        let mask = std::rc::Rc::new(text_mask(text, max_w, h)?);
-        cache.insert(key, mask.clone());
-        Some(mask)
-    })
-}
-
-/// Renders the annotations into the premultiplied BGRA buffer, only inside `rect` (the rest is left as-is;
-/// the caller includes last frame's region so expired drawings are erased).
-fn render(px: &mut [u8], stride: usize, rect: (i32, i32, i32, i32), live: &[Annotation], now: Instant, screen: (f32, f32)) {
-    // Label text masks are cached by text, not rebuilt per frame or per pixel.
-    let masks: Vec<Option<MaskAt>> = live
-        .iter()
-        .map(|a| match &a.shape {
-            Shape::Label { at, text } => {
-                let r = label_rect(*at, text, screen);
-                let inner_w = (r.2 - 48.0).max(10.0) as i32;
-                cached_mask(text, inner_w, r.3 as i32).map(|m| {
-                    // Text sits right of the colour dot, centred in the remaining space.
-                    let x = r.0 + 30.0 + ((r.2 - 30.0 - m.w as f32) / 2.0).max(0.0);
-                    (m, (x, r.1))
-                })
-            }
-            _ => None,
-        })
-        .collect();
-    for y in rect.1..rect.3 {
-        for x in rect.0..rect.2 {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let mut c = [0.0f32; 4];
-            for (a, mask) in live.iter().zip(&masks) {
-                let (mask_ref, mask_at) = match mask {
-                    Some((m, at)) => (Some(m.as_ref()), *at),
-                    None => (None, (0.0, 0.0)),
-                };
-                let layer = paint(a, p, now, screen, mask_ref, mask_at);
-                // Composite this annotation over what is already there.
-                let keep = 1.0 - layer[3];
-                for i in 0..3 {
-                    c[i] = layer[i] + c[i] * keep;
-                }
-                c[3] = layer[3] + c[3] * keep;
-            }
-            let i = (y as usize * stride + x as usize) * 4;
-            px[i] = (c[2] * 255.0) as u8;
-            px[i + 1] = (c[1] * 255.0) as u8;
-            px[i + 2] = (c[0] * 255.0) as u8;
-            px[i + 3] = (c[3] * 255.0) as u8;
-        }
+/// Paints every live annotation, oldest first.
+fn render(c: &Canvas, live: &[Annotation], now: Instant, screen: (f32, f32)) {
+    for a in live {
+        paint(c, a, now, screen);
     }
 }
 
@@ -553,15 +460,26 @@ mod tests {
     use super::*;
 
     fn ann(shape: Shape, born: Instant, secs: f32) -> Annotation {
-        Annotation { shape, color: Color::Teal, born, expires: born + Duration::from_secs_f32(secs) }
+        Annotation::new(shape, Color::Teal, born, born + Duration::from_secs_f32(secs))
     }
 
     #[test]
-    fn colours_parse_with_teal_default() {
+    fn colours_parse_with_white_default() {
         assert_eq!(Color::parse(Some("amber")), Color::Amber);
         assert_eq!(Color::parse(Some(" RED ")), Color::Red);
-        assert_eq!(Color::parse(Some("purple")), Color::Teal);
-        assert_eq!(Color::parse(None), Color::Teal);
+        assert_eq!(Color::parse(Some("teal")), Color::Teal);
+        assert_eq!(Color::parse(Some("purple")), Color::White);
+        assert_eq!(Color::parse(None), Color::White);
+    }
+
+    #[test]
+    fn bubbles_pick_readable_ink() {
+        assert_eq!(Color::White.bubble(), (crate::theme::PAPER, crate::theme::DOT), "default: dark text on near-white paper");
+        assert_eq!(Color::Green.bubble().1, crate::theme::DOT, "dark text on green, as in Skydive");
+        for c in [Color::Teal, Color::Amber, Color::Red, Color::Blue, Color::Green, Color::White] {
+            let (paper, ink) = c.bubble();
+            assert!(crate::theme::contrast(paper, ink) >= 3.0, "{c:?} contrast {}", crate::theme::contrast(paper, ink));
+        }
     }
 
     #[test]
@@ -577,49 +495,150 @@ mod tests {
     }
 
     #[test]
+    fn bubble_text_streams_in_within_a_second() {
+        let t0 = Instant::now();
+        let a = ann(Shape::Label { at: (0.0, 0.0), text: String::new() }, t0, 5.0);
+        assert_eq!(a.shown(40, t0), 0);
+        let early = a.shown(40, t0 + Duration::from_millis(220));
+        assert!(early > 5 && early < 40, "{early}");
+        assert_eq!(a.shown(40, t0 + Duration::from_millis(900)), 40, "short text done at 22 ms a character");
+        assert_eq!(a.shown(400, t0 + Duration::from_millis(910)), 400, "long text still done within 0.9 s");
+    }
+
+    #[test]
     fn label_bubble_flips_and_clamps() {
         let screen = (1920.0, 1080.0);
-        let above = label_rect((960.0, 500.0), "Click here", screen);
+        let size = label_size("Click here");
+        assert!(size.0 > 80.0 && size.1 > 30.0, "{size:?}");
+        let above = label_rect((960.0, 500.0), size, screen);
         assert!(above.1 + above.3 < 500.0, "bubble above the target: {above:?}");
-        let below = label_rect((960.0, 30.0), "Click here", screen);
+        let below = label_rect((960.0, 30.0), size, screen);
         assert!(below.1 > 30.0, "near the top edge the bubble flips below: {below:?}");
-        let left = label_rect((10.0, 500.0), "A longer label for this control", screen);
+        let long = label_size("A much longer label that has to wrap onto a second line because it is wide");
+        assert!(long.1 > size.1, "long text wraps taller: {long:?}");
+        let left = label_rect((10.0, 500.0), long, screen);
         assert!(left.0 >= 8.0, "clamped inside the left edge: {left:?}");
-        let right = label_rect((1910.0, 500.0), "A longer label for this control", screen);
+        let right = label_rect((1910.0, 500.0), long, screen);
         assert!(right.0 + right.2 <= 1920.0 - 8.0 + 0.5, "clamped inside the right edge: {right:?}");
     }
 
     #[test]
     fn bounds_cover_the_shape() {
         let t0 = Instant::now();
+        let screen = (1920.0, 1080.0);
         let a = ann(Shape::Arrow { from: (100.0, 200.0), to: (400.0, 150.0) }, t0, 5.0);
-        let (l, t, r, b) = a.bounds();
-        assert!(l < 100.0 && t < 150.0 && r > 400.0 && b > 200.0, "{:?}", a.bounds());
+        let (l, t, r, b) = a.bounds(screen);
+        assert!(l < 100.0 && t < 150.0 && r > 400.0 && b > 200.0, "{:?}", a.bounds(screen));
         let h = ann(Shape::Highlight { rect: (50.0, 60.0, 200.0, 40.0) }, t0, 5.0);
-        let (l, t, r, b) = h.bounds();
+        let (l, t, r, b) = h.bounds(screen);
         assert!(l < 50.0 && t < 60.0 && r > 250.0 && b > 100.0);
     }
 
     #[test]
-    fn render_paints_ring_and_leaves_corners_clear() {
+    fn render_paints_ring_and_bubble_and_leaves_corners_clear() {
         let t0 = Instant::now() - Duration::from_secs(1);
-        let live = vec![ann(Shape::Circle { centre: (100.0, 100.0), radius: (40.0, 40.0) }, t0, 10.0)];
-        let (w, h) = (200usize, 200usize);
-        let mut px = vec![0u8; w * h * 4];
-        render(&mut px, w, (0, 0, w as i32, h as i32), &live, Instant::now(), (w as f32, h as f32));
+        let (w, h) = (400usize, 300usize);
+        let live = vec![
+            ann(Shape::Circle { centre: (100.0, 200.0), radius: (40.0, 40.0) }, t0, 10.0),
+            Annotation::new(Shape::Label { at: (280.0, 200.0), text: "Click here".into() }, Color::White, t0, t0 + Duration::from_secs(10)),
+        ];
+        let s = Surface::new(w as i32, h as i32).unwrap();
+        s.draw((0, 0, w as i32, h as i32), |c| render(c, &live, Instant::now(), (w as f32, h as f32)));
+        let px = s.pixels();
         let at = |x: usize, y: usize| {
             let i = (y * w + x) * 4;
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
         assert_eq!(at(2, 2)[3], 0, "clear corner");
-        // On the ring (rightmost point of the circle, allowing for the pulse): mostly opaque teal.
-        let ring = (130..150).map(|x| at(x, 100)).max_by_key(|p| p[3]).unwrap();
+        let ring = (130..150).map(|x| at(x, 200)).max_by_key(|p| p[3]).unwrap();
         assert!(ring[3] > 200 && ring[1] > ring[2], "teal ring {ring:?}");
+        let r = label_rect((280.0, 200.0), label_size("Click here"), (w as f32, h as f32));
+        let paper = at((r.0 + 6.0) as usize, (r.1 + r.3 / 2.0) as usize);
+        assert!(paper[3] > 240 && paper[..3].iter().all(|c| *c > 230), "near-white paper {paper:?}");
+        let inside = (r.1 as usize..(r.1 + r.3) as usize).flat_map(|y| (r.0 as usize..(r.0 + r.2) as usize).map(move |x| (x, y)));
+        assert!(inside.map(|(x, y)| at(x, y)).any(|p| p[3] > 200 && p[0] < 80), "dark text on the bubble");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+    }
+
+    /// Writes a bubble, ring and arrow to the PNG path in OTTOMAN_OVERLAY_PNG, for a look.
+    #[test]
+    #[ignore]
+    fn preview() {
+        let t0 = Instant::now() - Duration::from_secs(2);
+        let (w, h) = (900usize, 360usize);
+        let mk = |shape, color| Annotation::new(shape, color, t0, t0 + Duration::from_secs(20));
+        let live = vec![
+            mk(Shape::Circle { centre: (120.0, 250.0), radius: (46.0, 30.0) }, Color::White),
+            mk(Shape::Arrow { from: (260.0, 180.0), to: (150.0, 235.0) }, Color::White),
+            mk(
+                Shape::Label {
+                    at: (480.0, 170.0),
+                    text: "1. Quick Selection (W) is highlighted in the left toolbar. I'll use it to select the blossoms.".into(),
+                },
+                Color::White,
+            ),
+            mk(Shape::Label { at: (640.0, 330.0), text: "Done: saved the file".into() }, Color::Green),
+        ];
+        let s = Surface::new(w as i32, h as i32).unwrap();
+        s.draw((0, 0, w as i32, h as i32), |c| {
+            c.fill_round_rect((0.0, 0.0, w as f32, h as f32), 0.0, 0x5B8FD9, 1.0);
+            render(c, &live, Instant::now(), (w as f32, h as f32));
+        });
+        let rgba: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap().save(std::env::var("OTTOMAN_OVERLAY_PNG").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_reply_grows_in_place_and_types_only_the_new_words() {
+        let now = Instant::now();
+        let mut a = ann(Shape::Label { at: (0.0, 0.0), text: String::new() }, now - Duration::from_secs(2), 10.0);
+        a.reply = true;
+        assert_eq!(a.shown(20, now), 20, "earlier words fully typed");
+        a.reveal = (now, 20);
+        assert_eq!(a.shown(60, now), 20, "new words start typing from where it was");
+        assert_eq!(a.shown(60, now + Duration::from_millis(440)), 40, "at a steady 22 ms a character");
+        assert!(a.dot(60, now + Duration::from_millis(500)) && !a.dot(60, now + Duration::from_secs(2)), "dot while typing, then gone");
+        assert!(reply_life("one two three") < reply_life(&"word ".repeat(40)), "longer replies stay longer");
+    }
+
+    /// Tests that touch the shared annotation list take this so they never interleave.
+    static SHARED: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn say_keeps_one_reply_and_grows_it() {
+        let _one = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let reply_text = || {
+            ANNOTATIONS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| a.reply)
+                .map(|a| match &a.shape {
+                    Shape::Label { text, .. } => text.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+        };
+        say("Opening");
+        say("Opening your inbox now.");
+        assert_eq!(reply_text(), "Opening your inbox now.");
+        say("Something else entirely");
+        assert_eq!(reply_text(), "Something else entirely", "a new turn replaces the old reply");
+        let long = format!("Something else entirely. {}", "more words here ".repeat(20));
+        say(&long);
+        let page = reply_text();
+        assert!(
+            page.chars().count() < long.chars().count() && long.trim_end().ends_with(page.as_str()) && page.starts_with("more"),
+            "a long reply turns the page: {page:?}"
+        );
+        assert_eq!(ANNOTATIONS.lock().unwrap().iter().filter(|a| a.reply).count(), 1, "one reply bubble at a time");
+        clear();
     }
 
     #[test]
     fn annotate_caps_and_clear_empties() {
+        let _one = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         clear();
         for i in 0..(MAX_ANNOTATIONS + 5) {
             annotate(Shape::Circle { centre: (i as f32, 0.0), radius: (10.0, 10.0) }, Color::Teal, 5.0);

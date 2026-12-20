@@ -79,8 +79,9 @@ pub fn declarations() -> Value {
 pub fn setup(model: &str, voice: &str, system: &str, handle: Option<&str>) -> Value {
     let mut gen_cfg = json!({
         "responseModalities": ["AUDIO"],
-        // Screens and pages are read by tools; HIGH keeps any image the model gets legible.
-        "mediaResolution": "MEDIA_RESOLUTION_HIGH",
+        // Pages are read by tools (refs and text); MEDIUM keeps screenshots readable at about half the context of
+        // HIGH, so live frames push the user's earlier instructions out of the sliding window less often.
+        "mediaResolution": "MEDIA_RESOLUTION_MEDIUM",
         "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } },
     });
     // Extended-thinking Live models refuse to start without a thinking level; MEDIUM keeps voice replies snappy.
@@ -194,7 +195,14 @@ enum Event {
     /// A reflex/macro finished running through Hands.
     ReflexDone(Box<ReflexDone>),
     Reconnect,
+    /// The model has been silent since a tool result: nudge it once if nothing else happened (token matches).
+    Nudge(u64, u64),
 }
+
+/// Live frames keep flowing this long after a tool ends, so the model sees the result land (pages load late).
+const FRAME_GRACE: Duration = Duration::from_millis(3500);
+/// Silence after a tool result, during a task, before the model is nudged once to continue or wrap up.
+const NUDGE_AFTER: Duration = Duration::from_secs(8);
 
 /// Starts the session actor; send it `Command`s.
 pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
@@ -248,6 +256,8 @@ pub fn start(mut d: Deps) -> mpsc::UnboundedSender<Command> {
             started: Instant::now(),
             task_active,
             perception_active,
+            tool_ended: None,
+            nudge_seq: 0,
         };
         while let Some(e) = ev_rx.recv().await {
             s.on(e).await;
@@ -302,7 +312,7 @@ struct Batch {
 
 struct Session {
     d: Deps,
-    /// Ottoman's words in the current turn, for the orb caption.
+    /// Ottoman's words in the current turn, for the reply bubble.
     spoken: String,
     ev: mpsc::UnboundedSender<Event>,
     out: Option<mpsc::UnboundedSender<Message>>,
@@ -344,6 +354,10 @@ struct Session {
     task_active: Arc<AtomicBool>,
     /// Shared with the frame streamer: true while perception deltas may flow (task/turn active).
     perception_active: Arc<AtomicBool>,
+    /// When the last tool finished, for the live-frame grace period.
+    tool_ended: Option<Instant>,
+    /// Bumped by anything the model or user says; a nudge fires only if it is unchanged.
+    nudge_seq: u64,
 }
 
 /// Consumes perception deltas: coalesces/rate-limits them, re-checks safety per batch (content-bearing
@@ -422,10 +436,15 @@ fn spawn_frame_streamer(d: &Deps, ev: mpsc::UnboundedSender<Event>, task_active:
         let mut diff = crate::frames::DiffGate::new();
         let mut screen_diff = crate::frames::DiffGate::new();
         let mut was_active = false;
+        let mut last_on: Option<Instant> = None;
         let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(crate::frames::FRAME_INTERVAL_MS)).await;
-            let active = task_active.load(Ordering::SeqCst);
+            // A tool running, or one that just ended (grace), so the model sees its result land.
+            if task_active.load(Ordering::SeqCst) {
+                last_on = Some(Instant::now());
+            }
+            let active = last_on.is_some_and(|t| t.elapsed() < FRAME_GRACE);
             if was_active && !active {
                 crate::metrics::frames(diff.sent, diff.skipped);
                 tracing::info!("timing: live frames sent {} skipped {} (unchanged)", diff.sent, diff.skipped);
@@ -597,8 +616,12 @@ fn speech_is_request(pending_approval: bool, recently_answered: bool, text: &str
 impl Session {
     /// Publishes whether computer work is running, for the frame streamer. Call after anything that starts or
     /// ends a tool.
-    fn refresh_active(&self) {
-        self.task_active.store(!self.scheduler.is_empty(), Ordering::SeqCst);
+    fn refresh_active(&mut self) {
+        let busy = !self.scheduler.is_empty();
+        if !busy && self.task_active.load(Ordering::SeqCst) {
+            self.tool_ended = Some(Instant::now());
+        }
+        self.task_active.store(busy, Ordering::SeqCst);
         self.refresh_perception();
     }
 
@@ -834,6 +857,7 @@ impl Session {
             }
             if !responses.is_empty() {
                 self.send(json!({ "toolResponse": { "functionResponses": responses } }));
+                self.arm_nudge();
             }
             if !drained {
                 return;
@@ -973,8 +997,15 @@ impl Session {
                     // The scheduler kept computer work out, so the scope is read from settled state and
                     // the exact-action grant binds to where the work will happen.
                     let summary = args["summary"].as_str().unwrap_or("").to_string();
-                    let scope = hands.lock().await.scope_now().await;
-                    let ok = gate.confirm(&summary, scope).await;
+                    let (scope, target) = {
+                        let mut h = hands.lock().await;
+                        let target = match crate::tools::target_ref(&args["target"]) {
+                            Some(r) => h.click_target(r).await,
+                            None => None,
+                        };
+                        (h.scope_now().await, target)
+                    };
+                    let ok = gate.confirm_for(&summary, scope, target).await;
                     (
                         json!({ "approved": ok, "output": if ok { "User approved. Do the action now." } else { "User declined. Do not do it; ask what to do instead." } }),
                         None,
@@ -1065,9 +1096,45 @@ impl Session {
         }));
     }
 
+    /// After a tool result, waits for the model; if it says nothing for `NUDGE_AFTER`, `nudge` asks it once to
+    /// go on. Live models sometimes go quiet after a result, which looks like a hang.
+    fn arm_nudge(&mut self) {
+        self.nudge_seq += 1;
+        let (ev, epoch, token) = (self.ev.clone(), self.epoch, self.nudge_seq);
+        tokio::spawn(async move {
+            tokio::time::sleep(NUDGE_AFTER).await;
+            let _ = ev.send(Event::Nudge(epoch, token));
+        });
+    }
+
+    fn nudge(&mut self, epoch: u64, token: u64) {
+        let task = self.d.tasks.lock().map(|t| t.is_active()).unwrap_or(false);
+        if epoch != self.epoch
+            || token != self.nudge_seq
+            || !task
+            || !self.setup
+            || self.out.is_none()
+            || self.muted
+            || self.d.abort.stopped()
+            || !self.scheduler.is_empty()
+            || self.d.approvals.pending().is_some()
+        {
+            return;
+        }
+        self.nudge_seq += 1;
+        tracing::info!("model silent {} s after a tool result; nudging it to continue", NUDGE_AFTER.as_secs());
+        self.send(json!({ "clientContent": {
+            "turns": [{ "role": "user", "parts": [{ "text": "[status] The last tool result is in. Continue the task with your next step, or, if it is done, tell the user briefly. Safety rules are unchanged." }] }],
+            "turnComplete": true
+        } }));
+    }
+
     async fn on(&mut self, e: Event) {
         match e {
-            Event::Cmd(c) => self.command(c).await,
+            Event::Cmd(c) => {
+                self.nudge_seq += 1;
+                self.command(c).await
+            }
             Event::Opened(epoch, out) => {
                 if epoch != self.epoch {
                     let _ = out.send(Message::Close(None));
@@ -1084,6 +1151,7 @@ impl Session {
                     self.d.ui.toast(format!("Cannot reach Gemini: {err}"));
                 }
             }
+            Event::Nudge(epoch, token) => self.nudge(epoch, token),
             Event::Server(epoch, v) => {
                 if epoch == self.epoch {
                     self.server(v);
@@ -1092,7 +1160,8 @@ impl Session {
             Event::Closed(epoch, reason) => self.closed(epoch, reason),
             Event::LiveFrame(jpeg) => {
                 // Re-check at send time: never while idle, stopped, muted, or without a live session.
-                if self.setup && self.out.is_some() && !self.muted && !self.d.abort.stopped() && self.task_active.load(Ordering::SeqCst) {
+                let recent = self.task_active.load(Ordering::SeqCst) || self.tool_ended.is_some_and(|t| t.elapsed() < FRAME_GRACE);
+                if self.setup && self.out.is_some() && !self.muted && !self.d.abort.stopped() && recent {
                     let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                     self.send(json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } }));
                 }
@@ -1161,11 +1230,10 @@ impl Session {
                     return; // the model cancelled it; its slot already resolved silently
                 }
                 tracing::info!("tool {name} -> {response}");
-                // Light narration for reversible work: the caption says what just happened; after an edit it
-                // names the undo, so tight safety never feels like silence.
-                if response["success"] == true {
-                    let undo = matches!(name.as_str(), "edit_document" | "type_text" | "app_type");
-                    self.d.ui.send(UiEvent::Caption(format!("{} — done{}", crate::orb::step_label(&name), if undo { ". Say \"undo\" to revert" } else { "" })));
+                // The pill already shows the step and its number; after an edit the caption names the undo,
+                // so tight safety never feels like silence. No "done" caption per step: it buried speech.
+                if response["success"] == true && matches!(name.as_str(), "edit_document" | "type_text" | "app_type") {
+                    self.d.ui.send(UiEvent::Caption("Say \u{201c}undo\u{201d} to revert".into()));
                 }
                 let seq = self.batches.iter().find(|b| b.slots.iter().any(|s| s.id == id)).map(|b| b.seq);
                 if let Some(seq) = seq {
@@ -1336,7 +1404,6 @@ impl Session {
                     let _ = c.save();
                 }
                 crate::pointer::set_speed(speed);
-                crate::orb::set(|l| l.speed = speed);
                 return self.reflex_done(ReflexDone {
                     label: hit.label,
                     ok: true,
@@ -1482,6 +1549,9 @@ impl Session {
 
     fn server(&mut self, v: Value) {
         let p = parse(&v);
+        if p.model_text.is_some() || !p.audio.is_empty() || !p.calls.is_empty() || p.user_text.is_some() || p.interrupted {
+            self.nudge_seq += 1;
+        }
         if p.setup_complete {
             self.setup = true;
             self.failures = 0;
@@ -1557,7 +1627,8 @@ impl Session {
                 tracing::info!("ottoman: {t}");
                 self.transcript.model(t);
                 self.spoken.push_str(t);
-                self.d.ui.send(UiEvent::Caption(tail(&self.spoken, 90)));
+                // Skydive-style: the words appear as a bubble where Ottoman is working, not in the orb.
+                crate::overlay::say(&self.spoken);
             }
             for a in &p.audio {
                 self.d.audio.play(a);
@@ -1725,27 +1796,9 @@ impl Session {
     }
 }
 
-/// The last `n` characters of `s`, cut at a word, with "…" in front when shortened: the latest words of a reply.
-fn tail(s: &str, n: usize) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = s.chars().count();
-    if count <= n {
-        return s;
-    }
-    let cut: String = s.chars().skip(count - n).collect();
-    let cut = cut.split_once(' ').map(|(_, rest)| rest).unwrap_or(&cut);
-    format!("…{cut}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn caption_keeps_the_latest_words() {
-        assert_eq!(tail("Hi there", 90), "Hi there");
-        assert_eq!(tail("one two three four five", 10), "…four five");
-    }
 
     #[test]
     fn declares_memory_tools_and_no_legacy_act() {

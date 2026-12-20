@@ -182,7 +182,6 @@ fn main() {
         ottoman::desktop::set_background(c.background_input);
         (c.orb, c.orb_x.zip(c.orb_y))
     };
-    orb::set(|l| l.speed = cfg.lock().unwrap().speed);
     if show_orb && let Err(e) = orb::show(audio.clone(), orb_at, orb_tx) {
         tracing::warn!("{e}");
     }
@@ -200,7 +199,7 @@ fn main() {
         }
         settings::pump();
         // Paused-by-you: the user is holding mouse/keyboard while Ottoman wants to act.
-        orb::set(|l| l.paused = !takeover.wait_needed().is_zero());
+        orb::set(|l| l.paused = ottoman::input::held());
         while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
             if e.id == type_key.id() {
                 if e.state == HotKeyState::Pressed {
@@ -276,17 +275,6 @@ fn main() {
                     let _ = c.save();
                 }
                 orb::OrbEvent::TextInput => panel::show_input(&panel_tx),
-                orb::OrbEvent::CycleSpeed => {
-                    let mut c = cfg.lock().unwrap();
-                    let i = ottoman::motion::Speed::ALL.iter().position(|s| *s == c.speed).unwrap_or(1);
-                    c.speed = ottoman::motion::Speed::ALL[(i + 1) % 3];
-                    let speed = c.speed;
-                    let _ = c.save();
-                    drop(c);
-                    ottoman::pointer::set_speed(speed);
-                    orb::set(|l| l.speed = speed);
-                    tray.status(&format!("Speed: {}", speed.label()));
-                }
             }
         }
         while let Ok(e) = panel_rx.try_recv() {
@@ -322,13 +310,13 @@ fn main() {
                         l.approval = true;
                         l.caption(&prompt.summary);
                     });
-                    // Anchored review card at the target; orb/tray/voice remain as fallbacks.
-                    panel::show_card(&prompt, &panel_tx);
+                    // Approval bubble at the target; pill/tray/voice remain as fallbacks.
+                    ottoman::approval::show(&prompt, &panel_tx);
                 }
                 UiEvent::Approval(None) => {
                     tray.approval(false);
                     orb::set(|l| l.approval = false);
-                    panel::hide_card();
+                    ottoman::approval::hide();
                 }
             }
         }

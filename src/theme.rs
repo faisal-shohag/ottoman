@@ -18,6 +18,16 @@ pub const INK: u32 = 0xF8FAFC;
 pub const MUTED: u32 = 0x94A3B8;
 /// Switch/track colour when off.
 pub const OFF: u32 = 0x334155;
+/// On-screen marks, Skydive-style: neutral and content-first. Ottoman's pointer dot and the ink on
+/// light bubbles; the near-white paper of reply/label bubbles.
+pub const DOT: u32 = 0x111111;
+pub const PAPER: u32 = 0xF7F7F8;
+/// Light surfaces (Skydive-style Settings, pill and bubbles): page, side rail, hairline, field, quiet text.
+pub const PAGE: u32 = 0xF5F5F7;
+pub const RAIL: u32 = 0xECECF0;
+pub const HAIR: u32 = 0xE2E2E7;
+pub const WELL: u32 = 0xF1F1F4;
+pub const QUIET: u32 = 0x5F6673;
 /// Semantic accents (approval amber, error red) — sparing, never the brand.
 pub const AMBER: u32 = 0xF59E0B;
 pub const RED: u32 = 0xEF4444;
@@ -66,6 +76,15 @@ mod tests {
         assert!(contrast(MUTED, CARD) > 4.5, "secondary text {}", contrast(MUTED, CARD));
         assert!(contrast(0xFFFFFF, TEAL_DARK) > 4.5, "white on primary button");
         assert!(contrast(TEAL_BRIGHT, BG) > 4.5, "accent label on glass");
+    }
+
+    #[test]
+    fn text_is_readable_on_light_surfaces() {
+        for bg in [PAGE, RAIL, WELL, 0xFFFFFF] {
+            assert!(contrast(DOT, bg) > 12.0, "primary text on {bg:06X}");
+            assert!(contrast(QUIET, bg) > 4.5, "secondary text on {bg:06X}: {}", contrast(QUIET, bg));
+        }
+        assert!(contrast(0xFFFFFF, DOT) > 12.0, "white on the black Save button");
     }
 
     #[test]

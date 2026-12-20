@@ -704,6 +704,16 @@ impl Web {
     }
 
     async fn press_key(&self, combo: &str) -> Result<(), String> {
+        let (down, up) = key_events(combo);
+        self.b.send("Input.dispatchKeyEvent", down).await?;
+        self.b.race_dialog(self.b.send("Input.dispatchKeyEvent", up)).await?;
+        Ok(())
+    }
+}
+
+/// CDP keyDown/keyUp events for a combo like "Control+a", "Escape" or "F2".
+fn key_events(combo: &str) -> (Value, Value) {
+    {
         let mut parts: Vec<&str> = combo.split('+').collect();
         let key = parts.pop().unwrap_or("");
         let mods = parts.iter().fold(0u8, |m, p| {
@@ -715,30 +725,39 @@ impl Web {
                 _ => 0,
             }
         });
-        let known: Option<(&str, u32, Option<&str>)> = match key {
-            "Enter" => Some(("Enter", 13, Some("\r"))),
-            "Tab" => Some(("Tab", 9, None)),
-            "Escape" => Some(("Escape", 27, None)),
-            "Backspace" => Some(("Backspace", 8, None)),
-            "Delete" => Some(("Delete", 46, None)),
-            "ArrowUp" => Some(("ArrowUp", 38, None)),
-            "ArrowDown" => Some(("ArrowDown", 40, None)),
-            "ArrowLeft" => Some(("ArrowLeft", 37, None)),
-            "ArrowRight" => Some(("ArrowRight", 39, None)),
-            "PageUp" => Some(("PageUp", 33, None)),
-            "PageDown" => Some(("PageDown", 34, None)),
-            "Home" => Some(("Home", 36, None)),
-            "End" => Some(("End", 35, None)),
-            "Space" => Some((" ", 32, Some(" "))),
-            "VolumeUp" => Some(("AudioVolumeUp", 175, None)),
-            "VolumeDown" => Some(("AudioVolumeDown", 174, None)),
-            "VolumeMute" => Some(("AudioVolumeMute", 173, None)),
-            "MediaPlayPause" => Some(("MediaPlayPause", 179, None)),
+        // Model-written names vary in case and spelling ("escape", "Esc"). No "Return" alias: `press` gates
+        // Enter by name, and an alias would slip past that check.
+        let known: Option<(&str, u32, Option<&str>)> = match key.to_ascii_lowercase().as_str() {
+            "enter" => Some(("Enter", 13, Some("\r"))),
+            "tab" => Some(("Tab", 9, None)),
+            "escape" | "esc" => Some(("Escape", 27, None)),
+            "backspace" => Some(("Backspace", 8, None)),
+            "delete" | "del" => Some(("Delete", 46, None)),
+            "arrowup" | "up" => Some(("ArrowUp", 38, None)),
+            "arrowdown" | "down" => Some(("ArrowDown", 40, None)),
+            "arrowleft" | "left" => Some(("ArrowLeft", 37, None)),
+            "arrowright" | "right" => Some(("ArrowRight", 39, None)),
+            "pageup" => Some(("PageUp", 33, None)),
+            "pagedown" => Some(("PageDown", 34, None)),
+            "home" => Some(("Home", 36, None)),
+            "end" => Some(("End", 35, None)),
+            "space" | " " => Some((" ", 32, Some(" "))),
+            "volumeup" => Some(("AudioVolumeUp", 175, None)),
+            "volumedown" => Some(("AudioVolumeDown", 174, None)),
+            "volumemute" => Some(("AudioVolumeMute", 173, None)),
+            "mediaplaypause" => Some(("MediaPlayPause", 179, None)),
             _ => None,
         };
-        let (k, code, text) = match known {
-            Some((k, c, t)) => (k.to_string(), c, t.map(String::from)),
-            None => (key.to_string(), key.to_uppercase().chars().next().map(|c| c as u32).unwrap_or(0), (mods & !8 == 0).then(|| key.to_string())),
+        let fkey = key.strip_prefix(['F', 'f']).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=12).contains(n));
+        let (k, code, text) = match (known, fkey) {
+            (Some((k, c, t)), _) => (k.to_string(), c, t.map(String::from)),
+            (None, Some(n)) => (format!("F{n}"), 111 + n, None),
+            // CDP rejects multi-character `text`, so only a single character types anything.
+            _ => (
+                key.to_string(),
+                key.to_uppercase().chars().next().map(|c| c as u32).unwrap_or(0),
+                (mods & !8 == 0 && key.chars().count() == 1).then(|| key.to_string()),
+            ),
         };
         let code_name = if key.chars().count() == 1 { format!("Key{}", key.to_uppercase()) } else { k.clone() };
         let mut down = json!({ "type": if text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": k, "code": code_name, "windowsVirtualKeyCode": code, "modifiers": mods });
@@ -749,16 +768,12 @@ impl Web {
         if mods & 2 != 0 && key.eq_ignore_ascii_case("v") {
             down["commands"] = json!(["paste"]);
         }
-        self.b.send("Input.dispatchKeyEvent", down).await?;
-        self.b
-            .race_dialog(
-                self.b
-                    .send("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k, "code": code_name, "windowsVirtualKeyCode": code, "modifiers": mods })),
-            )
-            .await?;
-        Ok(())
+        let up = json!({ "type": "keyUp", "key": k, "code": code_name, "windowsVirtualKeyCode": code, "modifiers": mods });
+        (down, up)
     }
+}
 
+impl Web {
     /// Describes what pressing Enter in the focused field would do, if that is risky: submit a form whose submit
     /// button is risky, or send from a text box outside a form (social sites post on Enter). Search boxes are exempt.
     async fn risky_enter(&self) -> Result<String, String> {
@@ -785,8 +800,36 @@ impl Web {
         })
     }
 
-    async fn gate(&self, gate: &Gate, action: &str, regex_hit: bool, frame: Option<&[u8]>) -> Option<String> {
-        self.gate_ctx(gate, action, regex_hit, frame).await
+    /// When Enter would submit the focused field's form but the browser's own validation will block it (required
+    /// fields still empty or invalid), the labels of those fields. Enter there submits nothing, so Ottoman skips
+    /// it instead of asking the user to approve a submit that cannot happen.
+    async fn incomplete_form(&self) -> Option<String> {
+        let v = self
+            .eval(
+                "(() => { const f = document.activeElement?.form; if (!f || f.noValidate || f.checkValidity()) return null;
+                 return [...f.elements].filter(e => e.willValidate && !e.validity.valid)
+                   .map(e => (e.labels?.[0]?.innerText || e.getAttribute('aria-label') || e.name || e.placeholder || e.type || '').trim())
+                   .filter(Boolean).slice(0, 5).join(', ') || 'some fields'; })()",
+            )
+            .await
+            .ok()?;
+        v.as_str().map(str::to_string)
+    }
+
+    async fn gate(&mut self, gate: &Gate, action: &str, regex_hit: bool, frame: Option<&[u8]>) -> Option<String> {
+        // Keys act on the focused field: anchor the review card there, not at wherever the pointer last was.
+        let at = self
+            .eval("(() => { const r = document.activeElement?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()")
+            .await;
+        if let Ok(v) = at
+            && let (Some(x), Some(y)) = (v[0].as_f64(), v[1].as_f64())
+            && let Ok((ox, oy, dpr)) = self.viewport_origin().await
+        {
+            gate.set_anchor(Some(((ox + x * dpr).round() as i32, (oy + y * dpr).round() as i32)));
+        }
+        let out = self.gate_ctx(gate, action, regex_hit, frame).await;
+        gate.set_anchor(None);
+        out
     }
 
     // --- actions ------------------------------------------------------------------------------------------------
@@ -804,6 +847,18 @@ impl Web {
     pub async fn back(&mut self) -> Result<String, String> {
         self.b.send("Runtime.evaluate", json!({ "expression": "history.back()" })).await?;
         self.after("Went back.".into(), None).await
+    }
+
+    /// The gate text a click on `r` is checked with (same label as `click`) and its screen point, so an
+    /// approval can be bound to it.
+    pub async fn click_target(&mut self, r: usize) -> Result<(String, (i32, i32)), String> {
+        let info = self.call(r, CLICK_INFO, vec![json!(safety::RISKY.as_str().trim_start_matches("(?i)"))]).await?;
+        let label = info["label"].as_str().unwrap_or("");
+        let b = self.rect(r).await?;
+        let (fx, fy) = (info["fx"].as_f64().unwrap_or(0.5), info["fy"].as_f64().unwrap_or(0.5));
+        let (ox, oy, dpr) = self.viewport_origin().await?;
+        let pt = ((ox + (b.x + b.w * fx) * dpr).round() as i32, (oy + (b.y + b.h * fy) * dpr).round() as i32);
+        Ok((format!("Click \"{label}\""), pt))
     }
 
     pub async fn click(&mut self, gate: &Gate, r: usize, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
@@ -939,7 +994,7 @@ impl Web {
         let Some(action) = self.result_note.take() else { return };
         if let Ok((ox, oy, dpr)) = self.viewport_origin().await {
             let at = ((ox + x * dpr) as f32, (oy + y * dpr) as f32);
-            crate::overlay::annotate(crate::overlay::Shape::Label { at, text: format!("Done: {action}") }, crate::overlay::Color::Teal, 3.5);
+            crate::overlay::annotate(crate::overlay::Shape::Label { at, text: format!("Done: {action}") }, crate::overlay::Color::White, 3.5);
         }
     }
 
@@ -1039,7 +1094,9 @@ impl Web {
             }
         }
         let mut note = format!("Typed into {r}.");
-        if enter {
+        if enter && let Some(missing) = self.incomplete_form().await {
+            note += &format!(" Did not press Enter: the form cannot submit yet (still empty or invalid: {missing}). Fill those, then submit once.");
+        } else if enter {
             let action = self.risky_enter().await?;
             if let Some(declined) = self.gate(gate, if action.is_empty() { "Press Enter" } else { &action }, !action.is_empty(), frame).await {
                 return Ok(format!("{note} {declined}"));
@@ -1061,6 +1118,9 @@ impl Web {
 
     pub async fn press(&mut self, gate: &Gate, key: &str, frame: Option<&[u8]>) -> Result<String, String> {
         if key.eq_ignore_ascii_case("enter") {
+            if let Some(missing) = self.incomplete_form().await {
+                return Ok(format!("Did not press Enter: the form cannot submit yet (still empty or invalid: {missing}). Fill those, then submit once."));
+            }
             let action = self.risky_enter().await?;
             if let Some(declined) = self.gate(gate, if action.is_empty() { "Press Enter" } else { &action }, !action.is_empty(), frame).await {
                 return Ok(declined);
@@ -1345,6 +1405,20 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_names_never_send_multi_char_text() {
+        for (combo, key, vk) in [("escape", "Escape", 27), ("Esc", "Escape", 27), ("F2", "F2", 113), ("arrowleft", "ArrowLeft", 37)] {
+            let (down, up) = key_events(combo);
+            assert_eq!((down["key"].as_str(), down["windowsVirtualKeyCode"].as_u64()), (Some(key), Some(vk)), "{combo}");
+            assert!(down.get("text").is_none() && up["type"] == "keyUp", "{combo}");
+        }
+        assert_eq!(key_events("a").0["text"], "a");
+        assert_eq!(key_events("Enter").0["text"], "\r");
+        // An unknown word (the model meant to type it) is a key name, never typed text CDP would reject.
+        assert!(key_events("HOMEPAGE").0.get("text").is_none());
+        assert!(key_events("Control+v").0["commands"].is_array());
+    }
 
     #[test]
     fn normalizes_urls() {
