@@ -29,8 +29,20 @@ impl Decider {
     }
 
     pub fn with_url(key: String, model: String, url: String) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap_or_default();
+        // A stalled connect (a dead IPv6 route, a cold TLS handshake) fails fast and is retried once, instead of
+        // eating the whole 8 s and turning into an ask.
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(8)).connect_timeout(Duration::from_secs(3)).build().unwrap_or_default();
         Self { http, key, model, url }
+    }
+
+    /// Opens the connection in the background so the first real check does not pay DNS + TLS (needs a tokio runtime).
+    pub fn warm(&self) {
+        let (http, url) = (self.http.clone(), self.url.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = http.head(&url).send().await;
+            });
+        }
     }
 
     /// P(yes) for one yes/no question about `input`.
@@ -43,7 +55,12 @@ impl Decider {
 
     async fn yes_inner(&self, input: &[Input<'_>], question: &str) -> Result<f64, String> {
         let body = request(&self.model, input, question);
-        let res = self.http.post(&self.url).header("x-goog-api-key", &self.key).json(&body).send().await.map_err(|e| e.to_string())?;
+        let send = || self.http.post(&self.url).header("x-goog-api-key", &self.key).json(&body).send();
+        let res = match send().await {
+            Err(e) if e.is_connect() => send().await,
+            r => r,
+        }
+        .map_err(|e| e.to_string())?;
         let status = res.status();
         let v: Value = res.json().await.map_err(|e| e.to_string())?;
         if !status.is_success() {

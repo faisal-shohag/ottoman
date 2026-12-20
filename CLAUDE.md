@@ -21,8 +21,9 @@ pwsh scripts/release.ps1 0.3.0  # on clean main: bump Cargo.toml/lock, commit, t
 
 The demo site records every submit: `GET /api/log` shows what the agent sent, and `DELETE /api/log` clears it.
 
-`tests/e2e.rs` has five tests, all `#[ignore]`. They run scripted executor commands through `Hands`, with no models in the loop except in `e2e_gemini`, and check results independently. `tests/benchmark.rs` (also ignored) is the fixed latency/experience benchmark over the demo site; per-task `timing: task {...}` JSON summaries come from `metrics.rs`.
+`tests/e2e.rs` has six tests, all `#[ignore]`. They run scripted executor commands through `Hands`, with no models in the loop except in `e2e_gemini`, and check results independently. `tests/benchmark.rs` (also ignored) is the fixed latency/experience benchmark over the demo site; per-task `timing: task {...}` JSON summaries come from `metrics.rs`.
 - `e2e_demo`: demo log.
+- `e2e_mail`: `demo/public/mail.html` (mail-client gating: opening a message or an empty Reply asks nothing, Enter in a multi-line body is not pressed, Send and a Reply next to composed text ask).
 - `e2e_calculator`: `tests/uia.ps1`. It refuses to run if Calculator is already open, because it closes Calculator at the end.
 - `e2e_paint`: `tests/uia.ps1` (and a window capture for pixels). Resizes Paint's canvas, draws with the pencil, types text with the Text tool and confirms Ottoman's pointer stays visible at rest. It refuses to run if Paint is already open, because it closes Paint at the end.
 - `e2e_excalidraw`: no models; draws a "How an LLM works" flow diagram on excalidraw.com with rectangles, bound arrows and text through browser commands, then checks the saved scene and a screenshot over a second CDP connection. Needs internet.
@@ -89,7 +90,8 @@ Single crate: the library in `src/lib.rs`, the binary in `src/main.rs`. The flow
 - **Grant:** the model calls `confirm_action` first and the user approves by notification, tray or voice. The grant holds for 60 s, one action, bound to the exact action text + scope (page URL or `app:<hwnd>`); a changed action asks again.
 - **Label gates:** `Gate::check` asks independently when a label matches `RISKY` (web) or `app_risky` (apps; also Enter in a window with a `SENDS` button, and Shift+Delete).
   - If no regex matches, the decision model may still flag the action (p ≥ 0.5). It can only add asks, never remove them.
-  - Links are never gated.
+  - Links are never gated. On web pages the RISKY regex counts only on real controls or labels of six words or fewer (an email row previewing "please reply" is content), and a bare Reply/Comment button is risky only when text is composed next to it.
+  - `type_text` never presses Enter in a multi-line box (Gmail adds a line; chat apps send): it says so, and a send goes through the Send button or a gated `press_keys Enter`.
 - **Password fields** are hard-blocked: no typing, no value in snapshots or `read`, no screenshot while one is focused.
 - **Abort:** `hooks.rs` (WH_KEYBOARD_LL / WH_MOUSE_LL) detects Esc twice within 1 s. That aborts (`Abort` watch channel; `guard` cancels the current command within milliseconds), releases held keys, flushes speech and declines the pending approval. Any non-injected input marks `Takeover::touched`.
 - **Spoken answers:** a clear regex yes or no settles the pending approval at once; "no" wins over "yes"; hedges ("maybe", "not sure", "yes, but wait") stay pending. Decision-model errors ask rather than pass. Unclear speech goes to the decision model (yes at p ≥ 0.8). A repeated `confirm_action` for the exact same action and scope within 3 s of a yes reuses the pending grant instead of prompting again.

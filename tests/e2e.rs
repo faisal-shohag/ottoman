@@ -204,6 +204,40 @@ async fn e2e_demo() {
     assert!(log(&base).await.iter().all(|e| e["form"] != "checkout"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn e2e_mail() {
+    // Mail-client friction found driving Gmail: opening a message whose preview says "reply", or a Reply button that
+    // only opens a box, must not ask; Enter in a multi-line body is not pressed; Send and a Reply next to composed
+    // text still ask.
+    let addr = demo::serve(0).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let (_chrome, ws) = start_chrome().await;
+    let (mut h, asked) = hands(Some(ws), |_| true);
+    h.begin();
+    run(&mut h, &format!("navigate {base}/mail.html")).await;
+    let row = find(&mut h, "text", "Weekly sync").await;
+    let r = run(&mut h, &format!("click #{row}")).await;
+    assert!(asked.lock().unwrap().is_empty(), "opening a message asks nothing: {r} / {:?}", asked.lock().unwrap());
+    let reply = find(&mut h, "button", "Reply").await;
+    let r = run(&mut h, &format!("click #{reply}")).await;
+    assert!(asked.lock().unwrap().is_empty(), "an empty Reply only opens the box: {r}");
+    let body = find(&mut h, "textbox", "Message Body").await;
+    let r = run(&mut h, &format!("type #{body} \"Thanks, all good\" enter")).await;
+    assert!(r.contains("Did not press Enter"), "{r}");
+    assert!(asked.lock().unwrap().is_empty(), "{r}");
+    let reply = find(&mut h, "button", "Reply").await;
+    run(&mut h, &format!("click #{reply}")).await;
+    assert!(asked.lock().unwrap().iter().any(|s| s.contains("Reply")), "Reply next to composed text asks");
+    let send = find(&mut h, "button", "Send").await;
+    run(&mut h, &format!("click #{send}")).await;
+    assert!(asked.lock().unwrap().iter().any(|s| s.contains("Send")), "Send asks");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let l = log(&base).await;
+    let sent = l.iter().find(|e| e["form"] == "mail-reply").unwrap_or_else(|| panic!("no send: {l:?}"));
+    assert_eq!(sent["data"]["body"], "Thanks, all good");
+}
+
 fn uia(what: &str) -> String {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/uia.ps1"), what])
