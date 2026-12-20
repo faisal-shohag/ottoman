@@ -5,6 +5,9 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+### Fixed
+- Flaky CI tests: approval tests now wait for the prompt to register instead of sleeping a fixed time (a lost answer used to hang the suite), the abort test asserts cancellation with a timeout instead of a 200 ms wall-clock budget, and temp-dir/decider tests no longer depend on machine state. CI uploads the test log as an artifact on failure.
+
 ### Added
 - Per-task latency and experience metrics: every task logs one `timing: task {...}` JSON summary with per-stage time (perception, model, safety, action, verification), model round trips, tool calls, live frames sent/skipped, approvals asked/declined, time spent waiting on your approval, and interruptions — so "faster" and "feels human" are numbers. New fixed benchmark (`cargo test --test benchmark -- --ignored --nocapture --test-threads=1`): 10 scripted demo-site tasks plus desktop open/close rows, printing and saving a summary table.
 - `hover_element` and `wait_for` tools (the last two planner-only capabilities), so menus/tooltips and waiting for a page to settle work in the single-brain path.

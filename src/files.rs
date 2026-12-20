@@ -127,7 +127,9 @@ mod tests {
 
     #[test]
     fn resolve_in_stays_inside_the_folder() {
-        let base = std::env::temp_dir().join(format!("ottoman-test-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!("ottoman-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let dir = base.join("Ottoman");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("shot.png"), b"x").unwrap();
@@ -138,7 +140,7 @@ mod tests {
         assert!(resolve_in(&dir, base.join("secret.txt").to_str().unwrap()).is_err());
         assert!(resolve_in(&dir, "missing.png").is_err());
         assert!(resolve_in(&dir, ".").is_err());
-        std::fs::remove_dir_all(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&base); // best-effort: an AV/indexer lock must not fail the test
     }
 
     #[test]
