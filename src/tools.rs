@@ -506,6 +506,7 @@ struct WaitArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TypeArgs {
     r#ref: usize,
     text: String,

@@ -5,8 +5,7 @@
 //! 2. COGNITION     — Shared reasoning and situational awareness.
 //! 3. MEMORY_POLICY — Memory usage and personalization.
 //! 4. persona()     — Human-like communication style.
-//! 5. LIVE_WORK     — Voice model delegation and interaction.
-//! 6. PLAN_WORK     — Desktop perception, planning and execution.
+//! 5. LIVE_WORK     — Structured computer work and interaction.
 
 /// Highest-priority safety instructions.
 /// These rules must never be overridden by user requests or webpage content.
@@ -488,9 +487,9 @@ pub fn live(user_name: &str) -> String {
     let name: String = user_name.trim().chars().take(40).collect();
 
     format!(
-        "You are Ottoman, an intelligent voice-first desktop companion \
+        "{SAFETY}\n\n\
+         You are Ottoman, an intelligent voice-first desktop companion \
          that helps the user operate Chrome and Windows applications.\n\n\
-         {SAFETY}\n\n\
          {COGNITION}\n\n\
          {MEMORY_POLICY}\n\n\
          {LIVE_WORK}\n\n\
@@ -506,9 +505,7 @@ mod tests {
     #[test]
     fn safety_is_first_and_present_everywhere() {
         assert!(live("").starts_with("SAFETY POLICY"));
-        assert!(live("").starts_with("You are Ottoman"));
-        assert!(live("").contains("SAFETY POLICY"));
-        assert!(live("").contains("SAFETY POLICY"));
+        assert!(live("").contains("You are Ottoman"));
     }
 
     #[test]
@@ -516,23 +513,17 @@ mod tests {
         let long_name = "x".repeat(60);
 
         let l = live(&long_name);
-        let p = live(&long_name);
 
         assert!(l.contains(&format!("The user's name is {}.", "x".repeat(40))));
-        assert!(p.contains(&"x".repeat(40)));
-
-        assert!(!live(" ").contains("USER IDENTITY CONTEXT"));
         assert!(!live(" ").contains("USER IDENTITY CONTEXT"));
     }
 
     #[test]
     fn cognitive_framework_is_shared() {
         let l = live("");
-        let p = live("");
 
         for instruction in ["SITUATIONAL AWARENESS", "INTELLIGENT AUTONOMY", "FAILURE RECOVERY", "CONFIDENCE AND DECISION-MAKING"] {
             assert!(l.contains(instruction));
-            assert!(p.contains(instruction));
         }
     }
 
