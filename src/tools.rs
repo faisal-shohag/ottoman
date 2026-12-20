@@ -1552,7 +1552,9 @@ mod tests {
         let old = {
             let mut ws = h.workspace.lock().unwrap();
             let old = ws.record_view("view", None);
-            ws.invalidate_observation();
+            // A newer view supersedes the old one; refs from the old id are stale.
+            // (Invalidation alone no longer stales refs, so batched actions keep working.)
+            ws.record_view("newer view", None);
             old
         };
         let r = execute(&mut h, &tasks, &abort, "inspect_element", json!({ "ref": 1, "observation_id": old })).await;

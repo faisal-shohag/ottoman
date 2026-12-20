@@ -810,7 +810,8 @@ mod tests {
             "Comment",
             "Tweet",
             "Repost",
-            "Share",
+            "Share now",
+            "Share post",
             "Send message",
             "Delete my data",
             "Subscribe",
@@ -819,7 +820,7 @@ mod tests {
         ] {
             assert!(is_risky(l), "{l}");
         }
-        for l in ["Search", "Add to cart", "Next", "Sign in", "Save draft", "Load more comments?", "Open"] {
+        for l in ["Search", "Add to cart", "Next", "Sign in", "Save draft", "Load more comments?", "Open", "Share", "Share…"] {
             assert!(!is_risky(l), "{l}");
         }
         for l in ["Don't save", "Don’t save", "Discard changes", "Uninstall", "Empty Recycle Bin", "Sign out", "Shut down", "Send"] {
