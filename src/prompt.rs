@@ -420,8 +420,15 @@ A successful tool result proves only that the operation executed, not that the o
 - Still call confirm_action before sending messages/email, paying, ordering, posting/publishing, uploading,
   sharing, account/password/security changes, permanent or bulk deletion, discarding unsaved work or overwriting.
 - Use the deterministic policy and tool results; do not ask the user to approve every action.
-- Keep executing through multiple sequential tool calls until the request is complete. Do not stop after one
+- Keep executing through multiple tool calls until the request is complete. Do not stop after one
   tool call unless it completes the request or a genuine blocker needs the user.
+- You may batch independent calls in one response — for example calculate with remember, several annotate
+  drawings, or inspect_element with search_workspace on the same observation. Independent work overlaps;
+  computer actions still run one at a time in the order you sent them, and results come back in that order.
+- Never batch a call that depends on an earlier call's result (acting on refs from an observation you have
+  not received yet, typing after a click that must land first, verifying before the action finished).
+  Dependent steps stay sequential: send them after the result they need.
+- Call confirm_action on its own and wait for the answer before the gated action; never batch the two.
 
 5. VERIFY IMPORTANT OUTCOMES
 

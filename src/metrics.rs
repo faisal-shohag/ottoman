@@ -1,6 +1,7 @@
 //! Per-task latency and experience metrics: where the time goes (perception, model, safety, action,
 //! verification) and how the safety feels (approvals asked, interruptions, time waiting on the user).
-//! One task at a time, matching the serial tool worker; a summary JSON line is logged when a task ends.
+//! One task at a time; a summary JSON line is logged when a task ends. Stage times may overlap now that
+//! independent tool work pipelines around computer work, so stage sums can exceed wall time.
 
 use std::{
     sync::Mutex,
@@ -62,6 +63,12 @@ pub struct TaskMetrics {
     pub deltas_sent: u64,
     pub deltas_coalesced: u64,
     pub deltas_dropped: u64,
+    /// Tool pipelining: multi-call batches, widest batch, most calls running at once, and the estimated
+    /// wall time overlap saved (sum of call durations minus batch wall time, multi-call batches only).
+    pub batches: u64,
+    pub max_batch_size: u64,
+    pub max_parallel: u64,
+    pub overlap_saved_ms: u64,
 }
 
 impl TaskMetrics {
@@ -90,6 +97,8 @@ impl TaskMetrics {
             "approval_wait_ms": self.approval_wait_ms, "interruptions": self.interruptions,
             "frames_sent": self.frames_sent, "frames_skipped": self.frames_skipped,
             "deltas_sent": self.deltas_sent, "deltas_coalesced": self.deltas_coalesced, "deltas_dropped": self.deltas_dropped,
+            "batches": self.batches, "max_batch_size": self.max_batch_size,
+            "max_parallel": self.max_parallel, "overlap_saved_ms": self.overlap_saved_ms,
         })
     }
 }
@@ -151,6 +160,15 @@ pub fn perception(sent: u64, coalesced: u64, dropped: u64) {
         m.deltas_sent += sent;
         m.deltas_coalesced += coalesced;
         m.deltas_dropped += dropped;
+    });
+}
+/// One finished tool-call batch: its size, the scheduler's peak parallelism, and overlap saved.
+pub fn batch(size: u64, peak_parallel: u64, overlap_saved: Duration) {
+    with(|m| {
+        m.batches += u64::from(size > 1);
+        m.max_batch_size = m.max_batch_size.max(size);
+        m.max_parallel = m.max_parallel.max(peak_parallel);
+        m.overlap_saved_ms += overlap_saved.as_millis() as u64;
     });
 }
 pub fn frames(sent: u64, skipped: u64) {
@@ -217,6 +235,20 @@ mod tests {
         assert_eq!(s["wall_ms"], 2000);
         assert_eq!(s["approvals"], 1);
         assert_eq!(m.total_stage_ms(), 250);
+    }
+
+    #[test]
+    fn pipelining_stats_in_summary() {
+        let mut m = TaskMetrics::new("batch");
+        m.batches = 2;
+        m.max_batch_size = 3;
+        m.max_parallel = 4;
+        m.overlap_saved_ms = 350;
+        let s = m.summary("done", Duration::from_millis(1000));
+        assert_eq!(s["batches"], 2);
+        assert_eq!(s["max_batch_size"], 3);
+        assert_eq!(s["max_parallel"], 4);
+        assert_eq!(s["overlap_saved_ms"], 350);
     }
 
     #[test]
