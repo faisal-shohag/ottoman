@@ -1,0 +1,14 @@
+task | ok | total_ms | percept | model | safety | action | verify | trips | asks | note
+open index | yes | 1676 | 1501 | 0 | 0 | 175 | 0 | 0 | 0 | 
+open forms | yes | 1826 | 1802 | 0 | 0 | 23 | 0 | 0 | 0 | 
+open tricky form | yes | 406 | 359 | 0 | 0 | 46 | 0 | 0 | 0 | 
+open wizard | yes | 358 | 333 | 0 | 0 | 24 | 0 | 0 | 0 | 
+open login | yes | 354 | 329 | 0 | 0 | 24 | 0 | 0 | 0 | 
+open shop | yes | 1296 | 1265 | 0 | 0 | 30 | 0 | 0 | 0 | 
+open post | yes | 404 | 364 | 0 | 0 | 39 | 0 | 0 | 0 | 
+open dynamic | yes | 1526 | 1498 | 0 | 0 | 27 | 0 | 0 | 0 | 
+open data | yes | 1797 | 1771 | 0 | 0 | 25 | 0 | 0 | 0 | 
+open hard cases | yes | 379 | 345 | 0 | 0 | 33 | 0 | 0 | 0 | 
+open Notepad | yes | 1394 | 0 | 0 | 0 | 1394 | 0 | 0 | 0 | 
+open Calculator | yes | 1673 | 0 | 0 | 0 | 1673 | 0 | 0 | 0 | 
+12/12 succeeded, mean total 1090 ms, 0 approvals total
