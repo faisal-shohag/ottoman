@@ -885,7 +885,9 @@ impl Web {
     }
 
     pub async fn click(&mut self, gate: &Gate, r: usize, right: bool, double: bool, frame: Option<&[u8]>) -> Result<String, String> {
+        let t0 = Instant::now();
         let info = self.call(r, CLICK_INFO, vec![json!(safety::RISKY.as_str().trim_start_matches("(?i)"))]).await?;
+        let t_info = t0.elapsed().as_millis();
         let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
         let label = s("label");
         if !s("blocker").is_empty() {
@@ -898,13 +900,22 @@ impl Web {
         // The page script applies RISKY with context (real control or short label; Reply/Comment only when
         // something is composed); a plain "Share" still only opens a sheet.
         let risky = info["risky"].as_bool().unwrap_or(false) && !opens_share_dialog(&label);
-        if let Some(declined) = self.approach_gated(gate, gated, &format!("Click \"{label}\""), risky, frame, x, y, Some(b)).await? {
+        // A long label is content that names itself (an email row); its risk check is text-only (~0.5 s, cached)
+        // instead of sending the screenshot (~3-4 s). Short labels ("OK", "Continue") keep the picture: their
+        // meaning depends on the dialog around them.
+        let long = label.split_whitespace().count() > 6;
+        let check_frame = if long { None } else { frame };
+        if let Some(declined) = self.approach_gated(gate, gated, &format!("Click \"{label}\""), risky, check_frame, x, y, Some(b)).await? {
             return Ok(declined);
         }
+        let t_gate = t0.elapsed().as_millis();
         let before_sig = self.signature().await;
+        let t_sig = t0.elapsed().as_millis();
         // Vision checks cost seconds per click (5.4s median in the smoke test). Ref clicks on a known,
         // ordinary label are element-exact, so aim/change vision runs only for risky or unknown targets.
-        let check_vision = gate.vision_on() && (risky || label.trim().is_empty() || is_external(&format!("Click \"{label}\"")));
+        // Send-type words count on short labels only: a long label is content (an email row that says "replying").
+        let short = label.split_whitespace().count() <= 6;
+        let check_vision = gate.vision_on() && (risky || label.trim().is_empty() || (short && is_external(&format!("Click \"{label}\""))));
         let before_frame = if check_vision { self.frame_with_pointer().await.ok() } else { None };
         let aim_note = if check_vision { self.aim_check(gate, &format!("Click \"{label}\""), &format!("label \"{label}\""), (x, y)).await } else { None };
         if let Some(n) = &aim_note {
@@ -920,7 +931,9 @@ impl Web {
         } else {
             "Clicked"
         };
+        let t_input = t0.elapsed().as_millis();
         let mut out = self.after(format!("{kind} \"{label}\"{via}."), before_sig).await?;
+        tracing::debug!("timing: click info {t_info} gate {t_gate} sig {t_sig} input {t_input} settle {} ms", t0.elapsed().as_millis());
         self.note_result(x, y).await;
         if let Some(before) = before_frame
             && let Ok(after) = self.frame_with_pointer().await

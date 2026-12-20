@@ -35,12 +35,13 @@ impl Decider {
         Self { http, key, model, url }
     }
 
-    /// Opens the connection in the background so the first real check does not pay DNS + TLS (needs a tokio runtime).
+    /// Asks one trivial question in the background so the first real check does not pay DNS, TLS and the
+    /// service's cold start (about 2 s measured); needs a tokio runtime.
     pub fn warm(&self) {
-        let (http, url) = (self.http.clone(), self.url.clone());
+        let d = self.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = http.head(&url).send().await;
+                let _ = d.yes_inner(&[Input::Text("A button labelled OK.")], "Is this a button?").await;
             });
         }
     }
