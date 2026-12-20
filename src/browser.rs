@@ -193,10 +193,8 @@ fn no_tab(index: usize, tabs: &[crate::cdp::Tab]) -> String {
 /// Labels that affect other people or services (never automatic even in an editor).
 fn is_external(action: &str) -> bool {
     let a = action.to_lowercase();
-    if let Some(label) = a.split('"').nth(1) {
-        if opens_share_dialog(label) {
-            return false;
-        }
+    if a.split('"').nth(1).is_some_and(opens_share_dialog) {
+        return false;
     }
     [
         "send",
