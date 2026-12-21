@@ -1,5 +1,6 @@
-//! The approval bubble, Skydive-style: a near-white bubble at the target the action will land on, with the
-//! question, Cancel and Allow, and a countdown bar. Running out of time means no; hovering the bubble pauses
+//! The approval bubble: one compact near-white row at the target the action will land on — a tier dot, the
+//! exact action in full (never shortened: it is what the user approves), an icon-only Cancel (×) and Allow,
+//! and a hairline countdown. Running out of time means no; hovering the bubble pauses
 //! the countdown. Clicks count only from the user's real mouse (injected input — including Ottoman's own —
 //! is ignored) and only after the bubble has been up for a moment, so a click meant for the page cannot land
 //! on it. It never takes focus, so no key typed elsewhere answers it.
@@ -36,25 +37,23 @@ use crate::{
     d2d::{self, Canvas, Surface, Text},
     panel::PanelEvent,
     safety::{ApprovalPrompt, Tier},
-    theme::{DOT, PAPER},
+    theme::{AMBER, DOT, PAPER, QUIET},
 };
 
 /// Unanswered this long (not counting time hovered) means no.
 const TIMEOUT: f32 = 30.0;
 /// Clicks are ignored this long after the bubble appears: it can pop up under a cursor mid-click.
 const ARM: Duration = Duration::from_millis(500);
-/// Sizes at 96 DPI: bubble width, padding, corner radius, buttons, and the margin left for the shadow.
-const W: f32 = 360.0;
-const PAD: f32 = 18.0;
-const RADIUS: f32 = 18.0;
-const BTN_W: f32 = 92.0;
-const BTN_H: f32 = 36.0;
+/// Sizes at 96 DPI: padding, corner radius, the action text's widest line, buttons, and the shadow margin.
+const PAD: f32 = 12.0;
+const RADIUS: f32 = 14.0;
+const TEXT_W: f32 = 320.0;
+const TEXT_PX: f32 = 14.0;
+const DOT_W: f32 = 14.0;
+const BTN_H: f32 = 30.0;
+const ALLOW_W: f32 = 66.0;
+const GAP: f32 = 8.0;
 const MARGIN: f32 = 16.0;
-const HEAD_PX: f32 = 13.0;
-const TEXT_PX: f32 = 17.0;
-const MUTED: u32 = 0x6B7280;
-/// Dark amber: readable on the light paper, for the irreversible tier.
-const WARN: u32 = 0xB45309;
 const TICK_MS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,13 +73,15 @@ struct Layout {
 }
 
 impl Layout {
-    /// The layout for a summary `text_h` pixels tall at scale `k`.
-    fn new(k: f32, text_h: f32) -> Layout {
-        let (m, pad) = (MARGIN * k, PAD * k);
-        let (w, h) = (W * k, pad + 18.0 * k + 6.0 * k + text_h + 16.0 * k + BTN_H * k + pad);
-        let y = m + h - pad - BTN_H * k;
-        let allow = (m + w - pad - BTN_W * k, y, BTN_W * k, BTN_H * k);
-        let cancel = (allow.0 - 8.0 * k - BTN_W * k, y, BTN_W * k, BTN_H * k);
+    /// The layout for an action text `text` (w, h) pixels at scale `k`: one row, as wide as the text needs, the
+    /// buttons centred on the right.
+    fn new(k: f32, text: (f32, f32)) -> Layout {
+        let (m, pad, btn) = (MARGIN * k, PAD * k, BTN_H * k);
+        let w = pad + DOT_W * k + text.0 + GAP * 1.5 * k + btn + GAP * 0.75 * k + ALLOW_W * k + pad;
+        let h = text.1.max(btn) + 2.0 * pad;
+        let y = m + (h - btn) / 2.0;
+        let allow = (m + w - pad - ALLOW_W * k, y, ALLOW_W * k, btn);
+        let cancel = (allow.0 - GAP * 0.75 * k - btn, y, btn, btn);
         Layout { k, bubble: (m, m, w, h), cancel, allow }
     }
 
@@ -134,7 +135,6 @@ struct State {
     last: Instant,
     remaining: f32,
     summary: Option<Text>,
-    heading: String,
     irreversible: bool,
     layout: Layout,
     at: (i32, i32),
@@ -191,9 +191,8 @@ fn window() -> Option<HWND> {
             last: Instant::now(),
             remaining: TIMEOUT,
             summary: None,
-            heading: String::new(),
             irreversible: false,
-            layout: Layout::new(k, TEXT_PX * k),
+            layout: Layout::new(k, (TEXT_W * k, TEXT_PX * 1.4 * k)),
             at: (0, 0),
             surface: None,
             press: None,
@@ -207,8 +206,8 @@ fn window() -> Option<HWND> {
 pub fn show(prompt: &ApprovalPrompt, events: &mpsc::Sender<PanelEvent>) {
     let Some(hwnd) = window() else { return };
     let k = d2d::scale();
-    let summary = d2d::text(&prompt.summary, TEXT_PX * k, d2d::DWRITE_FONT_WEIGHT_REGULAR, (W - 2.0 * PAD) * k);
-    let layout = Layout::new(k, summary.as_ref().map_or(TEXT_PX * 1.4 * k, |t| t.h));
+    let summary = d2d::text(&prompt.summary, TEXT_PX * k, d2d::DWRITE_FONT_WEIGHT_MEDIUM, TEXT_W * k);
+    let layout = Layout::new(k, summary.as_ref().map_or((TEXT_W * k, TEXT_PX * 1.4 * k), |t| (t.w.ceil(), t.h)));
     let anchor = prompt.anchor.unwrap_or_else(crate::pointer::target);
     // SAFETY: plain metric queries.
     let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -219,7 +218,6 @@ pub fn show(prompt: &ApprovalPrompt, events: &mpsc::Sender<PanelEvent>) {
         s.last = Instant::now();
         s.remaining = TIMEOUT;
         s.summary = summary;
-        s.heading = prompt.tier.heading().to_string();
         s.irreversible = prompt.tier == Tier::Irreversible;
         s.layout = layout;
         s.at = at;
@@ -342,8 +340,6 @@ fn render() {
         let Some(surface) = s.surface.as_ref() else { return false };
         let frame = Frame {
             layout: s.layout,
-            heading: &s.heading,
-            seconds: s.remaining.ceil() as u32,
             irreversible: s.irreversible,
             summary: s.summary.as_ref(),
             left: s.remaining / TIMEOUT,
@@ -363,8 +359,6 @@ fn render() {
 
 struct Frame<'a> {
     layout: Layout,
-    heading: &'a str,
-    seconds: u32,
     irreversible: bool,
     summary: Option<&'a Text>,
     /// Fraction of the countdown left, 1 .. 0.
@@ -386,31 +380,34 @@ impl Frame<'_> {
         c.fill_round_rect(l.bubble, r, PAPER, 0.98);
         c.stroke_round_rect((bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0), r, 1.0, 0x000000, 0.08);
 
-        let (x, mut y) = (bx + PAD * k, by + PAD * k);
-        let head = format!("{}  \u{b7}  {}s", self.heading, self.seconds);
-        if let Some(t) = d2d::text(&head, HEAD_PX * k, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, bw) {
-            c.text(&t, (x, y), t.units(), if self.irreversible { WARN } else { MUTED }, 1.0);
-        }
-        y += 24.0 * k;
+        // Tier dot: amber for irreversible actions (send, pay, delete), quiet grey otherwise.
+        // It sits on the first line of the action, so a wrapped action still reads from the dot.
+        let line = TEXT_PX * 1.25 * k;
+        let (text_y, text_h) = self.summary.map_or((by + (bh - line) / 2.0, line), |t| (by + (bh - t.h) / 2.0, t.h));
+        let dot_y = text_y + text_h.min(line) / 2.0;
+        c.fill_circle((bx + PAD * k + 3.5 * k, dot_y), 3.5 * k, if self.irreversible { AMBER } else { QUIET }, 1.0);
         if let Some(t) = self.summary {
-            c.text(t, (x, y), t.units(), DOT, 1.0);
+            c.text(t, (bx + (PAD + DOT_W) * k, text_y), t.units(), DOT, 1.0);
         }
 
         // Buttons look disabled until they can take a click.
         let a = if self.armed { 1.0 } else { 0.5 };
-        let button = |rect: (f32, f32, f32, f32), label: &str, fill: u32, ink: u32| {
-            c.fill_round_rect(rect, rect.3 / 2.0, fill, a);
-            if let Some(t) = d2d::text(label, 15.0 * k, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, rect.2) {
-                c.text(&t, (rect.0 + (rect.2 - t.w) / 2.0, rect.1 + (rect.3 - t.h) / 2.0), t.units(), ink, a);
-            }
-        };
         let hot = |h: Hit| self.armed && self.hover == Some(h);
-        button(l.cancel, "Cancel", if hot(Hit::Cancel) { 0xD1D5DB } else { 0xE5E7EB }, DOT);
-        button(l.allow, "Allow", if hot(Hit::Allow) { 0x3A3A3A } else { DOT }, 0xFFFFFF);
+        let (cx, cy, cw, ch) = l.cancel;
+        let centre = (cx + cw / 2.0, cy + ch / 2.0);
+        c.fill_circle(centre, cw / 2.0, if hot(Hit::Cancel) { 0xD1D5DB } else { 0xE5E7EB }, a);
+        let arm = 4.5 * k;
+        c.line((centre.0 - arm, centre.1 - arm), (centre.0 + arm, centre.1 + arm), 1.6 * k, DOT, a);
+        c.line((centre.0 - arm, centre.1 + arm), (centre.0 + arm, centre.1 - arm), 1.6 * k, DOT, a);
+        let r = l.allow;
+        c.fill_round_rect(r, r.3 / 2.0, if hot(Hit::Allow) { 0x3A3A3A } else { DOT }, a);
+        if let Some(t) = d2d::text("Allow", 13.5 * k, d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, r.2) {
+            c.text(&t, (r.0 + (r.2 - t.w) / 2.0, r.1 + (r.3 - t.h) / 2.0), t.units(), 0xFFFFFF, a);
+        }
 
-        // Countdown: a thin bar along the bottom that empties toward "no".
-        let inset = r;
-        c.fill_round_rect((bx + inset, by + bh - 6.0 * k, (bw - 2.0 * inset) * self.left.clamp(0.0, 1.0), 3.0 * k), 1.5 * k, DOT, 0.3);
+        // Countdown: a hairline along the bottom edge that empties toward "no".
+        let inset = RADIUS * k;
+        c.fill_round_rect((bx + inset, by + bh - 3.0 * k, (bw - 2.0 * inset) * self.left.clamp(0.0, 1.0), 1.5 * k), 0.75 * k, DOT, 0.25);
     }
 }
 
@@ -440,7 +437,7 @@ mod tests {
 
     #[test]
     fn buttons_route_and_paint() {
-        let l = Layout::new(1.0, 40.0);
+        let l = Layout::new(1.0, (200.0, 36.0));
         let centre = |r: (f32, f32, f32, f32)| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
         let (ax, ay) = centre(l.allow);
         let (cx, cy) = centre(l.cancel);
@@ -451,34 +448,28 @@ mod tests {
 
         let (w, h) = l.window();
         let s = Surface::new(w, h).unwrap();
-        let summary = d2d::text("Send the email to Dana", TEXT_PX, d2d::DWRITE_FONT_WEIGHT_REGULAR, W - 2.0 * PAD);
-        let f = Frame { layout: l, heading: "Needs your OK", seconds: 30, irreversible: true, summary: summary.as_ref(), left: 1.0, hover: None, armed: true };
+        let summary = d2d::text("Send the email to Dana", TEXT_PX, d2d::DWRITE_FONT_WEIGHT_MEDIUM, TEXT_W);
+        let f = Frame { layout: l, irreversible: true, summary: summary.as_ref(), left: 1.0, hover: None, armed: true };
         s.draw((0, 0, w, h), |c| f.paint(c));
         let px = |x: f32, y: f32| -> [u8; 4] { s.pixels()[((y as usize) * w as usize + x as usize) * 4..][..4].try_into().unwrap() };
         assert!(px(l.allow.0 + 6.0, ay)[..3].iter().all(|c| *c < 40), "dark Allow");
         assert!(px(l.cancel.0 + 6.0, cy)[0] > 200, "light Cancel");
+        assert!(px(cx + 2.0, cy + 2.0)[..3].iter().all(|c| *c < 120), "dark \u{d7} on Cancel");
+        assert!(l.bubble.3 < 70.0, "one compact row");
         assert_eq!(px(1.0, 1.0)[3], 0, "clear corner lets clicks through");
         assert!(s.pixels().chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
     }
 
-    /// Writes the bubble to the PNG path in OTTOMAN_APPROVAL_PNG, for a look.
+    /// Writes the bubble to the PNG path in OTTOMAN_APPROVAL_PNG, for a look (OTTOMAN_APPROVAL_TEXT sets the action).
     #[test]
     #[ignore]
     fn preview() {
-        let l = Layout::new(1.0, 44.0);
+        let text = std::env::var("OTTOMAN_APPROVAL_TEXT").unwrap_or_else(|_| "Send the email \u{201c}Q3 numbers\u{201d} to Dana Smith".into());
+        let summary = d2d::text(&text, TEXT_PX, d2d::DWRITE_FONT_WEIGHT_MEDIUM, TEXT_W);
+        let l = Layout::new(1.0, summary.as_ref().map_or((TEXT_W, 20.0), |t| (t.w.ceil(), t.h)));
         let (w, h) = l.window();
         let s = Surface::new(w, h).unwrap();
-        let summary = d2d::text("Send the email \u{201c}Q3 numbers\u{201d} to Dana Smith", TEXT_PX, d2d::DWRITE_FONT_WEIGHT_REGULAR, W - 2.0 * PAD);
-        let f = Frame {
-            layout: l,
-            heading: "Needs your OK",
-            seconds: 24,
-            irreversible: true,
-            summary: summary.as_ref(),
-            left: 0.8,
-            hover: Some(Hit::Allow),
-            armed: true,
-        };
+        let f = Frame { layout: l, irreversible: true, summary: summary.as_ref(), left: 0.8, hover: Some(Hit::Allow), armed: true };
         s.draw((0, 0, w, h), |c| f.paint(c));
         let rgba: Vec<u8> = s.pixels().chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap();

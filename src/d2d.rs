@@ -37,7 +37,7 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-pub use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD};
+pub use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD};
 
 /// Screen pixels per 96-DPI pixel on the primary display. The process is per-monitor DPI aware V2
 /// (set in `main`), so every window and anchor shares physical pixels; prefer [`scale_for`] /

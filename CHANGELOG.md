@@ -5,6 +5,9 @@ All notable changes to Ottoman. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+### Changed
+- The approval card is minimal: one compact row with a tier dot (amber for send/pay/delete), the action itself, an icon-only × to cancel and a small Allow, and a hairline countdown, instead of a heading, a seconds counter and two wide buttons (about a third of the old height for a one-line action). The action text is still shown in full, and the model is told to keep it to one short line with the exact essentials. Same answers, timeout, hover pause and injected-click refusal.
+
 ### Added
 - Batched plans: a new `run_steps` tool runs an ordered list of clicks, typing, key presses, scrolls, drags, selects, navigations and waits in one call, so an obvious run (a form, a Paint drawing) costs one model turn instead of one per step. Every step keeps its own gates, approvals and password block; a gated step still asks and a decline stops the batch. The batch stops at the first failure, a "nothing changed", or a structural change (new page, dialog, another window in front), and returns what ran, what didn't and a fresh observation. Steps can name targets by label ("Full name", "Send"), resolved against a fresh read when earlier steps changed the view; ambiguous labels fail instead of guessing. Metrics count step batches, steps and model turns saved.
 - Strict "done" check: when the model marks a task completed (`update_task_progress`), Ottoman takes a fresh screenshot and asks the decision model whether the screen shows everything the model is about to claim. Below 0.5 the task stays open and the model is told not to say done; a decision-model error means "not confirmed", never done. Metrics count decision-model calls per task, done checks, rejected done claims, and done-sounding replies spoken while the task was still open.
