@@ -122,6 +122,8 @@ pub struct Parsed {
     pub turn_complete: bool,
     pub calls: Vec<(String, String, Value)>,
     pub cancelled: Vec<String>,
+    /// Prompt and response tokens from `usageMetadata`, when the message carries it.
+    pub tokens: Option<(u64, u64)>,
 }
 
 pub fn parse(m: &Value) -> Parsed {
@@ -135,6 +137,11 @@ pub fn parse(m: &Value) -> Parsed {
     let c = &m["serverContent"];
     p.interrupted = c["interrupted"] == true;
     p.turn_complete = c["turnComplete"] == true;
+    let u = &m["usageMetadata"];
+    if u.is_object() {
+        let out = u["responseTokenCount"].as_u64().or_else(|| u["candidatesTokenCount"].as_u64()).unwrap_or(0);
+        p.tokens = Some((u["promptTokenCount"].as_u64().unwrap_or(0), out));
+    }
     p.user_text = c["inputTranscription"]["text"].as_str().filter(|t| !t.is_empty()).map(Into::into);
     p.model_text = c["outputTranscription"]["text"].as_str().filter(|t| !t.is_empty()).map(Into::into);
     for part in c["modelTurn"]["parts"].as_array().into_iter().flatten() {
@@ -692,7 +699,18 @@ impl Session {
             system.push_str("\n\n");
             system.push_str(&block);
         }
-        let setup_msg = setup_thinking(&cfg.model, &cfg.voice, &system, self.handle.as_deref(), &cfg.thinking);
+        if !cfg.batch_steps {
+            system = crate::prompt::without_run_steps(&system);
+        }
+        if !cfg.done_check {
+            system = crate::prompt::without_done_check(&system);
+        }
+        let mut setup_msg = setup_thinking(&cfg.model, &cfg.voice, &system, self.handle.as_deref(), &cfg.thinking);
+        if !cfg.batch_steps
+            && let Some(d) = setup_msg["setup"]["tools"][0]["functionDeclarations"].as_array_mut()
+        {
+            d.retain(|t| t["name"] != "run_steps");
+        }
         let ev = self.ev.clone();
         tokio::spawn(async move {
             // Gemini refuses to resume while the old connection with that handle is still open; give it a moment.
@@ -1653,6 +1671,9 @@ impl Session {
                 self.d.audio.play(a);
             }
         }
+        if let Some((prompt, response)) = p.tokens {
+            crate::metrics::tokens(prompt, response);
+        }
         if p.turn_complete {
             self.suggest_macros();
             if self.d.tasks.lock().unwrap_or_else(|e| e.into_inner()).unverified_claim(&self.transcript.model) {
@@ -1663,6 +1684,7 @@ impl Session {
         if p.turn_complete || p.interrupted {
             self.transcript.flush();
             self.spoken.clear();
+            crate::overlay::turn_over();
             self.answer_heard = None;
             self.turn_begun = false;
         }
@@ -1876,6 +1898,9 @@ mod tests {
         assert_eq!(p.calls[0].1, "scroll");
         assert_eq!(p.cancelled, vec!["0".to_string()]);
         assert!(parse(&json!({ "setupComplete": {} })).setup_complete);
+        assert_eq!(p.tokens, None);
+        let u = parse(&json!({ "usageMetadata": { "promptTokenCount": 1200, "responseTokenCount": 85, "totalTokenCount": 1285 } }));
+        assert_eq!(u.tokens, Some((1200, 85)));
     }
 
     #[test]

@@ -52,8 +52,8 @@ pub struct Config {
     pub hold_to_talk: bool,
     /// Echo cancellation on the mic, so the user can talk over Ottoman; off falls back to muting the mic while it speaks.
     pub echo_cancel: bool,
-    /// Ottoman's own pointer: one black arrow that glides to each control it acts on, in desktop apps and
-    /// over Chrome alike. It fades away when idle and reappears on the next action.
+    /// Ottoman's own pointer: one teal arrow with a white rim that glides to each control it acts on, in desktop
+    /// apps and over Chrome alike. It stays on screen, resting where Ottoman last acted.
     pub pointer: bool,
     /// How brisk Ottoman's hands feel: glide time, hover dwell, typing cadence and action pacing.
     pub speed: Speed,
@@ -83,6 +83,11 @@ pub struct Config {
     /// instead of costing a model round trip. Only reversible allowlisted actions, still through every
     /// safety gate; anything else goes to the model as before.
     pub reflexes: bool,
+    /// Offer `run_steps` (batched steps in one call). Not in Settings: the benchmark turns it off for a baseline.
+    pub batch_steps: bool,
+    /// Check a "done" claim against a fresh screenshot before the task completes. Not in Settings: the benchmark
+    /// turns it off for a baseline.
+    pub done_check: bool,
 }
 
 impl Default for Config {
@@ -111,6 +116,8 @@ impl Default for Config {
             annotations: true,
             perception_updates: true,
             reflexes: true,
+            batch_steps: true,
+            done_check: true,
         }
     }
 }

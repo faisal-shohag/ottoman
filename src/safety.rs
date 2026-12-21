@@ -287,7 +287,6 @@ impl Approvals {
         }
         let asked_at = Instant::now();
         tracing::info!("approval asked: {summary}");
-        crate::pointer::hold(true);
         self.ui.send(UiEvent::Approval(Some(ApprovalPrompt { summary: summary.into(), tier, anchor })));
         // Cleanup lives in a drop guard: a Live toolCallCancellation aborts this task mid-await, and the
         // card must still close then.
@@ -376,7 +375,6 @@ impl Drop for ClosePrompt<'_> {
         let superseded = p.is_some();
         drop(p);
         if !superseded {
-            crate::pointer::hold(false);
             self.approvals.ui.send(UiEvent::Approval(None));
         }
     }

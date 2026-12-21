@@ -188,6 +188,12 @@ pub struct Tab {
     pub own: bool,
 }
 
+/// An agent tab that never loaded a page: `about:blank#ottoman-<nonce>` (tests) or the `data:` page Chrome opens
+/// for the real profile (`chrome::open_tab`).
+pub fn is_blank_agent_tab(url: &str) -> bool {
+    url.contains("#ottoman-") && (url.starts_with("about:blank") || url.starts_with("data:text/html"))
+}
+
 /// How to open a tab at `about:blank#ottoman-<nonce>`. The app launches chrome.exe with the profile so the tab lands
 /// in that profile's existing window (CDP cannot choose a window); tests use CDP's Target.createTarget.
 #[derive(Clone)]
@@ -389,12 +395,45 @@ impl Browser {
         self.use_target(target).await
     }
 
-    /// Opens a new agent tab if the user closed all of the agent's tabs.
+    /// Opens a new agent tab if the user closed all of the agent's tabs (and the one it was working in).
     pub async fn ensure_window(&self) -> Result<(), String> {
-        if self.all_tabs().await?.iter().any(|t| t.own) {
+        let tabs = self.all_tabs().await?;
+        // Still open: one of the agent's tabs, or the user's tab it is working in.
+        let active = self.target();
+        if tabs.iter().any(|t| t.own || t.target_id == active) {
             return Ok(());
         }
-        self.open_own_tab().await
+        // An empty agent tab left from an earlier run is reused instead of opening another.
+        if let Some(t) = tabs.iter().find(|t| is_blank_agent_tab(&t.url)) {
+            return self.adopt(&t.target_id).await;
+        }
+        // No blank tab up front: start in the tab the user is looking at, without taking it over (it stays theirs:
+        // navigating opens an agent tab instead, and closing it asks). An agent tab opens only to load a page.
+        let mut first = None;
+        for t in tabs.iter().filter(|t| !t.url.starts_with("devtools:")).take(12) {
+            if self.use_target(&t.target_id).await.is_err() {
+                continue;
+            }
+            first.get_or_insert(t.target_id.clone());
+            if self
+                .send("Runtime.evaluate", json!({ "expression": "document.visibilityState", "returnByValue": true }))
+                .await
+                .ok()
+                .and_then(|r| r["result"]["value"].as_str().map(|v| v == "visible"))
+                == Some(true)
+            {
+                return Ok(());
+            }
+        }
+        match first {
+            Some(t) => self.use_target(&t).await,
+            None => self.open_own_tab().await,
+        }
+    }
+
+    /// Whether `target` is one of the agent's own tabs (not a tab the user opened).
+    pub fn owns(&self, target: &str) -> bool {
+        self.own.contains(target)
     }
 
     /// Opens a new agent tab in the profile's existing window and loads `url` in it.

@@ -127,9 +127,10 @@ fn tab_url(nonce: &str) -> String {
     format!("data:text/html,<title>Ottoman</title>#ottoman-{nonce}")
 }
 
-/// Opens the agent's first tab in `profile` (or the last-used one), starting Chrome if needed, and returns the
-/// browser WebSocket URL, the profile and the tab's nonce.
-pub fn connect(profile: Option<String>) -> Result<(String, String, String), String> {
+/// Finds the user's Chrome for `profile` (or the last-used one) and returns the browser WebSocket URL, the profile
+/// and, when Chrome had to be started with the agent's first tab, that tab's nonce. A running Chrome gets no tab
+/// up front: Ottoman starts in the tab the user is looking at and opens its own only to load a page.
+pub fn connect(profile: Option<String>) -> Result<(String, String, Option<String>), String> {
     let dir = user_data_dir()?;
     let live = active_ws_url(&dir);
     let enable = || {
@@ -141,16 +142,16 @@ pub fn connect(profile: Option<String>) -> Result<(String, String, String), Stri
         return enable();
     }
     let profile = profile.unwrap_or_else(|| profiles().map(|p| p.0).unwrap_or_else(|_| "Default".into()));
+    if let Some(ws) = live {
+        return Ok((ws, profile, None));
+    }
     let n = nonce();
     open_tab(&profile, &n)?;
-    if let Some(ws) = live {
-        return Ok((ws, profile, n));
-    }
     // Chrome was just started; give it time to come up and publish its debugging port.
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         if let Some(ws) = active_ws_url(&dir) {
-            return Ok((ws, profile, n));
+            return Ok((ws, profile, Some(n)));
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -172,5 +173,7 @@ mod tests {
     fn tab_url_keeps_the_nonce() {
         assert!(tab_url("abc123").contains("#ottoman-abc123"));
         assert!(!tab_url("abc123").starts_with("about:"));
+        assert!(crate::cdp::is_blank_agent_tab(&tab_url("abc123")) && crate::cdp::is_blank_agent_tab("about:blank#ottoman-1"));
+        assert!(!crate::cdp::is_blank_agent_tab("https://example.com/#ottoman-1") && !crate::cdp::is_blank_agent_tab("about:blank"));
     }
 }

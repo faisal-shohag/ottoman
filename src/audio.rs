@@ -89,6 +89,8 @@ pub struct Audio {
     jobs: mpsc::Sender<Job>,
     out: Arc<Mutex<Out>>,
     mic_on: Arc<AtomicBool>,
+    /// Speech is dropped instead of played (the benchmark runs unattended).
+    muted: bool,
 }
 
 /// Linear resampling of mono samples; good enough for speech.
@@ -232,7 +234,7 @@ impl Audio {
                 }
             }
         });
-        Self { levels, jobs, out, mic_on }
+        Self { levels, jobs, out, mic_on, muted: false }
     }
 
     /// Starts the mic, echo-cancelled when `echo_cancel` and Windows allows it; chunks of 1600 samples (100 ms at
@@ -261,8 +263,16 @@ impl Audio {
         self.mic_on.load(Ordering::SeqCst)
     }
 
+    /// The same audio, but speech is never played.
+    pub fn silent(self) -> Self {
+        Self { muted: true, ..self }
+    }
+
     /// Queues 24 kHz PCM16 little-endian audio from Gemini.
     pub fn play(&self, pcm: &[u8]) {
+        if self.muted {
+            return;
+        }
         let samples: Vec<f32> = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
         let mut o = self.out.lock().unwrap();
         let rate = if o.rate == 0 { OUT_RATE } else { o.rate };

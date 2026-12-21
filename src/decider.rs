@@ -139,7 +139,7 @@ impl Decider {
         }
         self.yes(
             &input,
-            "The screenshot is the freshest capture of the screen; judge from it first and use the text only as extra detail (canvas apps do not expose drawn content in the text). Does the screen show that everything the agent says is true, and that the user's task is complete? Answer no if any part of the agent's statement is not visible (for example it says sent, saved, posted, deleted or a value, and the screen does not show that), even when other parts are; answer no if the screen only shows a button clicked or a form filled when the task needed more.",
+            "The screenshot is the freshest capture of the screen; judge from it first and use the text only as extra detail (canvas apps do not expose drawn content in the text). Does the screen show that everything the agent says is true, and that the user's task is complete? A confirmation the app itself showed right after an action (\"The page said: ...\" in the tool results, such as a \"Message sent\" toast that has since disappeared) counts as evidence. Answer no if any part of the agent's statement is not visible (for example it says sent, saved, posted, deleted or a value, and the screen does not show that), even when other parts are; answer no if the screen only shows a button clicked or a form filled when the task needed more.",
         )
         .await
     }
@@ -159,7 +159,7 @@ impl Decider {
         }
         self.yes(
             &input,
-            "The pointer is the arrow drawn on the screenshot (black with a white rim, or white with a dark rim over dark backgrounds), pointing up and to the left; its tip is where the action will land, not the rest of the arrow. Is the tip of that arrow over the right control, drawn object, text, or the intended point for this action and user task, rather than empty space, padding, the wrong control or a different object? For a click on a canvas to place text or draw, answer yes when the tip is on the canvas area where the task intends it, even over blank canvas. If the pointer is hard to see, judge by the highlighted box if one is shown. Answer yes only if the position clearly matches; otherwise no.",
+            "The pointer is the arrow drawn on the screenshot (teal with a white rim), pointing up and to the left; its tip is where the action will land, not the rest of the arrow. Is the tip of that arrow over the right control, drawn object, text, or the intended point for this action and user task, rather than empty space, padding, the wrong control or a different object? For a click on a canvas to place text or draw, answer yes when the tip is on the canvas area where the task intends it, even over blank canvas. If the pointer is hard to see, judge by the highlighted box if one is shown. Answer yes only if the position clearly matches; otherwise no.",
         )
         .await
     }

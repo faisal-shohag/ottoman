@@ -226,6 +226,9 @@ async fn e2e_mail() {
     let r = run(&mut h, &format!("type #{body} \"Thanks, all good\" enter")).await;
     assert!(r.contains("Did not press Enter"), "{r}");
     assert!(asked.lock().unwrap().is_empty(), "{r}");
+    // Ctrl+Enter sends in Gmail: in the composed body it asks like Send.
+    let r = run(&mut h, "press Control+Enter").await;
+    assert!(asked.lock().unwrap().iter().any(|s| s.contains("Control+Enter")), "Ctrl+Enter asks: {r}");
     let reply = find(&mut h, "button", "Reply").await;
     run(&mut h, &format!("click #{reply}")).await;
     assert!(asked.lock().unwrap().iter().any(|s| s.contains("Reply")), "Reply next to composed text asks");
@@ -550,8 +553,8 @@ async fn e2e_paint() {
         assert_eq!(r["error_code"], "DONE_NOT_SHOWN", "a claim of more than the screen shows is rejected: {r}");
         let r = tool(&mut h, &tasks, "update_task_progress", json!({ "status": "completed", "note": "The canvas shows the text Hello Paint" })).await;
         assert_eq!(r["success"], true, "the true claim completes: {r}");
-        // The rest of the test runs without vision checks, as before.
-        *h.gate.vision.lock().unwrap() = None;
+        // Vision stays on through the close dialog: the aim check must pass "Don't save" (it used to judge a
+        // screenshot taken mid-glide and refuse).
     }
     // Switch tools to commit the text into the picture.
     let pencil = find(&mut h, "button", "Pencil").await;
@@ -809,4 +812,57 @@ async fn e2e_gemini() {
         audio += p.audio.iter().map(Vec::len).sum::<usize>();
     }
     assert!(ready);
+}
+
+/// No blank agent tab: connecting starts in the user's tab, and a page opens in an agent tab only when one is
+/// loaded. A site already open in a tab the user opened is reused, not opened again, and stays the user's:
+/// closing it still asks.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn e2e_reuses_open_tabs() {
+    let addr = demo::serve(0).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let (_chrome, ws) = start_chrome().await;
+    let (mut h, asked) = hands(Some(ws.clone()), |_| false);
+    h.begin();
+    // Connecting opens no blank tab: Ottoman starts in the user's tab. An earlier run's empty agent tab is reused.
+    let user = Cdp::connect(&ws).await.unwrap();
+    let count = |u: &Arc<Cdp>| {
+        let u = u.clone();
+        async move {
+            let r = u.send("Target.getTargets", serde_json::json!({}), None, Duration::from_secs(10)).await.unwrap();
+            r["targetInfos"].as_array().unwrap().iter().filter(|t| t["type"] == "page").count()
+        }
+    };
+    let at_start = count(&user).await;
+    let _ = h.observe().await;
+    assert_eq!(count(&user).await, at_start, "connecting opened no tab");
+    // Opening a site from the user's blank tab loads it in an agent tab; the user's tab is left as it was.
+    let r = run(&mut h, &format!("open {base}/forms.html")).await;
+    assert!(r.contains("new tab"), "{r}");
+    assert_eq!(count(&user).await, at_start + 1);
+    // Then the user opens the mail page in a tab of their own.
+    user.send("Target.createTarget", serde_json::json!({ "url": format!("{base}/mail.html") }), None, Duration::from_secs(10)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let pages = || async {
+        let r = user.send("Target.getTargets", serde_json::json!({}), None, Duration::from_secs(10)).await.unwrap();
+        r["targetInfos"].as_array().unwrap().iter().filter(|t| t["type"] == "page").map(|t| t["url"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
+    };
+    let before = pages().await;
+
+    let r = run(&mut h, &format!("open {base}/mail.html")).await;
+    assert!(r.contains("already open"), "{r}");
+    let after = pages().await;
+    assert_eq!(after.iter().filter(|u| u.contains("mail.html")).count(), 1, "no second mail tab: {after:?}");
+    assert_eq!(after.len(), before.len(), "nothing opened: {before:?} -> {after:?}");
+    assert!(!after.iter().any(|u| u.starts_with("about:blank#ottoman-")), "no blank agent tab anywhere: {after:?}");
+    assert!(h.observe().await.text.contains("Weekly sync"), "working in the user's mail tab");
+
+    // Still the user's tab: closing it asks (declined here).
+    let tabs = run(&mut h, "tabs").await;
+    let i = tabs.lines().find(|l| l.contains("mail.html")).and_then(|l| l.split(':').next()).and_then(|n| n.trim().parse::<usize>().ok()).expect(&tabs);
+    assert!(tabs.lines().any(|l| l.contains("mail.html") && l.contains("(user)")), "{tabs}");
+    let r = run(&mut h, &format!("closetab {i}")).await;
+    assert!(asked.lock().unwrap().iter().any(|s| s.contains("Close your tab")), "closing the user's tab asks: {r}");
+    assert_eq!(pages().await.iter().filter(|u| u.contains("mail.html")).count(), 1, "declined: the tab stays");
 }

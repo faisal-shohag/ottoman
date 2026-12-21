@@ -185,6 +185,9 @@ const QUIET: &str = r##"new Promise((done) => {
   setTimeout(finish, 450);
 })"##;
 
+/// Text of the page's visible live status messages (toasts, alerts), newest last.
+const STATUS_TEXT: &str = r#"[...document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')].filter((e) => e.offsetParent !== null || getComputedStyle(e).position === 'fixed').map((e) => e.innerText.trim()).filter(Boolean).slice(-3).join(' | ')"#;
+
 const READ_PAGE: &str = r##"(() => { let t = document.body.innerText; for (const f of document.querySelectorAll('iframe')) { try { t += '\n[iframe]\n' + f.contentDocument.body.innerText; } catch {} } for (const p of document.querySelectorAll('input[type=password]')) { if (p.value) t = t.split(p.value).join('•••'); } return document.title + '\n' + location.href + '\n\n' + t; })()"##;
 
 fn js(src: &str) -> String {
@@ -242,6 +245,20 @@ fn is_external(action: &str) -> bool {
 }
 
 /// Adds a scheme to bare addresses: http for local hosts, https otherwise.
+/// Whether `tab` already shows the site `url` asks for: same host, and its path starts with the asked path
+/// ("mail.google.com/mail" matches "mail.google.com/mail/u/0/#inbox"; google.com/maps does not match a search).
+fn same_site(url: &str, tab: &str) -> bool {
+    fn split(u: &str) -> Option<(String, String)> {
+        let rest = u.split_once("://")?.1;
+        let rest = rest.split(['?', '#']).next().unwrap_or("");
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.to_lowercase();
+        Some((host.strip_prefix("www.").unwrap_or(&host).to_string(), path.trim_end_matches('/').to_lowercase()))
+    }
+    let (Some((h1, p1)), Some((h2, p2))) = (split(url), split(tab)) else { return false };
+    !h1.is_empty() && h1 == h2 && (p1.is_empty() || p2 == p1 || p2.starts_with(&format!("{p1}/")))
+}
+
 pub fn normalize_url(url: &str) -> String {
     let lower = url.to_lowercase();
     if ["http:", "https:", "file:", "about:", "data:", "chrome:"].iter().any(|s| lower.starts_with(s)) {
@@ -429,16 +446,19 @@ impl Web {
     }
 
     /// A screenshot of the whole screen, which keeps Ottoman's one (desktop) pointer visible for aim checks —
-    /// a CDP viewport capture could never see it. Squared like other frames. Advisory only: if Chrome is not
-    /// in front this may show another app, and the aim check simply adds a note.
+    /// a CDP viewport capture could never see it. Squared like other frames. The tab is brought to the front
+    /// first: CDP clicks land on a covered tab, but a screen capture of it would show the window covering it,
+    /// and the aim check would refuse a correct click.
     async fn frame_with_pointer(&mut self) -> Result<Vec<u8>, String> {
-        pointer::wake();
-        pointer::hold(true);
+        let _ = self.b.send("Page.bringToFront", json!({})).await;
         tokio::time::sleep(Duration::from_millis(60)).await; // let the pointer window paint at its target
         let shot = tokio::task::spawn_blocking(|| desktop::capture_screen().and_then(|img| files::squared_jpeg(&image::DynamicImage::ImageRgba8(img))))
             .await
             .map_err(|e| e.to_string())?;
-        pointer::hold(false);
+        // Debugging aim verdicts: OTTOMAN_AIM_DIR keeps every aim screenshot.
+        if let (Ok(dir), Ok(jpeg)) = (std::env::var("OTTOMAN_AIM_DIR"), &shot) {
+            let _ = std::fs::write(format!("{dir}/aim-{}.jpg", crate::chrome::nonce()), jpeg);
+        }
         shot
     }
 
@@ -610,7 +630,6 @@ impl Web {
     /// stays at or under the old straight-line timing at Balanced/Fast.
     async fn move_to(&mut self, x: f64, y: f64, buttons: u8) -> Result<(), String> {
         if buttons == 0 && self.pos == Some((x, y)) {
-            pointer::wake();
             return Ok(());
         }
         let from = self.pos.unwrap_or(((x - 120.0).max(0.0), (y - 80.0).max(0.0)));
@@ -723,7 +742,15 @@ impl Web {
             }
             if same {
                 prefix += " NOTHING CHANGED on the page after this (same address and content). Do not repeat it; try a different element, read, or look.";
+                return Ok(prefix);
             }
+        }
+        // Confirmations such as "Message sent" are often brief toasts gone before the next look; what the page
+        // announced right after the action is recorded with it, so the done check can see it.
+        if let Ok(Value::String(said)) = self.eval(STATUS_TEXT).await
+            && !said.is_empty()
+        {
+            prefix += &format!(" The page said: \"{}\".", crate::memory::clip_chars(&said, 160));
         }
         Ok(prefix)
     }
@@ -860,6 +887,12 @@ impl Web {
     // --- actions ------------------------------------------------------------------------------------------------
 
     pub async fn navigate(&mut self, url: &str) -> Result<String, String> {
+        // Never take the user's page away: in their tab, the page opens in an agent tab instead.
+        if !self.b.owns(&self.b.target()) {
+            self.b.new_tab(&normalize_url(url)).await?;
+            self.pos = None;
+            return Ok(format!("Opened {} in a new tab (the tab you were in is the user's and stays as it was).", normalize_url(url)));
+        }
         let mut rx = self.b.cdp.subscribe();
         let r = self.b.send("Page.navigate", json!({ "url": normalize_url(url) })).await?;
         if let Some(e) = r["errorText"].as_str() {
@@ -1169,6 +1202,14 @@ impl Web {
                 return Ok(declined);
             }
         }
+        // Ctrl+Enter sends in Gmail and chat apps: it always asks, except in a canvas editor (Excalidraw), where it
+        // only finishes editing text.
+        if crate::input::modified_enter(key)
+            && !(self.canvas_editor && !self.sensitive)
+            && let Some(declined) = self.gate(gate, &format!("Press {key} (sends in mail and chat apps)"), true, frame).await
+        {
+            return Ok(declined);
+        }
         let before = self.signature().await;
         self.press_key(key).await?;
         let out = self.after(format!("Pressed {key}."), None).await?;
@@ -1373,33 +1414,63 @@ impl Web {
     pub async fn switch_tab(&mut self, index: usize) -> Result<String, String> {
         let tabs = self.b.all_tabs().await?;
         let tab = tabs.get(index).cloned().ok_or_else(|| no_tab(index, &tabs))?;
-        self.b.adopt(&tab.target_id).await?;
-        self.pos = None;
+        self.work_in(&tab).await?;
         Ok(format!("Now working in tab {index}: {}.", tab.title))
+    }
+
+    /// Works in `tab` without taking it over: the user's own tab stays theirs, so closing it still asks. An empty
+    /// agent tab left behind is closed (only Ottoman opened it; nothing is lost).
+    async fn work_in(&mut self, tab: &crate::cdp::Tab) -> Result<(), String> {
+        let before = self.b.target();
+        let empty = self.b.all_tabs().await?.into_iter().find(|t| t.target_id == before && t.own && crate::cdp::is_blank_agent_tab(&t.url));
+        if tab.own {
+            self.b.adopt(&tab.target_id).await?
+        } else {
+            self.b.use_target(&tab.target_id).await?
+        }
+        self.pos = None;
+        if let Some(e) = empty
+            && e.target_id != tab.target_id
+        {
+            let _ = self.b.cdp.send("Target.closeTarget", json!({ "targetId": e.target_id }), None, crate::cdp::TIMEOUT).await;
+        }
+        Ok(())
     }
 
     pub async fn open_url(&mut self, url: &str) -> Result<String, String> {
         let url = normalize_url(url);
-        if let Some(tab) = self.find_own_tab(&url).await? {
-            self.b.adopt(&tab.target_id).await?;
-            self.pos = None;
-            return Ok(format!("Switched to the existing tab with {url}."));
+        if let Some(reused) = self.reuse_tab(&url).await? {
+            return Ok(reused);
         }
         self.navigate(&url).await
     }
 
-    async fn find_own_tab(&self, url: &str) -> Result<Option<crate::cdp::Tab>, String> {
-        let key = url.trim_end_matches('/');
-        Ok(self.b.all_tabs().await?.into_iter().find(|t| t.own && t.url.trim_end_matches('/') == key))
+    /// The site is already open (the user's own Gmail tab, say): work there instead of opening it again. With
+    /// several such tabs (several accounts), list them for the model to choose, rather than guess.
+    async fn reuse_tab(&mut self, url: &str) -> Result<Option<String>, String> {
+        let tabs = self.b.all_tabs().await?;
+        let hits: Vec<(usize, &crate::cdp::Tab)> = tabs.iter().enumerate().filter(|(_, t)| same_site(url, &t.url)).collect();
+        match hits.as_slice() {
+            [] => Ok(None),
+            [(i, tab)] => {
+                let (i, tab) = (*i, (*tab).clone());
+                self.work_in(&tab).await?;
+                Ok(Some(format!("{url} was already open: now working in tab {i}: {}.", tab.title)))
+            }
+            many => {
+                let list: Vec<String> = many.iter().map(|(i, t)| format!("{i}: {} {}", t.title, t.url)).collect();
+                Ok(Some(format!(
+                    "{url} is already open in several tabs (check the account in each title):\n{}\nUse tab N for the one the task needs; nothing was opened.",
+                    list.join("\n")
+                )))
+            }
+        }
     }
 
     pub async fn new_tab(&mut self, url: &str) -> Result<String, String> {
         let url = normalize_url(url);
-        // Reuse an agent tab already showing this URL instead of piling up duplicates.
-        if let Some(tab) = self.find_own_tab(&url).await? {
-            self.b.adopt(&tab.target_id).await?;
-            self.pos = None;
-            return Ok(format!("Switched to the existing tab with {url}."));
+        if let Some(reused) = self.reuse_tab(&url).await? {
+            return Ok(reused);
         }
         self.b.new_tab(&url).await?;
         self.pos = None;
@@ -1420,7 +1491,8 @@ impl Web {
         if tab.target_id == self.b.target() {
             match tabs.iter().find(|t| t.own && t.target_id != tab.target_id) {
                 Some(next) => self.b.use_target(&next.target_id).await?,
-                None => self.b.new_tab("about:blank").await?,
+                // Back to the tab the user is looking at; no blank tab in its place.
+                None => self.b.ensure_window().await?,
             }
         }
         self.tabs().await
@@ -1448,6 +1520,18 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_tab_on_the_same_site_is_reused() {
+        assert!(same_site("https://mail.google.com/mail", "https://mail.google.com/mail/u/0/#inbox"));
+        assert!(same_site("https://mail.google.com", "https://mail.google.com/mail/u/2/"));
+        assert!(same_site("https://excalidraw.com/", "https://excalidraw.com/#room=1"));
+        assert!(same_site("https://google.com", "https://www.google.com/search?q=x"));
+        assert!(!same_site("https://www.google.com/maps", "https://www.google.com/search?q=x"), "another part of the site");
+        assert!(!same_site("https://mail.google.com/mail", "https://mail.google.com/mailbox"));
+        assert!(!same_site("https://excalidraw.com", "about:blank#ottoman-1"));
+        assert!(!same_site("about:blank", "about:blank"));
+    }
 
     #[test]
     fn key_names_never_send_multi_char_text() {
@@ -1499,6 +1583,6 @@ mod tests {
         let b = Browser::connect(&url, crate::cdp::Opener::Cdp, Some("x".into())).await.unwrap();
         let mut w = Web::new(b, false);
         let msg = w.new_tab("http://localhost/#ottoman-x").await.unwrap();
-        assert!(msg.contains("existing tab"), "{msg}");
+        assert!(msg.contains("already open"), "{msg}");
     }
 }

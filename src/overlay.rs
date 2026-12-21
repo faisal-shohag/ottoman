@@ -122,7 +122,7 @@ impl Annotation {
             Shape::Arrow { from, to } => (from.0.min(to.0) - pad, from.1.min(to.1) - pad, from.0.max(to.0) + pad, from.1.max(to.1) + pad),
             Shape::Highlight { rect } => (rect.0 - pad, rect.1 - pad, rect.0 + rect.2 + pad, rect.1 + rect.3 + pad),
             Shape::Label { at, text } => {
-                let r = label_rect(*at, label_size(text), screen);
+                let r = label_rect(*at, label_size(text, self.reply), screen);
                 (r.0 - pad, r.1 - pad, r.0 + r.2 + pad, r.1 + r.3 + pad)
             }
         }
@@ -151,7 +151,14 @@ impl Annotation {
 /// Bubble text size, padding, corner radius and widest text line, in screen pixels.
 fn bubble_metrics() -> (f32, (f32, f32), f32, f32) {
     let k = d2d::scale();
-    (20.0 * k, (18.0 * k, 12.0 * k), 18.0 * k, 440.0 * k)
+    (14.5 * k, (14.0 * k, 11.0 * k), 14.0 * k, 340.0 * k)
+}
+
+/// The small "Ottoman" heading on reply bubbles, and the room it takes above the text.
+fn reply_heading() -> Option<(Text, f32)> {
+    let t = d2d::text("Ottoman", 11.5 * d2d::scale(), d2d::DWRITE_FONT_WEIGHT_SEMI_BOLD, 200.0 * d2d::scale())?;
+    let h = t.h + 4.0 * d2d::scale();
+    Some((t, h))
 }
 
 fn label_text(text: &str) -> Option<Text> {
@@ -159,10 +166,15 @@ fn label_text(text: &str) -> Option<Text> {
     d2d::text(text, px, d2d::DWRITE_FONT_WEIGHT_REGULAR, max_w)
 }
 
-/// Bubble size for a label: the laid-out text plus padding (and room for the trailing dot).
-fn label_size(text: &str) -> (f32, f32) {
+/// Bubble size for a label: the laid-out text plus padding (and room for the trailing dot); a reply also has its
+/// heading.
+fn label_size(text: &str, reply: bool) -> (f32, f32) {
     let (px, pad, _, max_w) = bubble_metrics();
-    let (w, h) = label_text(text).map(|t| (t.w, t.h)).unwrap_or(((text.chars().count() as f32 * px * 0.5).min(max_w), px * 1.4));
+    let (mut w, mut h) = label_text(text).map(|t| (t.w, t.h)).unwrap_or(((text.chars().count() as f32 * px * 0.5).min(max_w), px * 1.4));
+    if reply && let Some((t, th)) = reply_heading() {
+        w = w.max(t.w + 14.0 * d2d::scale());
+        h += th;
+    }
     (w + 2.0 * pad.0 + px * 0.6, h + 2.0 * pad.1)
 }
 
@@ -201,15 +213,11 @@ fn reply_life(text: &str) -> Duration {
     Duration::from_secs_f32((4.0 + 0.25 * text.split_whitespace().count() as f32).min(30.0))
 }
 
-/// The turn's words seen so far and where the current bubble's page starts in them (a byte index).
-static SPOKEN: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
-/// A reply bubble holds about this many characters; past that it turns the page to the words not yet shown.
+/// The words still showing when the current turn began (carried into its bubble) and the turn's words so far.
+static SPOKEN: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+/// A reply bubble holds at most about this many characters: older sentences scroll off its front.
 const PAGE: usize = 240;
 
-/// Shows Ottoman's words as one live reply bubble, Skydive-style: near where it last acted (the pointer's
-/// target), or just under the pill when it has not been acting. Called with all the turn's words so far: words
-/// that continue the reply grow the bubble in place (only the new ones type on), a long reply turns the page
-/// to a fresh bubble of the words not yet shown, and anything else starts a new reply.
 /// Strips machine codes from user-visible reply text: ref markers (`[12]`), error codes
 /// (`STALE_OBSERVATION`, `ELEMENT_NOT_FOUND`, …), observation ids and raw tool JSON. The model
 /// sometimes narrates its tool plumbing in Chrome; the user should only ever hear plain words.
@@ -221,13 +229,24 @@ pub fn clean_reply(text: &str) -> String {
         match c {
             // [12] ref markers and [ref 12] / [observation_id ...] brackets.
             '[' => {
-                let inner: String = chars.by_ref().take_while(|&c| c != ']').collect();
-                let t = inner.trim();
-                let machine = t.chars().all(|c| c.is_ascii_digit()) || t.to_lowercase().starts_with("ref") || t.to_lowercase().contains("observation");
-                if !machine {
+                let mut closed = false;
+                let inner: String = chars
+                    .by_ref()
+                    .take_while(|&c| {
+                        closed = c == ']';
+                        !closed
+                    })
+                    .collect();
+                let t = inner.trim().to_lowercase();
+                // Still streaming (no `]` yet): hide only what could become a marker, so ordinary words stay visible.
+                let partial = !closed && (t.chars().all(|c| c.is_ascii_digit()) || "ref".starts_with(&t) || "observation".starts_with(&t));
+                let machine = t.chars().all(|c| c.is_ascii_digit()) || t.starts_with("ref") || t.contains("observation");
+                if !(machine || partial) {
                     out.push('[');
                     out.push_str(&inner);
-                    out.push(']');
+                    if closed {
+                        out.push(']');
+                    }
                 }
             }
             // Raw JSON objects/arrays from tool results.
@@ -273,20 +292,51 @@ fn is_error_code(word: &str) -> bool {
     word.len() >= 5 && word.contains('_') && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// Shows Ottoman's words as one live reply bubble, Skydive-style: near where it last acted (the pointer's
+/// target), or just under the pill when it has not been acting. Called with all the turn's words so far. The
+/// bubble is a rolling caption: the newest words are always in it (only they type on), older sentences scroll off
+/// its front once it is full, and a turn that starts while the last reply is still showing continues that bubble
+/// instead of replacing it, so no words are cut before they could be read.
 pub fn say(spoken: &str) {
-    let spoken = &clean_reply(spoken);
-    let page = {
-        let mut seen = SPOKEN.lock().unwrap();
-        if seen.0.is_empty() || !spoken.starts_with(seen.0.as_str()) {
-            seen.1 = 0;
-        } else if spoken[seen.1..].chars().count() > PAGE {
-            seen.1 = seen.0.len();
+    let spoken = clean_reply(spoken);
+    let full = {
+        let mut st = SPOKEN.lock().unwrap();
+        if st.1.is_empty() {
+            st.0 = live_reply().unwrap_or_default();
         }
-        seen.0 = spoken.to_string();
-        // A new page never opens on the previous sentence's stray punctuation.
-        spoken[seen.1..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':')).to_string()
+        st.1 = spoken;
+        if st.0.is_empty() { st.1.clone() } else { format!("{} {}", st.0, st.1) }
     };
-    show_reply(&page);
+    show_reply(caption(&full));
+}
+
+/// The model's turn ended: its next words start a new turn (continuing the bubble if it is still showing).
+pub fn turn_over() {
+    SPOKEN.lock().unwrap().1.clear();
+}
+
+/// The reply bubble's text while it is still showing.
+fn live_reply() -> Option<String> {
+    let now = Instant::now();
+    ANNOTATIONS.lock().unwrap().iter().find(|a| a.reply && a.expires > now).and_then(|a| match &a.shape {
+        Shape::Label { text, .. } => Some(text.clone()),
+        _ => None,
+    })
+}
+
+/// The tail of `full` that fits a bubble: everything if it is short, else from the first sentence start (or, in one
+/// very long sentence, the first word) after which at most `PAGE` characters remain.
+fn caption(full: &str) -> &str {
+    let full = full.trim();
+    if full.chars().count() <= PAGE {
+        return full;
+    }
+    let fits = |i: usize| full[i..].chars().count() <= PAGE;
+    let after = |i: usize, sentence: bool| {
+        i > 0 && full[..i].ends_with(char::is_whitespace) && (!sentence || full[..i].trim_end().ends_with(['.', '?', '!', '\u{2026}']))
+    };
+    let starts = |sentence: bool| full.char_indices().map(|(i, _)| i).filter(move |&i| after(i, sentence));
+    starts(true).find(|&i| fits(i)).or_else(|| starts(false).find(|&i| fits(i))).map_or(full, |i| &full[i..])
 }
 
 fn show_reply(text: &str) {
@@ -297,12 +347,14 @@ fn show_reply(text: &str) {
     let now = Instant::now();
     let mut list = ANNOTATIONS.lock().unwrap();
     list.retain(|a| a.expires > now);
+    // The same reply, grown at its end and maybe scrolled at its front: words already typed stay typed.
     if let Some(a) = list.iter_mut().find(|a| a.reply)
         && let Shape::Label { text: old, .. } = &a.shape
-        && text.starts_with(old.as_str())
+        && let Some(cut) = old.char_indices().map(|(i, _)| i).find(|&i| text.starts_with(&old[i..]) && (i == 0 || !old[i..].trim().is_empty()))
     {
         if text != old.as_str() {
-            a.reveal = (now, a.shown(old.encode_utf16().count() as u32, now));
+            let typed = a.shown(old.encode_utf16().count() as u32, now);
+            a.reveal = (now, typed.saturating_sub(old[..cut].encode_utf16().count() as u32));
             a.shape = Shape::Label { at: label_at(&a.shape), text: text.to_string() };
         }
         a.expires = now + reply_life(text);
@@ -405,7 +457,10 @@ fn run() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         // The model must never see its own drawings: excluded from screenshots and live frames alike.
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // OTTOMAN_OVERLAY_VISIBLE=1 (debugging only) lets screenshots see the overlay.
+        if std::env::var_os("OTTOMAN_OVERLAY_VISIBLE").is_none() {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
         let surface = Surface::new(w, h)?;
         LAYER.with(|c| *c.borrow_mut() = Some(Layer { hwnd, surface, shown: false, dirty: None, presented: None }));
         SetTimer(Some(hwnd), 1, 16, None);
@@ -520,22 +575,31 @@ fn paint(c: &Canvas, a: &Annotation, now: Instant, screen: (f32, f32)) {
         Shape::Label { at, text } => {
             let Some(t) = label_text(text) else { return };
             let (px, pad, radius, _) = bubble_metrics();
-            let size = (t.w + 2.0 * pad.0 + px * 0.6, t.h + 2.0 * pad.1);
-            let r = label_rect(*at, size, screen);
+            let r = label_rect(*at, label_size(text, a.reply), screen);
             let (paper, ink) = a.color.bubble();
-            // Soft shadow under the paper.
-            for i in 1..=3 {
+            // Layered soft shadow and a hairline edge, like the approval card.
+            for i in 1..=4 {
                 let g = i as f32 * 2.0 * k;
-                c.fill_round_rect((r.0 - g / 2.0, r.1 + g / 2.0, r.2 + g, r.3 + g), radius + g, 0x000000, 0.05 * alpha);
+                c.fill_round_rect((r.0 - g / 2.0, r.1 + g * 0.7, r.2 + g, r.3 + g / 2.0), radius + g, 0x000000, 0.045 * alpha);
             }
-            c.fill_round_rect(r, radius, paper, 0.97 * alpha);
+            c.fill_round_rect(r, radius, paper, 0.98 * alpha);
+            c.stroke_round_rect((r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0), radius, 1.0, 0x000000, 0.08 * alpha);
+            let mut origin = (r.0 + pad.0, r.1 + pad.1);
+            // Replies say who is speaking: a teal dot and "Ottoman" in small muted type.
+            if a.reply
+                && let Some((h, hh)) = reply_heading()
+            {
+                c.fill_circle((origin.0 + 3.5 * k, origin.1 + h.h / 2.0), 3.5 * k, crate::theme::TEAL, alpha);
+                c.text(&h, (origin.0 + 12.0 * k, origin.1), h.units(), crate::theme::QUIET, alpha);
+                origin.1 += hh;
+            }
             let shown = a.shown(t.units(), now);
-            let origin = (r.0 + pad.0, r.1 + pad.1);
             c.text(&t, origin, shown, ink, alpha);
-            // The dot leads the text as it streams in and lingers a moment at the end.
+            // A small dot leads the text as it streams in and lingers a moment at the end.
             if a.dot(t.units(), now) {
                 let (x, y) = t.caret(shown);
-                c.fill_circle((origin.0 + x + px * 0.42, origin.1 + y), px * 0.32, ink, alpha);
+                let dot = if a.reply { crate::theme::TEAL } else { ink };
+                c.fill_circle((origin.0 + x + px * 0.4, origin.1 + y), px * 0.2, dot, alpha);
             }
         }
     }
@@ -554,6 +618,47 @@ mod tests {
 
     fn ann(shape: Shape, born: Instant, secs: f32) -> Annotation {
         Annotation::new(shape, Color::Teal, born, born + Duration::from_secs_f32(secs))
+    }
+
+    #[test]
+    fn the_last_words_always_show_and_typed_words_never_retype() {
+        let _one = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        *SPOKEN.lock().unwrap() = Default::default();
+        let frags = [
+            "I have filled out",
+            " and submitted the contact form as requested,",
+            " leaving the message \"Hello from the benchmark.\"",
+            " The form confirmed",
+            " that the message was sent successfully.",
+            " Next I opened the cart",
+            " and tried to pay,",
+            " but the payment was declined.",
+            " Would you like",
+            " me to try again, or is there",
+            " something else I can help with?",
+        ];
+        let mut all = String::new();
+        for f in frags {
+            all.push_str(f);
+            // Everything said so far has finished typing before the next words arrive.
+            if let Some(a) = ANNOTATIONS.lock().unwrap().iter_mut().find(|a| a.reply) {
+                a.reveal = (Instant::now() - Duration::from_secs(30), 0);
+            }
+            say(&all);
+            let list = ANNOTATIONS.lock().unwrap();
+            let a = list.iter().find(|a| a.reply).unwrap();
+            let Shape::Label { text, .. } = &a.shape else { panic!() };
+            assert!(text.ends_with(f.trim()), "newest words in the bubble: {text:?}");
+            assert!(text.chars().count() <= PAGE);
+            // Nothing already typed types again: after a scroll only the new words are left to type.
+            let units = text.encode_utf16().count() as u32;
+            assert!(a.shown(units, Instant::now()) + f.trim().encode_utf16().count() as u32 + 1 >= units, "only the new words still to type");
+        }
+        assert!(caption(&"word ".repeat(100)).chars().count() <= PAGE, "one endless sentence scrolls by words");
+        assert_eq!(clean_reply("the cart [12"), "the cart", "a marker still streaming stays hidden");
+        assert_eq!(clean_reply("see [note: this part"), "see [note: this part", "an unclosed bracket of words stays visible");
+        clear();
     }
 
     #[test]
@@ -601,13 +706,13 @@ mod tests {
     #[test]
     fn label_bubble_flips_and_clamps() {
         let screen = (1920.0, 1080.0);
-        let size = label_size("Click here");
+        let size = label_size("Click here", false);
         assert!(size.0 > 80.0 && size.1 > 30.0, "{size:?}");
         let above = label_rect((960.0, 500.0), size, screen);
         assert!(above.1 + above.3 < 500.0, "bubble above the target: {above:?}");
         let below = label_rect((960.0, 30.0), size, screen);
         assert!(below.1 >= 30.0 + crate::pointer::REACH, "near the top edge the bubble flips below, clear of the arrow: {below:?}");
-        let long = label_size("A much longer label that has to wrap onto a second line because it is wide");
+        let long = label_size("A much longer label that has to wrap onto a second line because it is wide", true);
         assert!(long.1 > size.1, "long text wraps taller: {long:?}");
         let left = label_rect((10.0, 500.0), long, screen);
         assert!(left.0 >= 8.0, "clamped inside the left edge: {left:?}");
@@ -645,7 +750,7 @@ mod tests {
         assert_eq!(at(2, 2)[3], 0, "clear corner");
         let ring = (130..150).map(|x| at(x, 200)).max_by_key(|p| p[3]).unwrap();
         assert!(ring[3] > 200 && ring[1] > ring[2], "teal ring {ring:?}");
-        let r = label_rect((280.0, 200.0), label_size("Click here"), (w as f32, h as f32));
+        let r = label_rect((280.0, 200.0), label_size("Click here", false), (w as f32, h as f32));
         let paper = at((r.0 + 6.0) as usize, (r.1 + r.3 / 2.0) as usize);
         assert!(paper[3] > 240 && paper[..3].iter().all(|c| *c > 230), "near-white paper {paper:?}");
         let inside = (r.1 as usize..(r.1 + r.3) as usize).flat_map(|y| (r.0 as usize..(r.0 + r.2) as usize).map(move |x| (x, y)));
@@ -657,20 +762,25 @@ mod tests {
     #[test]
     #[ignore]
     fn preview() {
-        let t0 = Instant::now() - Duration::from_secs(2);
+        let t0 = Instant::now() - Duration::from_secs(5);
         let (w, h) = (900usize, 360usize);
         let mk = |shape, color| Annotation::new(shape, color, t0, t0 + Duration::from_secs(20));
         let live = vec![
             mk(Shape::Circle { centre: (120.0, 250.0), radius: (46.0, 30.0) }, Color::White),
             mk(Shape::Arrow { from: (260.0, 180.0), to: (150.0, 235.0) }, Color::White),
-            mk(
-                Shape::Label {
-                    at: (480.0, 170.0),
-                    text: "1. Quick Selection (W) is highlighted in the left toolbar. I'll use it to select the blossoms.".into(),
-                },
-                Color::White,
-            ),
+            mk(Shape::Label { at: (330.0, 110.0), text: "1. Quick Selection (W) is highlighted in the left toolbar.".into() }, Color::White),
             mk(Shape::Label { at: (640.0, 330.0), text: "Done: saved the file".into() }, Color::Green),
+            {
+                let mut a = mk(
+                    Shape::Label {
+                        at: (640.0, 230.0),
+                        text: "I've sent the reply \"Thanks, all good\" to the Weekly sync email. The message was sent successfully.".into(),
+                    },
+                    Color::White,
+                );
+                a.reply = true;
+                a
+            },
         ];
         let s = Surface::new(w as i32, h as i32).unwrap();
         s.draw((0, 0, w as i32, h as i32), |c| {
@@ -716,15 +826,14 @@ mod tests {
         say("Opening");
         say("Opening your inbox now.");
         assert_eq!(reply_text(), "Opening your inbox now.");
+        turn_over();
         say("Something else entirely");
-        assert_eq!(reply_text(), "Something else entirely", "a new turn replaces the old reply");
-        let long = format!("Something else entirely. {}", "more words here ".repeat(20));
+        assert_eq!(reply_text(), "Opening your inbox now. Something else entirely", "a new turn continues the reply still showing");
+        let long = format!("Something else entirely. {}", "more words here. ".repeat(20));
         say(&long);
         let page = reply_text();
-        assert!(
-            page.chars().count() < long.chars().count() && long.trim_end().ends_with(page.as_str()) && page.starts_with("more"),
-            "a long reply turns the page: {page:?}"
-        );
+        assert!(page.chars().count() <= PAGE && long.trim_end().ends_with(page.as_str()), "a long reply scrolls, newest words kept: {page:?}");
+        assert!(page.starts_with("more words here."), "it scrolls at a sentence start: {page:?}");
         assert_eq!(ANNOTATIONS.lock().unwrap().iter().filter(|a| a.reply).count(), 1, "one reply bubble at a time");
         clear();
     }
