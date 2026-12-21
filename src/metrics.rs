@@ -89,6 +89,9 @@ pub struct TaskMetrics {
     pub done_rejected: u64,
     /// Spoken/written "done"-style claims while the task was not marked completed (likely wrong claims).
     pub unverified_claims: u64,
+    /// Live model tokens from the server's `usageMetadata`: prompt (input, re-counted every turn) and response.
+    pub tokens_in: u64,
+    pub tokens_out: u64,
 }
 
 impl TaskMetrics {
@@ -124,7 +127,7 @@ impl TaskMetrics {
             "macro_fallbacks": self.macro_fallbacks,
             "decision_calls": self.decision_calls, "step_batches": self.step_batches, "batch_steps": self.batch_steps,
             "turns_saved": self.turns_saved, "done_checks": self.done_checks, "done_rejected": self.done_rejected,
-            "unverified_claims": self.unverified_claims,
+            "unverified_claims": self.unverified_claims, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
         })
     }
 }
@@ -135,6 +138,20 @@ struct Current {
 }
 
 static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+/// Summaries of finished tasks, kept only after `keep_finished` (the benchmark reads them; the app never does).
+static FINISHED: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+
+/// Starts keeping finished-task summaries for `take_finished`.
+pub fn keep_finished() {
+    if let Ok(mut f) = FINISHED.lock() {
+        f.get_or_insert_with(Vec::new);
+    }
+}
+
+/// The summaries of tasks finished since the last call (empty unless `keep_finished` was called).
+pub fn take_finished() -> Vec<Value> {
+    FINISHED.lock().ok().and_then(|mut f| f.as_mut().map(std::mem::take)).unwrap_or_default()
+}
 
 fn with(f: impl FnOnce(&mut TaskMetrics)) {
     if let Ok(mut g) = CURRENT.lock()
@@ -152,13 +169,24 @@ pub fn begin(task: &str) {
     }
 }
 
+/// The running task's summary so far, without ending it (the benchmark watches it to tell when a task went quiet).
+pub fn peek() -> Option<Value> {
+    CURRENT.lock().ok()?.as_ref().map(|c| c.m.summary("running", c.started.elapsed()))
+}
+
 /// Ends the current task (if any) and logs its summary as one `timing: task {...}` JSON line.
 pub fn finish(status: &str) {
     let cur = CURRENT.lock().ok().and_then(|mut g| g.take());
     if let Some(c) = cur
         && (c.m.tool_calls > 0 || c.m.approvals > 0 || c.m.deltas_sent > 0 || c.m.reflex_hits > 0)
     {
-        tracing::info!("timing: task {}", c.m.summary(status, c.started.elapsed()));
+        let summary = c.m.summary(status, c.started.elapsed());
+        tracing::info!("timing: task {summary}");
+        if let Ok(mut f) = FINISHED.lock()
+            && let Some(f) = f.as_mut()
+        {
+            f.push(summary);
+        }
     }
 }
 
@@ -228,6 +256,13 @@ pub fn done_check(rejected: bool) {
     with(|m| {
         m.done_checks += 1;
         m.done_rejected += u64::from(rejected);
+    });
+}
+/// Token counts from one Live `usageMetadata`.
+pub fn tokens(prompt: u64, response: u64) {
+    with(|m| {
+        m.tokens_in += prompt;
+        m.tokens_out += response;
     });
 }
 pub fn unverified_claim() {
@@ -326,6 +361,7 @@ mod tests {
         assert_eq!((s["step_batches"].as_u64(), s["batch_steps"].as_u64(), s["turns_saved"].as_u64()), (Some(1), Some(4), Some(3)));
         assert_eq!((s["decision_calls"].as_u64(), s["done_checks"].as_u64(), s["done_rejected"].as_u64()), (Some(2), Some(2), Some(1)));
         assert_eq!(s["unverified_claims"], 0);
+        assert_eq!((s["tokens_in"].as_u64(), s["tokens_out"].as_u64()), (Some(0), Some(0)));
     }
 
     #[test]

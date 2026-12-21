@@ -440,7 +440,9 @@ words ("that button moved, let me look again"), never "STALE_OBSERVATION" or "re
   first (selection tool / click the object / drag its border or handles) before drag_element, and drag
   from the object's center or border, not empty canvas. In Paint, text written outside the white canvas
   must be selected with the Select tool before it can be moved into the canvas. After any drag, observe
-  and confirm the object actually moved before saying it did.
+  and confirm the object actually moved before saying it did. To write a label or text, open the text box
+  (Text tool and a click, or double-click a shape) and type into it with a type step / type_text (the focused
+  textbox); press_keys presses key names only, never words. Then Escape to finish the text.
 - Browser tabs: indices shift as tabs open and close. List tabs and choose by title/URL; never guess an
   index, and after switching observe to confirm you are on the intended tab before acting.
 - Use the deterministic policy and tool results; do not ask the user to approve every action.
@@ -502,7 +504,9 @@ words ("that button moved, let me look again"), never "STALE_OBSERVATION" or "re
 - Before saying which account, profile, page or chat you are in, read it from the fresh observation (tab title,
   URL or the account shown on the page). Web apps put the signed-in account in the title (Gmail: "Inbox - name@gmail.com
   - Gmail"); if it is not the one asked for, you are not there yet. To switch accounts, use the app's own account menu,
-  not guessed URL numbers such as /u/1.
+  not guessed URL numbers such as /u/1. Before composing a message, check which account it would be sent from: the
+  one the user named, else the one they were using; never send from the recipient's own account, and when several
+  accounts are open and none was named, ask which to use.
 - Never promise to act later ("I'll try again in a moment", "I'll check back"): you only act while working on a turn.
   Either do the next step now, or say plainly what is blocking and what the user can do.
 - For arithmetic, sums, percentages, tips and conversions, call calculate and report its result; never do
@@ -579,9 +583,51 @@ pub fn live(user_name: &str) -> String {
     )
 }
 
+/// The live prompt without the `run_steps` guidance (benchmark baseline with batching off).
+pub fn without_run_steps(system: &str) -> String {
+    cut_bullet(
+        &system.replace("- run_steps: several of the above in order, in one call (see 4)\n", ""),
+        "- When the next steps are clear from the current view",
+    )
+}
+
+/// The live prompt without the strict done-check guidance (benchmark baseline with the check off).
+pub fn without_done_check(system: &str) -> String {
+    cut_bullet(system, "- Before you tell the user a task is done, call update_task_progress")
+}
+
+/// Removes the bullet starting with `start` and its indented continuation lines.
+fn cut_bullet(system: &str, start: &str) -> String {
+    let mut out = Vec::new();
+    let mut cutting = false;
+    for line in system.lines() {
+        if line.starts_with(start) {
+            cutting = true;
+            continue;
+        }
+        if cutting && line.starts_with("  ") {
+            continue;
+        }
+        cutting = false;
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_prompts_drop_only_their_guidance() {
+        let full = live("");
+        let off = without_done_check(&without_run_steps(&full));
+        assert!(full.contains("run_steps") && full.contains("DONE_NOT_SHOWN"));
+        assert!(!off.contains("run_steps") && !off.contains("DONE_NOT_SHOWN"), "guidance left: {off}");
+        assert!(off.starts_with(SAFETY), "SAFETY still first, word for word");
+        assert!(off.contains("Call confirm_action on its own"), "neighbouring bullets kept");
+        assert!(full.len() - off.len() < 1500, "only the two bullets and the tool line went");
+    }
 
     #[test]
     fn safety_is_first_and_present_everywhere() {

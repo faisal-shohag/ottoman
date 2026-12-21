@@ -524,7 +524,11 @@ impl Canvas<'_> {
         let (Some(b), Some(clear)) = (self.brush(hex, alpha), self.brush(hex, 0.0)) else { return };
         // SAFETY: as above; the drawing effect is a brush, which Direct2D's text renderer understands.
         unsafe {
+            // Layouts are cached and shared across frames, so the visible part is reset too: otherwise characters
+            // hidden in an earlier frame stay transparent once they should show.
+            let visible = DWRITE_TEXT_RANGE { startPosition: 0, length: shown.min(t.len) };
             let hidden = DWRITE_TEXT_RANGE { startPosition: shown.min(t.len), length: t.len.saturating_sub(shown) };
+            let _ = t.layout.SetDrawingEffect(&b, visible);
             let _ = t.layout.SetDrawingEffect(&clear, hidden);
             self.target().DrawTextLayout(v(origin), &t.layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
@@ -551,6 +555,18 @@ mod tests {
         assert_eq!(at(2, 2)[3], 0, "clear corner");
         assert!(px.chunks(4).skip(40).any(|p| p[3] > 200 && p[0] > 200), "white text drawn");
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "premultiplied");
+    }
+
+    #[test]
+    fn a_cached_layout_reveals_text_hidden_in_an_earlier_frame() {
+        let s = Surface::new(200, 40).unwrap();
+        let t = text("Hello there", 20.0, DWRITE_FONT_WEIGHT_REGULAR, 400.0).expect("DirectWrite");
+        let inked = |shown: u32| {
+            s.draw((0, 0, 200, 40), |c| c.text(&t, (0.0, 5.0), shown, 0xFFFFFF, 1.0));
+            s.pixels().chunks(4).filter(|p| p[3] > 128).count()
+        };
+        let part = inked(2);
+        assert!(inked(11) > part * 2, "the rest shows after a frame that hid it");
     }
 
     #[test]

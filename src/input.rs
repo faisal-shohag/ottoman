@@ -90,6 +90,14 @@ pub fn hands_off(t: &Takeover) -> Result<(), String> {
     out
 }
 
+/// Enter with Control, Alt or the Windows/Meta key ("Control+Enter"): mail and chat apps send on it (Gmail,
+/// Outlook, Teams), so it is gated like a Send button. Shift+Enter only adds a line.
+pub fn modified_enter(combo: &str) -> bool {
+    let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_lowercase()).collect();
+    let Some((key, mods)) = parts.split_last() else { return false };
+    matches!(key.as_str(), "enter" | "return") && mods.iter().any(|m| matches!(m.as_str(), "control" | "ctrl" | "alt" | "meta" | "win" | "windows"))
+}
+
 /// Virtual-key codes for a combo like "Control+Shift+S" (modifiers first), using the browser key names.
 pub fn parse_key(combo: &str) -> Result<Vec<u16>, String> {
     let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
@@ -302,6 +310,16 @@ pub fn cursor() -> (i32, i32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modified_enter_is_a_send_chord() {
+        for k in ["Control+Enter", "ctrl+enter", "Alt+Enter", "Meta+Return", "Control+Shift+Enter"] {
+            assert!(modified_enter(k), "{k}");
+        }
+        for k in ["Enter", "Shift+Enter", "Control+S", "Tab"] {
+            assert!(!modified_enter(k), "{k}");
+        }
+    }
+
     use super::*;
 
     #[test]

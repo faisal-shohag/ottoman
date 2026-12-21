@@ -129,7 +129,7 @@ pub fn declarations() -> Value {
         ),
         decl(
             "press_keys",
-            "Press a key or chord, e.g. Enter, Tab, Escape, ArrowDown, Control+A, Control+S, Control+Z. Never Alt+Space/Alt+Tab/Alt+F4/Windows-key window chords (refused; use manage_window). Result may be attempted-not-verified: observe before claiming it worked.",
+            "Press one key or chord, e.g. Enter, Tab, Escape, ArrowDown, Control+A, Control+S, Control+Z. Not for text: words are typed with type_text. Never Alt+Space/Alt+Tab/Alt+F4/Windows-key window chords (refused; use manage_window). Result may be attempted-not-verified: observe before claiming it worked.",
             obj(json!({ "keys": { "type": "STRING" } }), &["keys"])
         ),
         decl(
@@ -951,6 +951,14 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     }
 }
 
+/// `keys` must be one real key or combo: a word such as "Input", or a list such as "I n p u t", is text the model
+/// meant to type, and sent as a key name it would do nothing while reporting success.
+fn check_keys(keys: &str) -> Result<(), String> {
+    crate::input::parse_key(keys)
+        .map(|_| ())
+        .map_err(|e| format!("{e} press_keys presses one key or combo (Enter, Tab, Control+S); to enter text, use type_text (or a type step)."))
+}
+
 /// Snapshot reads (`inspect_element`, `search_workspace`, `get_task_status`) against the last published
 /// view and task state, without locking the executor: they may run while computer work is in flight.
 /// The view is the one current when the read starts; the scheduler orders a read queued after an action
@@ -1177,7 +1185,8 @@ async fn done_check(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: &
         (t.task_text(), t.recent_steps(12), t.verified_since_action())
     };
     let decider: Option<Decider> = hands.gate.vision.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let d = decider.filter(|_| !already)?;
+    let enabled = hands.cfg.lock().unwrap_or_else(|e| e.into_inner()).done_check;
+    let d = decider.filter(|_| !already && enabled)?;
     let view = abort.guard(async { Ok::<_, String>(hands.observe().await) }).await.ok()?;
     let frame = match view.frame.clone() {
         Some(f) => Some(f),
@@ -1403,6 +1412,9 @@ async fn execute_one(hands: &mut Hands, tasks: &Arc<Mutex<TaskManager>>, abort: 
             let keys = a.keys.trim();
             if keys.is_empty() {
                 return invalid(hands, name, "keys is empty.");
+            }
+            if let Err(e) = check_keys(keys) {
+                return invalid(hands, name, e);
             }
             let sig = format!("press {keys}");
             run_cmd(hands, tasks, name, &sig, Cmd::Press(keys.to_string()), None).await
@@ -1911,6 +1923,15 @@ fn test_config() -> crate::config::Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn press_keys_refuses_words_that_are_not_keys() {
+        assert!(check_keys("Enter").is_ok() && check_keys("Control+Shift+S").is_ok() && check_keys("a").is_ok() && check_keys("F5").is_ok());
+        let e = check_keys("Input Enter").unwrap_err();
+        assert!(e.contains("Input") && e.contains("type_text"), "{e}");
+        assert!(check_keys("I n p u t").is_err() && check_keys("Tab Tab").is_err(), "one key or combo per call");
+        assert!(check_keys("Hyper+S").is_err(), "unknown modifier");
+    }
+
     use super::*;
     use crate::{
         cdp::mock,

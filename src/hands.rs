@@ -216,7 +216,7 @@ impl Hands {
                 Some(url) => Browser::connect(url, Opener::Cdp, None).await?,
                 None => {
                     let (ws, profile, nonce) = tokio::task::spawn_blocking(move || chrome::connect(dir)).await.map_err(|e| e.to_string())??;
-                    Browser::connect(&ws, Opener::Chrome { profile }, Some(nonce)).await.map_err(|e| {
+                    Browser::connect(&ws, Opener::Chrome { profile }, nonce).await.map_err(|e| {
                         if e.contains("403") {
                             chrome::REFUSED_403.to_string()
                         } else if e.contains("no answer") {
@@ -870,8 +870,9 @@ impl Hands {
             Cmd::Click { target: Target::Ref(r), right, double } => {
                 // The pointer flies to the control while the risk check runs.
                 let pt = d.point(r).await.ok();
+                let mut arrives = std::time::Instant::now();
                 if let Some((px, py)) = pt {
-                    pointer::glide(px, py);
+                    arrives += pointer::glide(px, py);
                     self.gate.set_anchor(Some((px, py)));
                 }
                 let label = self.app.as_ref().and_then(|a| a.labels.get(&r).cloned()).unwrap_or_default();
@@ -888,8 +889,12 @@ impl Hands {
                     && crate::pointer::enabled()
                     && let Some(p) = pt
                 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    // The aim screenshot must show the pointer where it landed, not mid-glide.
+                    tokio::time::sleep_until((arrives + Duration::from_millis(150)).into()).await;
                     let before = self.capture_frame().await;
+                    if let (Ok(dir), Some(b)) = (std::env::var("OTTOMAN_AIM_DIR"), &before) {
+                        let _ = std::fs::write(format!("{dir}/aim-app-{}.jpg", crate::chrome::nonce()), b);
+                    }
                     if let Some(b) = &before
                         && !self.gate.aim_ok(&format!("Click \"{label}\""), &format!("screen x={}, y={} (label \"{label}\")", p.0, p.1), Some(b)).await
                     {
@@ -930,6 +935,8 @@ impl Hands {
                     self.app_risky_enter().await
                 } else if k == "shift+delete" || k == "shift+del" {
                     "Permanently delete (Shift+Delete)".into()
+                } else if input::modified_enter(&k) {
+                    format!("Press {key} (sends in mail and chat apps)")
                 } else {
                     String::new()
                 };
