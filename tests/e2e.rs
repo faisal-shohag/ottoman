@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 
 /// Hands plus an approver that answers each approval request with `answer(summary)` and records what was asked.
 fn hands(cdp: Option<String>, answer: fn(&str) -> bool) -> (Hands, Arc<Mutex<Vec<String>>>) {
+    // Per-monitor DPI aware like main.rs, so coordinates are physical pixels at any display scale.
+    let _ = unsafe { windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (ui, rx) = Ui::channel();
     let abort = Arc::new(Abort::default());
     let approvals = Arc::new(Approvals::new(ui, abort.clone()));
